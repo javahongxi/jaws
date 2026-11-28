@@ -24,7 +24,12 @@
 | B. 全 decode 后再选（照抄 Dubbo） | decode 后 | 反序列化搬上 event loop，**违背 jaws "事件循环只做帧解码 + 投池" 的纪律** | 不改帧格式 | 单跳但 I/O 变重 |
 | C. **只窥探身份 + ExecutorManager 选池** | 读头 + body 首字段 | 仅一次定长 `readUTF` 窥探 | **不改帧格式、无需版本演进** | 单跳 |
 
-Dubbo 3.3 能服务级隔离，是因为它默认在 I/O 线程把 body 全解成带 serviceName 的 `Invocation`，handler 再按服务选池（`IsolationExecutorRepository`，`getProviderKey` 以端口为粒度、服务级靠 `SERVICE_EXECUTOR` 注入）。jaws 刻意把重 decode 挪到业务线程保持事件循环精简，不能照搬 B。**故选 C**：不加重 I/O、不动协议、仍是单跳派发。
+Dubbo 3.3 的服务级隔离恰好印证这个卡点，并给出与本文不同的一条解法。它 body 反序列化的落点由 `decode.in.io.thread` 参数控制（`DEFAULT_DECODE_IN_IO_THREAD=false`）：
+
+- **默认（非隔离）**：IO 线程只解 16B 头 + 把 payload 拷成 `byte[]`，`DecodeableRpcInvocation.decode()`（真正反序列化参数）延后——`DecodeHandler` 被包在 `AllChannelHandler`（持业务线程池）**内层**，故对象反序列化跑在**业务线程池**，与 jaws 现状同款。
+- **开启线程池隔离模式**（`EXECUTOR_MANAGEMENT_MODE_ISOLATION`）：`DubboCodec.isDecodeDataInIoThread` **强制把 body 全解码搬上 IO 线程**（等价 `decode.in.io=true`）。原因正是本节卡点的镜像——选隔离池要用 serviceKey，而 serviceKey 必须先解码才拿得到；Dubbo 用"先在 IO 线程全解码"破这个环，再按服务选池（`IsolationExecutorRepository`，`getProviderKey` 以端口为粒度、服务级靠 `SERVICE_EXECUTOR` 注入）。
+
+**对照点**：Dubbo 隔离模式为拿到身份，代价是**整包参数反序列化压在 event loop**（重 I/O，即本文方案 B）；jaws 方案 C 只在 IO 线程窥探 body **首个定长 UTF 字段**（interfaceName）来选池，参数反序列化仍留在业务线程——同样单跳选池，IO 线程代价从"全解码"降到"一次 `readUTF`"。jaws 刻意把重 decode 留在业务线程保持事件循环精简，不照搬 B。**故选 C**：不加重 I/O、不动协议、仍是单跳派发。
 
 ## 3. 方案 C 设计
 
@@ -69,9 +74,9 @@ export 阶段:  JawsExporter → server.executorManager().register(interfaceName
 
 ## 6. 价值边界
 
-1. **接口级 ≠ 方法级**：按 interface 分池解决不了同一接口内的读写争抢。jaws-store 的 `StoreService` 中 put/pull 同接口，接口级隔离会把读写落进同一池——那正是当初 §11 选择在 store 模块内加私有 `writeExecutor` 做**方法维度**隔离、而不动框架的原因（见 [jaws-store-benchmark.md §11](jaws-store-benchmark.md)）。本文的接口级隔离适合"多个互不信任服务挤在同一 provider"的场景。
+1. **接口级 ≠ 方法级**：按 interface 分池解决不了同一接口内的读写争抢。jaws-store 的 `StoreService` 中 put/pull 同接口，接口级隔离会把读写落进同一池——正因如此，jaws-store 最终**不做**任何读写分池（曾有私有 `writeExecutor` 做**方法维度**隔离，后按"吞吐墙是全局锁、分池零提速"移除，只在类注释与 [jaws-store.md §11](jaws-store.md) 记录 RocketMQ 的分池做法）。本文的接口级隔离适合"多个互不信任服务挤在同一 provider"的场景，与 store 内读写争抢是两回事。
 2. **买的是隔离性与内存卫生，不是吞吐**。若瓶颈是锁或序列化墙（jaws-store 的 ~100–130k/s 写天花板由全局锁 + 序列化决定，与线程数无关），分池不提速，只做故障隔离。上框架级分池前，先确认瓶颈确实从"锁/序列化"转移到了"池争抢"。
-3. **对照 RocketMQ**：RocketMQ 按请求类型拆 `sendMessageExecutor` / `pullMessageExecutor` 等近 14 个专用池，靠 header 里的 request code 单跳选池（等价本文方案 A）；jaws 不破坏协议帧，走方案 C 的身份窥探达到同样的"单跳选池"，是契合自身 I/O 纪律的取舍。
+3. **对照 RocketMQ / Dubbo**：RocketMQ 按请求类型拆 `sendMessageExecutor` / `pullMessageExecutor` 等近 14 个专用池，靠 header 里的 request code 单跳选池（等价本文方案 A）；jaws 不破坏协议帧，走方案 C 的身份窥探达到同样的"单跳选池"，是契合自身 I/O 纪律的取舍。三者恰好对上本文 A/B/C：RocketMQ=A（改帧头带 code）、Dubbo 隔离模式=B（IO 线程全解码换 serviceKey，见 §2）、jaws=C（一次 `readUTF` 窥探替代全解码，IO 代价最轻）。
 
 ## 7. 实施落点清单（备查，本次不动代码）
 
