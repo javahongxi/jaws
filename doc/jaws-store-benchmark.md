@@ -219,8 +219,19 @@ ROLE=producer PRODUCERS=3 STEPS=0 STORE_PATH=/tmp/jaws-bench-rpc-p3 PORT=10911 .
 2. **拐点按公式搬家，不是这个数字有魔法**：10200 / 512 = 19.9 个引用，实测 16 引用（8,192 在途）干净、24 引用（12,288）复发拒答——与 §11 的判定式对上了。放宽只是把线右移，线的性质（`Σ 在途` 而非容量）一点没变。
 3. **深度按 Little 定律 1:1 换成延迟**：10200 线下 P=16 的 8,192 在途 ÷ 120.5k/s = 68ms，实测 send avg **67.8ms**——原先吃 40002 的位置被一次隐性排队顶替。客户端看不见失败，只看见延迟；这正是排队式限流与拒答式限流的唯一实质差别。
 4. **但 1200 确实偏紧（该记一笔）**：P=3 那 137 万次拒答是纯浪费——白跑一次往返、还两次触发客户端错误熔断，而系统本身服务得了（放宽后 accepted 与 avg 都不变、failed 归零、消费 backlog 降 5 倍、broker 日志干净）。§11 结论 3 里「3 线程反而比 2 线程慢 6k/s」的差额，就是这笔拒答开销在吃掉好请求的份额。
-5. **仍不照抄 10000**：RocketMQ 敢把 send 队列放到 10000，靠的是 send/pull 分池（写积压饿不到读）+ 按等待时长的队头清理 + 入口探针。jaws-store 是**单个共享派发池**（put/pull/query/commit 同池，[jaws-store.md §11](jaws-store.md) 已记不做分池的决定），又没有队头清理，把额度放到 10200 等于允许写突发占满一万个额度、让 pull/query 排在写后面而不是拿到一个可立刻重试的 40002，真卡住时只能等 25s provider 看门狗。**抄队列数字而不抄分池与快速失败，恰是唯一那组更差的组合。**
+5. **仍不照抄 10000——三件同伴机制要分记**：RocketMQ 敢把 send 队列放到 10000，靠的是 send/pull 分池（写积压饿不到读）+ 按等待时长的队头清理 + 入口探针，但这三件在 jaws-store 的状态各不相同，不能一句「都没有」抹平：
+   - **入口探针 jaws-store 已有**：[CommitLog.isOSPageCacheBusy()](../jaws-store/src/main/java/org/hongxi/jaws/store/CommitLog.java) 同样读 `beginTimeInLock`（持锁时写、`finally` 里清零）、阈值 1000ms，判定点在 [MessageStore.putMessageAsync](../jaws-store/src/main/java/org/hongxi/jaws/store/MessageStore.java) 开头（仅次于索引熔断的 `SERVICE_NOT_AVAILABLE`），在任何 append 之前回 `OS_PAGE_CACHE_BUSY`——见 [jaws-store.md §3.2](jaws-store.md)。
+   - **分池是明确不做**：put/pull/query/commit 共享一个派发池，墙在全局锁上，分池零提速只有隔离收益，决定记在 [jaws-store.md §11](jaws-store.md)。
+   - **队头清理确实没有**，本节实测的正是缺它的代价：8,192 个在途按 Little 定律兑成 68ms 排队，broker 只能干等 25s provider 看门狗，没有任何一只把手伸进队列把注定超时的请求摘出来回错。
+
+   所以在「共享池 + 无清理」这个组合下，10200 的含义与 RocketMQ 完全不同：它允许一次写突发占满一万个额度、让 pull/query 排在写后面（没有分池兜底），而且排到 200ms、2s 都没人管（没有清理兜底）。RocketMQ 那条队列是「排不进就拒、排太久也拒」，jaws 这条只会剩「排不进才拒」。**抄队列数字而不抄分池与快速失败，恰是唯一那组更差的组合。**
 6. **落地取值：`workerQueueSize=1800`（准入线 2000 ≈ 4 个引用的 inflight 之和）——已复跑自检**：同一形状跑 P=3，offered 120,744/s、accepted 120,719/s、**failed=0**、send avg 11.96ms、max 790.5ms，verdict 从 §11 的 `SEND_FAILED` 转 **`OFFER_OK`**；broker 侧零 EXHAUSTED、整份日志零 WARN/ERROR；消费侧 161 样 `maxProd 132,482 = maxCons 132,524`、**maxBacklog 1,771**（t=40s），正夹在 1200 线的 4,988 与 10200 线的 1,020 之间。于是 §11 判定式预测的触线点 2000 / 512 = **3.9 个引用**得到证实：3 个引用（1,536 在途）不再触线，而 accepted 依旧没变（120.7k vs 121.5k/122.3k）——变的只是失败形状。唯一的残留噪声是退出那一秒的 1 条 `marked unavailable` 与 1,128 条 `no responseFuture found`，均发生在 `JawsReference destroy` 之后、60s 窗口之外，是关连接的时序产物而非过载信号（对比：1200 线那轮在跑到 48s 时就真熔断过一次）。选型理由与「额度按 Σ 客户端 inflight 定、不抄 RocketMQ 队列数」的口径已写进 [StoreBroker](../jaws-store/src/main/java/org/hongxi/jaws/store/StoreBroker.java) 构造注释。
+7. **若将来要补队头清理，最小落地形状（未实现，只记设计）**：一个 10ms 周期的调度任务，对 [EagerThreadPoolExecutor](../jaws-core/src/main/java/org/hongxi/jaws/common/threadpool/EagerThreadPoolExecutor.java) 的队列做「`peek()` 队头 → 比它的入队时刻 → 超阈值则摘出并回错，否则 break」。只看队头就够：队列 FIFO，队头的等待时间必然最长，队头未超则后面全未超，所以判定是 O(1)、与队长无关——这才敢每 10ms 跑。落点应在 jaws-core（`AbstractNettyServer` 建池时注册阈值）而不是 jaws-store 私有，因为它对任何走派发池的服务端都成立。照搬 RocketMQ 的 `RequestTask` 需要三处适配，后两处是 jaws 这边特有的坑：
+   - 现在提交进池的是 [NettyChannelHandler](../jaws-core/src/main/java/org/hongxi/jaws/transport/netty/NettyChannelHandler.java) 里的一个裸 lambda（体为 `processFrame(ctx, frame)`，外加一个释放 ByteBuf 的 `finally`），没有入队时刻，得换成一个记 `createTimestamp` 并带 abort 回调的包装类；回调可直接复用同类拒绝路径已有的回错逻辑（`ctx` 与 `frame` 都在闭包里，等价于 RocketMQ 的 `returnResponse`）。
+   - **必须回退准入计数**：`submittedTasksCount` 只在 `afterExecute` 递减，而被摘掉的任务永远跑不到那里——不补一次 `decrementAndGet` 就等于每清一个任务就把闸门永久关窄一格。
+   - **必须释放 retain**：提交前为异步处理做过 `frame.body().retain()`，正常路径在 lambda 的 `finally` 里 release；任务从队列里被摘走时那段 `finally` 不会执行，漏掉就是堆外泄漏。
+
+   当下不做有量化理由：线只有 2000，驻留上限约 2000 ÷ 120k/s = 16ms，远小于 RocketMQ 的 200ms 阈值——**在现默认额度下这条清理永远不会触发**，它是额度放到万级、或池被慢请求普遍拖住时才需要的东西。
 
 若要复现上表的后四行，改 `StoreBroker` 的 `setWorkerQueueSize` 后只需重编 jaws-store（classpath 直接用 `target/classes`）；现默认值下的自检轮就是最后一条命令取 `PRODUCERS=3`：
 
