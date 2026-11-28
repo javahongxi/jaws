@@ -65,14 +65,18 @@ import java.util.stream.Stream;
  *       consumer keeps up.</li>
  * </ul>
  *
- * <p>The write side is a multi-connection leg: {@code -Dproducers} producer threads each
- * own one {@link StoreProducer} (a dedicated broker connection / write EventLoop). The
- * consumer side is a SINGLE {@link StoreConsumer} in one Exclusive group subscribing every
- * queue, so the queue count IS the read parallelism: the consumer runs one pump per queue,
- * giving {@code queues} concurrent in-flight pulls on its one broker connection. Scaling
- * read parallelism past that means raising {@code -Dqueues}, not running a second same-group
- * instance — the broker's lease fence rejects that. {@code -Dqueues} defaults to 8, matching
- * {@link StoreBenchmark}.
+ * <p>The write side is a multi-thread leg, NOT a multi-connection one: {@code -Dproducers}
+ * producer threads each own one {@link StoreProducer} (a dedicated reference proxy and
+ * inflight window), but the transport shares one client per remote host:port, so every
+ * producer in this JVM multiplexes the SAME broker connection and its write EventLoop.
+ * Raising {@code -Dproducers} adds caller threads (each encodes its own request) and
+ * in-flight requests, never sockets — the way to add connections is to run more producer
+ * processes. The consumer side is a SINGLE {@link StoreConsumer} in one Exclusive group
+ * subscribing every queue, so the queue count IS the read parallelism: the consumer runs one
+ * pump per queue, giving {@code queues} concurrent in-flight pulls on its one broker
+ * connection. Scaling read parallelism past that means raising {@code -Dqueues}, not running
+ * a second same-group instance — the broker's lease fence rejects that. {@code -Dqueues}
+ * defaults to 8, matching {@link StoreBenchmark}.
  *
  * <p>Disk safety mirrors {@link StoreBenchmark}: the broker is configured with a short
  * retention + fast cleanup + a {@code diskMaxUsedSpaceRatio} write refusal, and in the
@@ -386,10 +390,11 @@ public final class StorePipelineBenchmark {
     // ---------------------------------------------------------------- clients
 
     /**
-     * Start one {@link StoreProducer} per producer thread — each owns a dedicated broker
-     * connection, so the write side fans out across EventLoops instead of multiplexing
-     * every send onto one. Producers are gated on {@code currentStep} (still -1), so
-     * they idle until the first stage.
+     * Start one {@link StoreProducer} per producer thread — a dedicated reference proxy and
+     * inflight window each, but NOT a dedicated socket: clients are shared per remote
+     * host:port, so all producers of this process send on one broker connection. The fan-out
+     * is across caller threads, not across EventLoops. Producers are gated on
+     * {@code currentStep} (still -1), so they idle until the first stage.
      */
     private List<StoreProducer> startProducers() {
         List<StoreProducer> producers = new ArrayList<>();

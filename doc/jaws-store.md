@@ -219,8 +219,9 @@ swap-list（requestsWrite/requestsRead 双列表 + ReentrantLock/Condition）让
 | 组件 | 机制 | 对照 RocketMQ |
 |---|---|---|
 | [StoreProducer](../jaws-store/src/main/java/org/hongxi/jaws/store/client/StoreProducer.java) | 线上调用恒为 async；sync = future.get(timeout)，oneway = 只记失败日志；另提供 `sendBatchSync/sendBatchAsync` 显式批量（§7.2） | 三种发送语义同款 + 批量发送，仍不做 autoBatch/压缩/MQFaultStrategy |
-| inflight 窗口 | Semaphore（默认 512），窗口满则发送方阻塞——背压的最简形态 | 对应异步发送的信号量 + 重试机制 |
+| inflight 窗口 | Semaphore（默认 512），窗口满则发送方阻塞——背压的最简形态；**按引用算窗口，不按连接算**（见本节 "连接模型" 行） | 对应异步发送的信号量 + 重试机制 |
 | [StoreConsumer](../jaws-store/src/main/java/org/hongxi/jaws/store/client/StoreConsumer.java) | 拉取泵：每 (broker, queue) 一个泵，每次回调后继续装填下一轮 pull；batch=32，本地缓存超 1000 暂停（自身流控）；短轮询（suspend<=0）时空结果按 `shortPollingIntervalMillis` 调度退避、不忙等（§4.5） | PullMessageService + ProcessQueue 流控的最小切片 |
+| 连接模型 | 客户端按远程 host:port 共享：`TransportFactory` 是 singleton SPI，`AbstractTransportFactory.createClient` 用 `clientMap` + 引用计数复用同一个 `Client`，最后一个引用 `destroy` 才真正关连接——同进程内 N 个 `StoreProducer` / `StoreConsumer` 指向同一 broker 只有**一条** TCP 连接、一个写 EventLoop | 与 Dubbo 默认 `shareConnections`、RocketMQ 对单 broker 一条长连接多路复用同款；并发度靠 in-flight 而非连接数 |
 | broker 发现 | directUrl 逗号分隔多 broker，或注册中心 5s diff 刷新；上线建连展开订阅、下线停泵保留位点 | NameServer 路由 + rebalance 触发的最小替代（不做队列分配） |
 | 位点进度 | 客户端只有 `subscription.pullOffset` 一份内存值：attach 时向 broker 问一次，每批消费完提交回去（§7.3），本地不落盘 | RocketMQ 的 `RemoteBrokerOffsetStore` 额外维护内存表，因为它的提交是 5s 攒批、需要聚合点；这里 per-batch 提交，聚合点是 pullOffset 本身 |
 
@@ -228,13 +229,15 @@ RPC 契约 [StoreService](../jaws-store/src/main/java/org/hongxi/jaws/store/Stor
 
 同一 host:port 上的服务键 `group/interfaceName/version` 仅靠 interfaceName 区分——曾经把一份 `StoreAdminService` 与 `StoreService` 导出到同一端口，用以验证多 provider 同通道共存（`AbstractTransportFactory` 按 host:port 复用同一个 server）；该能力属 jaws-core，与存储引擎无关，契约已移除。
 
+**因此一个进程对一台 broker 只有一条连接：读数里的"连接数"等于进程数，不等于客户端实例数**。调 `-Dproducers`（[jaws-store-benchmark.md §9/§10](jaws-store-benchmark.md)）只增加调用线程与在途请求——编码在调用线程完成（`NettyClient.request` 里 `JawsCodec.encode`），而 socket 写出收敛到这条连接的那个 EventLoop 线程——并不增加 socket；要压多连接形态只能分进程跑 producer。
+
 ### 7.1 多 master 分片：多实例扩展，不是 HA
 
 每个实例都是独立 master（独立 CommitLog + 稳定 brokerName），靠注册中心分片；**无复制、无 rebalance**。
 
 - **身份**：`StoreConfig.brokerName`（默认 `broker`），首次启动写 `{storePath}/broker.identity`，重启校验，对既有数据改名直接拒启（位点绑名字）。消费端经 `brokerInfoAsync` RPC 获取身份，而非从 host:port 推导——端口漂移不丢位点。
 - **发送端**：`StoreProducer(registries)` 复用 jaws cluster 负载均衡，`check=false` 允许先于 broker 启动。普通发送不承诺跨 broker 顺序；顺序发送用 `loadBalance=consistentHash`——`StoreMessage.toString()` 返回 `topic@queueId` 即哈希钩子，同一队列钉扎同一 broker。
-- **消费端**：每 (broker, queue) 一条连接 + 一个泵；broker 上线建连并展开全部订阅，下线停泵但位点保留（回来续读）；位点权威在持有队列的那个 broker 上（§7.3），键 `group@topic@queueId` 天然按 broker 分治，跨 broker 同名队列互不覆盖；发现重复 brokerName 直接拒绝接入。
+- **消费端**：每 (broker, queue) 一个泵，同一 broker 的全部队列共用该消费进程的那条连接（连接按 host:port 共享，见 §7 连接模型）；broker 上线建连并展开全部订阅，下线停泵但位点保留（回来续读）；位点权威在持有队列的那个 broker 上（§7.3），键 `group@topic@queueId` 天然按 broker 分治，跨 broker 同名队列互不覆盖；发现重复 brokerName 直接拒绝接入。
 - **明确不做**：rebalance（每个消费实例消费所有 broker 的所有队列，一个 group 只跑一个实例）、复制/DLedger（实例宕机 = 该分片暂不可读写，已落盘消息不丢，重启续读）、retry/DLQ。
 - **订阅类型 = Exclusive**（按 Pulsar 的订阅类型口径，官方文档 concepts-messaging 的 Subscription types 一节）：四式只取独占——一个 group 同时只应有一个消费者，**并行度来自队列数而不是实例数**，与 Pulsar 在 partitioned topic 下"所有分区都交给那唯一一个已连上的消费者"同构（这里的"分区"就是多 master 分片展开出的队列）。这不是随手省的，而是**位点形状定的**：消费进度是单一偏移 `group@topic@queueId -> long`，每次提交说的都是"到这条为止全做完了"，正是 Pulsar 的 cumulative acknowledgment；而 Pulsar 明确禁止 Shared / Key_Shared 用 cumulative ack（那两式必须逐条确认，因为同一订阅内有多个读者）。要支持那三式，先得有"一条消息一个 ack"的契约。至于 Failover，租约到期后的自动接管（下一条）能让下一个 attach 上的消费者在旧持有者消失后续读零重放，但仍无故障检测、也无 standby 待命消费者，所以算不上 Pulsar 那种 Failover。
 - **排他做成服务端不变量：消费者身份 + 租约**：Pulsar 的 Exclusive 由 broker 强制（订阅本身是"一组消费者对一个 topic 的租约"，第二个消费者并发 attach 直接报错）——jaws-store 现已照此实现。每个 [StoreConsumer](../jaws-store/src/main/java/org/hongxi/jaws/store/client/StoreConsumer.java) 带一个 `consumerId`，`addBroker` 在起泵前对每个订阅队列向 broker 认领租约（[ConsumerLeaseStore](../jaws-store/src/main/java/org/hongxi/jaws/store/ConsumerLeaseStore.java)，键 `group@topic@queueId`，与位点表同键但是另一张表）：队列已被别的活跃消费者持有就直接抛 `IllegalStateException`、这个 broker 保持未 attach——同组并起第二个实例在 attach 处就被拒，不再各收全量。认领由续约节拍（每 lease/3）保活、`shutdown` 主动归还；持租者宕机就停止续约，租约到期即可被下一个接管（`claim` 幂等，同 `consumerId` 重连不会自己打自己）。**围栏不止 attach**：`pullAsync` 与 `commitOffsetAsync` 都带上 `group`+`consumerId`，broker 在非持有者时把 pull 打成 `NOT_LEASED`、把 commit 原样回退不写位点——于是一个网络分区的僵尸消费者，即便手里还压着未提交的批次，也无法在新 holder 接管后把组位点推到自己读到、对方没读过的地方。测试见 §10 的 ConsumerLeaseStoreTest 与 StoreOffsetRpcTest（同组第二个 `start()` 抛错、租约丢失后 pull/commit 被围栏）。
