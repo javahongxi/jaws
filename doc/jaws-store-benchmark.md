@@ -147,7 +147,7 @@ Consumer 监控（全程）：**cons≈prod，backlog 峰值仅 917 条且立即
 **结论**：
 
 1. **写侧零失败**：2 生产者不再打满 broker 线程池，§9 的 40002/SEND_FAILED 确系「16 生产者 + 消费者」共用线程池饱和所致，非链路本身。
-2. **瓶颈换人**：2 个生产者线程（2 个 `StoreProducer` 引用）的发牌上限 ~128k/s（step2–5 `PACER_SHORTFALL`，**每线程** ~65k/s），阶梯 200k+ 根本喂不满——**这次是生产侧触顶，不是消费侧**。单位要说清：`producers` 是线程/引用数，不是连接数——jaws 客户端按远程 host:port 共享连接（见 [jaws-store.md §7](jaws-store.md)），这 2 个生产者复用**同一条** broker 连接，所以 ~65k/s 是每个调用线程的上限（`JawsCodec.encode` 在调用线程执行，见 [NettyClient](../jaws-core/src/main/java/org/hongxi/jaws/transport/netty/NettyClient.java)），不是每条连接的上限。
+2. **瓶颈换人**：2 个生产者线程（2 个 `StoreProducer` 引用）的发牌上限 ~128k/s（step2–5 `PACER_SHORTFALL`，按线程均摊 ~65k/s），阶梯 200k+ 根本喂不满——**这次是生产侧触顶，不是消费侧**。两个单位要说清：其一，`producers` 是线程/引用数而不是连接数——jaws 客户端按远程 host:port 共享连接（见 [jaws-store.md §7](jaws-store.md)），这 2 个生产者复用**同一条** broker 连接（`JawsCodec.encode` 在调用线程执行，见 [NettyClient](../jaws-core/src/main/java/org/hongxi/jaws/transport/netty/NettyClient.java)），所以 ~65k/s 不是每条连接的上限；其二，它也不是每个线程的固定上限，而是共享一条连接、又阻塞在 inflight 窗口下的**均摊读数**——`PRODUCERS=3` 实测 offered 升到 ~144k/s（§11），即发牌能力会随线程数小幅上升，但 accepted 不动。
 3. **单连接消费上限 > 系统写侧吞吐**：消费端把整段 ~128k/s 全跟平、backlog≈0，说明单消费者（单连接、8 泵）的处理能力至少 ≥ ~130k/s，高于本轮可达产量。两轮合观：`producers=16` 自由跑 accepted ~125,622/s、`producers=2` 自由跑 offered/accepted ~127,968/s——**2 个生产者线程 ≈ 16 个线程的聚合产出**。由于两轮 producer 进程各自都只有**一条** broker 连接（连接按 host:port 共享，加 `producers` 不加连接），这个持平**不是**「多连接聚合也上不去」的证据，而是「**单条 jaws 连接 + 单 broker RPC 写路径** ≈125–130k/s 即天花板」的证据（序列化 + 分发 + ASYNC_FLUSH 流水），与 §1–§8 内核直驱 1.9M/s 的 ~15× 差距即这笔 RPC 税（量级对齐 [benchmark.md](benchmark.md) 的 ~14 万 QPS）。
 4. **诚实标注**：本轮仍未从上方夹到消费拐点——因为写侧/生产侧先在 ~128k/s 触顶，单消费者始终有余量。结论是「**单连接消费能力高于整个 RPC 写链路能交付的速率，消费不是短板**」；要真正测出消费上限，需比单 broker 写入更快的生产源（多 master 分片，见 [jaws-store.md §7.1](jaws-store.md)），超出本验证件单实例口径。同一原因也挡住了连接维度的读数：想压出多连接 / 多写 EventLoop 的横向差异，只能多起几个 `ROLE=producer` 进程（每进程一条连接），调 `PRODUCERS` 无效。
 
@@ -158,4 +158,38 @@ Consumer 监控（全程）：**cons≈prod，backlog 峰值仅 917 条且立即
 ROLE=broker   STORE_PATH=/tmp/jaws-bench-rpc PORT=10911 ./run-sample.sh bench-store-rpc
 ROLE=consumer STORE_PATH=/tmp/jaws-bench-rpc PORT=10911 ./run-sample.sh bench-store-rpc
 ROLE=producer PRODUCERS=2 STORE_PATH=/tmp/jaws-bench-rpc PORT=10911 ./run-sample.sh bench-store-rpc
+```
+
+## 11. `PRODUCERS=3`：在途准入线 1200 才是 40002 的真拐点
+
+本轮是为修 §10 的速率口径而补测的，顺带把 `40002` 的出现条件钉到一个可算的阈值上。同机三进程、单 StoreConsumer（1 连接、pumps=queues=8）先 attach，producer 跑 `PRODUCERS=3 STEPS=0`（自由跑 60s，async / inflight 512 每引用 / msgSize=128 / queues=8）：
+
+| 侧 | 读数 |
+|---|---|
+| Producer | offered **144,385/s**、accepted **121,461/s**、failed **1,374,023**、send avg 11,960µs、max 860.9ms、stalls(>10ms) 5,750,561 → `SEND_FAILED` |
+| Consumer | 138 样，`maxProd 134,507/s = maxCons 134,572/s`，maxBacklog **4,988**（t=36s 尖峰即排空），全程零 40002 / 零 unavailable，停产后归 0 |
+| Broker | `Thread pool is EXHAUSTED! poolSize=200 (active: 200 ...)` **408 次** |
+
+计数自洽：60s 窗口内 offered ≈ 8.66M ≈ accepted 7.29M + failed 1.37M。在途数与 broker 准入线的对应关系，正好跨过三档读数：
+
+| producers | 最大在途（每引用 512） | 对比 1200 准入线 | 实测 |
+|---|---|---|---|
+| 2（§10） | 1,024 | 低 | `failed=0` |
+| 3（本轮） | 1,536 | 高于 | `failed=1,374,023`、408 次 EXHAUSTED |
+| 16（§9） | 8,192 | 远高于 | `failed=2,199,990`、监控断样 |
+
+**结论**：
+
+1. **连接共享被日志钉住**：producer 进程里 `create shared client` 只出现 1 次、`reuse shared client` 出现 2 次（引用计数递增到 3）——3 个 `StoreProducer` 引用、**1 条** TCP 连接、一个写 EventLoop（`jaws-netty-client-1-1`）。§10 的单位修正是实证而非推断。
+2. **40002 的开关是在途数而不是线程数**：[EagerThreadPoolExecutor](../jaws-core/src/main/java/org/hongxi/jaws/common/threadpool/EagerThreadPoolExecutor.java) 的准入公式 `maxSubmittedTasks = maximumPoolSize + queueCapacity`，本验证件的 broker 配 `maxWorkerThreads=200`（默认）+ `workerQueueSize=1000` → **1200**，拐点在 2.34 个引用，即 **3 就开始拒**（消费者那 8 个挂起的 long-poll 泵也占同一准入额度，但相对 512×producers 可忽略）。§9 方法学注记里「把 `producers` 压到 2–4」的口径按本轮实测应收紧为 **≤2**（那节原文未改，以此处为准）。
+3. **聚合写天花板仍是平的**：自由跑 accepted `producers=2 → 127,970/s`、`3 → 121,461/s`、`16 → 125,622/s`，~120–130k/s 与生产者线程数无关（同一条连接、同一个 broker 派发池）。本轮反而比 2 线程低约 6k/s：被拒请求白跑一次往返，并两次触发客户端错误熔断（`AbstractClient` 报 `NettyClient marked unavailable due to consecutive errors`），拒答开销吃掉了好请求的份额。
+4. **发牌能力确实随线程数上升**：offered 2 线程 ~128k/s、3 线程 ~144k/s。这否证了 §10 原先「每线程 ~65k/s 是上限」的读法（已改成均摊口径）：常量在 broker 侧（1200 在途准入 + 单连接 RPC 流水），生产者线程只决定你把多少请求堆到那道线前面。
+5. **消费侧仍没夹到拐点**：cons 全程贴平 prod、backlog 峰值 4,988 且立即排空、零拒答，与 §10 同结论——瓶颈在生产侧与 broker，不在消费连接。
+
+复跑（三终端，同一 storePath/port）：
+
+```bash
+ROLE=broker   STORE_PATH=/tmp/jaws-bench-rpc-p3 PORT=10911 ./run-sample.sh bench-store-rpc
+ROLE=consumer STORE_PATH=/tmp/jaws-bench-rpc-p3 PORT=10911 ./run-sample.sh bench-store-rpc
+ROLE=producer PRODUCERS=3 STEPS=0 STORE_PATH=/tmp/jaws-bench-rpc-p3 PORT=10911 ./run-sample.sh bench-store-rpc
 ```
