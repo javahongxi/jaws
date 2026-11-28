@@ -84,8 +84,9 @@ class StoreRpcTest {
             assertTrue(latch.await(15, TimeUnit.SECONDS), "consumer should receive all messages");
             assertEquals(total, received.size());
             // No cross-RPC FIFO here: queue offsets are assigned under the broker's
-            // append lock, and puts are offloaded to a multi-threaded writeExecutor,
-            // so two sequential sends may race for the lock and land in either order.
+            // global append lock, and puts run inline on the multi-threaded RPC dispatch
+            // pool, so two sequential sends handled by different workers may race for the
+            // lock and land in either order.
             // The broker promises dense offsets matching physical order (pinned by
             // concurrentProducersOnOneQueueNeverExposeIndexHoles), never send order —
             // so pin completeness and distinctness, not the arrival sequence.
