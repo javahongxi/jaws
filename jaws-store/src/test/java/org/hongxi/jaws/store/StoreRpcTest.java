@@ -13,6 +13,8 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.net.ServerSocket;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -68,7 +70,22 @@ class StoreRpcTest {
             }
             assertTrue(latch.await(15, TimeUnit.SECONDS), "consumer should receive all messages");
             assertEquals(total, received.size());
-            assertEquals("msg-0", received.get(0));
+            // No cross-RPC FIFO here: queue offsets are assigned under the broker's
+            // append lock, and puts are offloaded to a multi-threaded writeExecutor,
+            // so two sequential sends may race for the lock and land in either order.
+            // The broker promises dense offsets matching physical order (pinned by
+            // concurrentProducersOnOneQueueNeverExposeIndexHoles), never send order —
+            // so pin completeness and distinctness, not the arrival sequence.
+            List<String> expected = new ArrayList<>();
+            for (int i = 0; i < total; i++) {
+                expected.add("msg-" + i);
+            }
+            List<String> actual = new ArrayList<>(received);
+            // Sort both sides lexicographically ("msg-10" < "msg-2" as strings);
+            // the point is set equality, not numeric order.
+            Collections.sort(expected);
+            Collections.sort(actual);
+            assertEquals(expected, actual);
         } finally {
             consumer.shutdown();
             producer.shutdown();
