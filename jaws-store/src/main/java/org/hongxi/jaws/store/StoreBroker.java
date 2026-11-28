@@ -80,11 +80,20 @@ public class StoreBroker {
         protocolConfig.setSerialization(serialization);
         protocolConfig.setPort(port);
         // A storage broker lives on bursts, so the dispatch pool is pre-started to its full
-        // size (min=max=200) behind a deep-ish queue (1000): the first wave is absorbed by
-        // existing threads instead of paying thread-spawn cost mid-burst — the cold-start fix
-        // documented in doc/jaws-store.md §8. Puts run inline here; see the class Javadoc for
-        // why jaws-store keeps one shared pool instead of RocketMQ's read/write split.
-        protocolConfig.setWorkerQueueSize(1000);
+        // size (min=max=200): the first wave lands on existing threads instead of paying
+        // thread-spawn cost mid-burst — the cold-start fix documented in jaws-store.md §8.
+        // workerQueueSize is an admission allowance here, not a queue length: the eager pool
+        // queues into an unbounded LinkedTransferQueue and gates on the number of submitted
+        // tasks (maxSubmittedTasks = maxWorkerThreads + workerQueueSize), so this line buys a
+        // 2000 in-flight budget. Size it against the sum of the callers' inflight windows
+        // (StoreProducer defaults to 512 per reference, so ~4 references fit), not against
+        // RocketMQ's sendThreadPoolQueueCapacity=10000 — RocketMQ affords that depth only with
+        // separate send/pull pools plus a queue-head wait-time reject (BrokerFastFailure,
+        // 200ms); jaws-store shares one pool and has no such sweep, so a deeper gate would
+        // mostly trade fast 40002s for reads queued behind a write burst. A/B measured in
+        // jaws-store-benchmark.md §12. Puts run inline here; see the class Javadoc for why
+        // jaws-store keeps one shared pool instead of RocketMQ's read/write split.
+        protocolConfig.setWorkerQueueSize(1800);
         protocolConfig.setMinWorkerThreads(200);
         // The provider-side async guard (DefaultProvider's orTimeout) defaults
         // to 1000ms, far below the long-poll hold (15s) and its 5s scan
