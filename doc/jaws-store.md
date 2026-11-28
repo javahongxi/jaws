@@ -125,11 +125,12 @@ CQ 是**派生物**：独立 1s 刷盘节拍、不参与组提交、无任何持
 
 ### 4.3 挂起/唤醒的竞态防护
 
-[PullRequestHoldService](../jaws-store/src/main/java/org/hongxi/jaws/store/PullRequestHoldService.java) 三道防线：
+[PullRequestHoldService](../jaws-store/src/main/java/org/hongxi/jaws/store/PullRequestHoldService.java) 四道防线：
 
 1. **HoldRequest.completed（AtomicBoolean CAS）**：唤醒与超时扫描两条路径只允许一条 complete future；
 2. **挂起后 re-check**：[MessageStore.getMessageAsync](../jaws-store/src/main/java/org/hongxi/jaws/store/MessageStore.java) 注册挂起后立即重查 maxOffset——空读与挂起之间到达的消息，其通知已被错过，re-check 关闭这个窗口；
-3. **周期扫描兜底**：deadline 到期或 maxOffset 前进都会触发 wakeup，通知丢失不致命。
+3. **周期扫描兜底**：deadline 到期或 maxOffset 前进都会触发 wakeup，通知丢失不致命；
+4. **关机 quiesce**：`StoreBroker.shutdown()` 在 `unexport()` 优雅排水**之前**先调 `releaseHeldPulls()`——把表内所有挂起 pull 以当前（空或部分）读立即唤醒，并置 stopped 让后续 suspend 直接短路返回（挂起前检查 + re-check 双卡口，杜绝"刚入表就没人再唤醒"的孤儿）。理由：挂起的长轮询按设计比它的客户端活得久（最长整个 15s 挂起窗口），而对端通道关闭永远不会触发它的服务端完成——不先释放，排水就要为一个对端早已消失的请求干等满 10s 超时。这也是 RPC 端到端测试关机快的原因（此前每个带挂起消费的测试类要被排水拖住数十秒）。
 
 延迟趋近 push，成本趋近 pull：broker 不维护任何 per-consumer 推送状态——§7.3 的位点表记的是组级进度，不是推送游标，唤醒路径与它互不相干。
 

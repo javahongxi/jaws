@@ -174,6 +174,12 @@ public class StoreBroker {
     }
 
     public void shutdown() {
+        // Release suspended long polls before the graceful drain: a held pull
+        // outlives its client by design (up to the 15s hold window) and a closed
+        // channel never completes it server-side, so without this the drain in
+        // unexport always burns its full 10s timeout waiting on a request whose
+        // peer is long gone.
+        messageStore.releaseHeldPulls();
         serviceConfig.unexport();
         writeExecutor.shutdown();
         leaseStore.shutdown();

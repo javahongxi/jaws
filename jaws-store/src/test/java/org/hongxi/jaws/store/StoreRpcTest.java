@@ -40,11 +40,24 @@ class StoreRpcTest {
         }
     }
 
+    /**
+     * Small mapped files, like the other RPC tests: these exercise the wire
+     * protocol, not the storage shape, and the 1G default commitlog costs
+     * seconds of mmap warm-up per broker start.
+     */
+    private StoreConfig config(String name) {
+        StoreConfig config = new StoreConfig();
+        config.setStorePath(tempDir.resolve(name).toString());
+        config.setMappedFileSizeCommitLog(4096);
+        config.setMappedFileSizeConsumeQueue(100 * ConsumeQueue.CQ_STORE_UNIT_SIZE);
+        config.setMaxMessageSize(4096);
+        config.setHoldScanIntervalMillis(200);
+        return config;
+    }
+
     @Test
     void produceConsumeOverJawsProtocol() throws Exception {
-        StoreConfig config = new StoreConfig();
-        config.setStorePath(tempDir.resolve("store").toString());
-        config.setHoldScanIntervalMillis(200);
+        StoreConfig config = config("store");
 
         int port = freePort();
         StoreBroker broker = new StoreBroker(config, port);
@@ -102,9 +115,7 @@ class StoreRpcTest {
      */
     @Test
     void shortPollingSpacesOutEmptyPulls() throws Exception {
-        StoreConfig config = new StoreConfig();
-        config.setStorePath(tempDir.resolve("store-sp").toString());
-        config.setHoldScanIntervalMillis(200);
+        StoreConfig config = config("store-sp");
 
         int port = freePort();
         StoreBroker broker = new StoreBroker(config, port);
@@ -138,9 +149,7 @@ class StoreRpcTest {
      */
     @Test
     void batchSendDeliveredOverJawsProtocol() throws Exception {
-        StoreConfig config = new StoreConfig();
-        config.setStorePath(tempDir.resolve("store-batch").toString());
-        config.setHoldScanIntervalMillis(200);
+        StoreConfig config = config("store-batch");
 
         int port = freePort();
         StoreBroker broker = new StoreBroker(config, port);
@@ -193,9 +202,7 @@ class StoreRpcTest {
      */
     @Test
     void shutdownAgainstDownBrokerSkipsLeaseReleaseQuietly() throws Exception {
-        StoreConfig config = new StoreConfig();
-        config.setStorePath(tempDir.resolve("store-quiet").toString());
-        config.setHoldScanIntervalMillis(200);
+        StoreConfig config = config("store-quiet");
 
         int port = freePort();
         StoreBroker broker = new StoreBroker(config, port);

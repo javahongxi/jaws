@@ -393,15 +393,31 @@ public class MessageStore implements ReputMessageService.DispatchListener {
         if (result.getStatus() != PullStatus.NO_NEW_MSG || suspendTimeoutMillis <= 0) {
             return CompletableFuture.completedFuture(result);
         }
+        if (pullRequestHoldService.isStopped()) {
+            // Shutdown has quiesced the hold table and its scan thread is on its
+            // way out: a new hold here would never be woken, so answer at once.
+            return CompletableFuture.completedFuture(result);
+        }
         PullRequestHoldService.HoldRequest request =
                 new PullRequestHoldService.HoldRequest(topic, queueId, offset, maxCount, suspendTimeoutMillis);
         pullRequestHoldService.suspend(request);
-        // re-check after registration: a message may have arrived between
-        // the empty read and the suspend, whose notification we just missed
-        if (getMaxOffsetInQueue(topic, queueId) > offset) {
+        // re-check after registration: a message may have arrived between the
+        // empty read and the suspend, whose notification we just missed — or
+        // shutdown may have quiesced the table right before this request landed
+        if (getMaxOffsetInQueue(topic, queueId) > offset || pullRequestHoldService.isStopped()) {
             pullRequestHoldService.wakeup(request);
         }
         return request.future;
+    }
+
+    /**
+     * Release every suspended long poll with its current read, and stop holding
+     * new ones. The broker calls this ahead of the RPC graceful drain so held
+     * pulls do not pin it at the full drain timeout; the store itself keeps
+     * serving until {@link #shutdown()}.
+     */
+    public void releaseHeldPulls() {
+        pullRequestHoldService.quiesce();
     }
 
     public long getMaxOffsetInQueue(String topic, int queueId) {

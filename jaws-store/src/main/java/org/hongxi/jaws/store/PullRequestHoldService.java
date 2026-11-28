@@ -89,6 +89,27 @@ public class PullRequestHoldService {
         }
     }
 
+    /**
+     * Complete every held pull with its current (empty or partial) read and stop
+     * holding new ones. Called before the RPC graceful drain so a suspended
+     * long poll — which by design outlives its client by up to the hold window,
+     * and whose server-side completion a closed channel never triggers — does
+     * not pin the drain at its full timeout.
+     */
+    public void quiesce() {
+        stopped = true;
+        for (List<HoldRequest> requests : holdTable.values()) {
+            for (HoldRequest request : requests) {
+                wakeup(request);
+            }
+        }
+    }
+
+    /** Whether {@link #quiesce()} or {@link #shutdown()} has run; no new holds after. */
+    public boolean isStopped() {
+        return stopped;
+    }
+
     private void scanLoop() {
         while (!stopped) {
             try {
@@ -110,18 +131,13 @@ public class PullRequestHoldService {
     }
 
     public void shutdown() {
-        stopped = true;
+        quiesce();
         if (scanThread != null) {
             scanThread.interrupt();
             try {
                 scanThread.join(3000);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-            }
-        }
-        for (List<HoldRequest> requests : holdTable.values()) {
-            for (HoldRequest request : requests) {
-                wakeup(request);
             }
         }
         log.info("PullRequestHoldService stopped");
