@@ -118,10 +118,13 @@ return CompletableFuture.failedFuture(...);
 很多 RPC 框架的传输层接口是同步的——收到消息、处理、返回结果，异步是在上层包装出来的。jaws 走了一条不同的路：**传输层的 `MessageHandler` 接口本身就是异步的**。
 
 ```java
+@FunctionalInterface
 public interface MessageHandler {
-    CompletableFuture<Object> handleAsync(Channel channel, Object message);
 
-    default StreamSource<Object> handleStream(Channel channel, Object message) {
+    /** Natively async: the transport never needs to know if the upper layer is sync or async. */
+    CompletableFuture<Object> handleAsync(Object message);
+
+    default StreamSource<Object> handleStream(Request request, StreamSource<Object> requestStream) {
         throw new UnsupportedOperationException("Streaming not supported by this handler");
     }
 }
@@ -134,14 +137,14 @@ public interface MessageHandler {
 实现端，`ProviderMessageHandler` 按请求类型分发：
 
 ```java
-public CompletableFuture<Object> handleAsync(Channel channel, Object message) {
+public CompletableFuture<Object> handleAsync(Object message) {
     if (message instanceof Request request) {
         boolean isGeneric = "true".equals(request.getAttachments().get("$generic"));
         if (isGeneric) {
-            return genericHandler.handleAsync(channel, message);
+            return genericHandler.handleAsync(message);
         }
     }
-    return normalHandler.handleAsync(channel, message);
+    return normalHandler.handleAsync(message);
 }
 ```
 
@@ -243,7 +246,7 @@ public abstract class AbstractProvider<T> implements Provider<T> {
 
 `call()` 用 `.join()` 阻塞等待——这是给 Filter 链和 Cluster 层用的，它们在消费端需要拿到结果值；`callAsync()` 直接透传 Future——这是给 Provider 端的 `NettyChannelHandler` 用的，它不需要阻塞。
 
-## 5. Netty IO 线程零阻塞：whenComplete 写回响应
+## 5. Netty IO 线程零阻塞：thenAccept 写回响应
 
 前面三层的异步最终要在 Netty 的 IO 线程上落地。[NettyChannelHandler.processRequest()](https://github.com/javahongxi/jaws/blob/main/jaws-core/src/main/java/org/hongxi/jaws/transport/netty/NettyChannelHandler.java) 是异步链的"最后一公里"：
 
@@ -253,42 +256,47 @@ private void processRequest(ChannelHandlerContext ctx, Request request) {
             NetUtils.getHostName(ctx.channel().remoteAddress()));
     final long processStartTime = System.currentTimeMillis();
 
-    if (channel instanceof NettyServer nettyServer) {
-        nettyServer.getActiveRequests().incrementAndGet();
+    if (inflightRequests != null) {   // 服务端排水计数；客户端侧该字段为 null
+        inflightRequests.incrementAndGet();
     }
     RpcContext.init(request);
 
-    messageHandler.handleAsync(channel, request).whenComplete((res, throwable) -> {
-        try {
-            RpcContext.init(request);
-            DefaultResponse response;
-            if (throwable != null) {
-                response = RpcUtils.buildErrorResponse(request,
-                        new JawsServiceException("process request failed: "
-                                + throwable.getMessage()));
-            } else if (res instanceof DefaultResponse dr) {
-                response = dr;
-            } else if (res instanceof Response r) {
-                response = new DefaultResponse(r);
-            } else {
-                response = new DefaultResponse(res);
-            }
-            response.setRequestId(request.getRequestId());
-            response.setProcessTime(System.currentTimeMillis() - processStartTime);
-            sendResponse(ctx, response);
-        } finally {
-            if (channel instanceof NettyServer nettyServer) {
-                nettyServer.getActiveRequests().decrementAndGet();
-            }
-            RpcContext.destroy();
-        }
-    });
+    messageHandler.handleAsync(request)          // 单参契约，不传 Channel
+            .handle((result, throwable) -> {      // 打包成 DefaultResponse
+                DefaultResponse response;
+                if (throwable != null) {
+                    log.error("Failed to process request: {}", RpcUtils.toString(request), throwable);
+                    response = new DefaultResponse();
+                    response.setThrowable(new RuntimeException(
+                            "process request failed: " + throwable.getMessage(), throwable));
+                } else if (result instanceof DefaultResponse dr) {
+                    response = dr;
+                } else if (result instanceof Response r) {
+                    response = new DefaultResponse(r);
+                } else {
+                    response = new DefaultResponse(result);
+                }
+                response.setRequestId(request.getRequestId());
+                response.setProcessTime(System.currentTimeMillis() - processStartTime);
+                return response;
+            })
+            .thenAccept(response -> sendResponse(ctx, response))  // 写帧挂在 thenAccept
+            .exceptionally(e -> {
+                log.error("Failed to send response: requestId={}", request.getRequestId(), e);
+                return null;
+            })
+            .whenComplete((v, e) -> {              // 收尾：释放在途计数、销毁上下文
+                if (inflightRequests != null) {
+                    inflightRequests.decrementAndGet();
+                }
+                RpcContext.destroy();
+            });
 }
 ```
 
-`handleAsync` 返回 `CompletableFuture`，`.whenComplete` 在异步处理完成后（可能在业务线程池，可能在 event loop，取决于业务方法是同步还是异步）执行响应编码和发送。
+`handleAsync` 返回 `CompletableFuture`，处理链是 `.handle(...)`（打包 `DefaultResponse`）→ `.thenAccept(response -> sendResponse(ctx, response))`：响应编码和发送挂在 `thenAccept` 上，只有 future 完成时才执行，可能在业务线程池、也可能在 event loop，取决于业务方法是同步还是异步。（末尾的 `.whenComplete` 只做收尾——递减 `inflightRequests`、销毁 `RpcContext`，不参与写帧。）
 
-**IO 线程不等待**。`processRequest` 方法本身在调用 `handleAsync` 后立即返回，Netty event loop 线程立刻去处理下一个事件。响应写回发生在 `whenComplete` 的回调里——这个回调可能在另一个线程上执行，但这没关系，`sendResponse` 里的 `ctx.channel().writeAndFlush(buf)` 是线程安全的（Netty 会自动调度到 event loop 执行实际写操作）。
+**IO 线程不等待**。`processRequest` 方法本身在调用 `handleAsync`、注册完整条链后立即返回，Netty event loop 线程立刻去处理下一个事件。响应写回发生在 `thenAccept` 的回调里——这个回调可能在另一个线程上执行，但这没关系，`sendResponse` 里的 `ctx.channel().writeAndFlush(buf)` 是线程安全的（Netty 会自动调度到 event loop 执行实际写操作）。
 
 服务端线程池的集成也值得看。`channelRead` 里，请求先提交到 `serverExecutor` 业务线程池，再调 `processRequest`：
 
@@ -296,31 +304,41 @@ private void processRequest(ChannelHandlerContext ctx, Request request) {
 public void channelRead(ChannelHandlerContext ctx, Object msg) {
     if (msg instanceof DecodedFrame frame) {
         try {
+            // 排水闸门：stopAccept() 清掉 accepting 后，旧连接上的新请求就地拒（无 GOAWAY 可迁移）
+            if (frame.isRequest() && accepting != null && !accepting.get()) {
+                sendResponse(ctx, RpcUtils.buildErrorResponse(frame.requestId(),
+                        new JawsServiceException("request rejected by server shutdown: ...",
+                                JawsErrorCode.SERVICE_SHUTDOWN)));
+                return;
+            }
             if (serverExecutor != null) {
                 try {
-                    frame.data().retain();
+                    frame.body().retain();   // 为异步派发 retain；pipeline 在本方法返回后可能释放
                     serverExecutor.execute(() -> {
                         try {
                             processFrame(ctx, frame);
                         } finally {
-                            frame.data().release();
+                            frame.body().release();
                         }
                     });
                 } catch (RejectedExecutionException rejectException) {
-                    frame.data().release();
-                    rejectFrame(ctx, frame);  // 线程池满，立即拒绝
+                    frame.body().release();
+                    // 池满：回 SERVICE_REJECT 让客户端 failover，而不是干等超时
+                    sendResponse(ctx, RpcUtils.buildErrorResponse(frame.requestId(),
+                            new JawsServiceException("request rejected by server due to full thread pool: ...",
+                                    JawsErrorCode.SERVICE_REJECT)));
                 }
             } else {
                 processFrame(ctx, frame);
             }
         } finally {
-            frame.data().release();
+            frame.body().release();   // 释放 decoder readRetainedSlice 那一手
         }
     }
 }
 ```
 
-线程池满时直接返回错误响应，不排队不等待——这和 Dubbo 的 `RejectedExecutionException` 处理策略一致。但 jaws 更简洁的地方在于：即使请求进了线程池，`processRequest` 里的 `handleAsync` + `whenComplete` 也保证了**线程池线程不会被阻塞等待业务完成**——如果业务方法返回 `CompletableFuture`，线程池线程在 `handleAsync` 返回后就释放了，`whenComplete` 回调在 CompletableFuture 完成的线程上执行。
+线程池满时直接回 `SERVICE_REJECT` 错误响应、不排队不等待（优雅停机排水期则由 `accepting` 闸门先挡下、回 `SERVICE_SHUTDOWN`）——这和 Dubbo 的 `RejectedExecutionException` 处理策略一致。`inflightRequests`（排水期的在途计数）与 `accepting`（排水闸门）都是构造注入、客户端侧为 null。但 jaws 更简洁的地方在于：即使请求进了线程池，`processRequest` 里的 `handleAsync` + `thenAccept` 链也保证了**线程池线程不会被阻塞等待业务完成**——如果业务方法返回 `CompletableFuture`（比如 store 的挂起 pull），线程池线程在 `handleAsync` 返回后就释放了，`thenAccept` 回调在 CompletableFuture 完成的那条线程上执行写回。
 
 ## 6. 消费端响应回调：DefaultResponseFuture 与超时调度
 
@@ -540,25 +558,22 @@ Server Netty Event Loop
   │     提交到 serverExecutor 业务线程池
   │
   ├─ 4. processRequest()
-  │     messageHandler.handleAsync(channel, request)
+  │     messageHandler.handleAsync(request)
   │       → ProviderMessageHandler → NormalRequestHandler
   │         → provider.callAsync(request)
   │           → DefaultProvider.invoke(request)
   │             → method.invoke(ref, args)
   │             → 如果返回 CompletableFuture → .orTimeout().handle()
   │             → 如果返回普通值 → completedFuture(response)
-  │     .whenComplete((res, throwable) -> {
-  │         sendResponse(ctx, response);  // 编码响应 → ByteBuf → writeAndFlush
-  │         activeRequests.decrementAndGet();
-  │         RpcContext.destroy();
-  │     })
+  │     .handle(...) → .thenAccept(response -> sendResponse(ctx, response))  // 编码响应 → writeAndFlush
+  │       .whenComplete((v, e) -> { inflightRequests.decrementAndGet(); RpcContext.destroy(); })
   │
   ╰──── 网络传输 ────→
 
 Consumer Netty Event Loop
   │
   ├─ 5. NettyChannelHandler.processFrame()
-  │     解码响应 → messageHandler.handleAsync(channel, response)
+  │     解码响应 → messageHandler.handleAsync(response)
   │       → lambda: removeCallback(requestId)
   │         → responseFuture.onSuccess(response)
   │           → complete(response) 唤醒阻塞线程 / 就地执行回调
@@ -573,7 +588,21 @@ Consumer Netty Event Loop
 
 七层之间，**没有任何一层在 IO 线程上执行 `.get()` 或 `.join()`**。同步等待只发生在消费端业务线程主动调 `future.get()` 的场景——但异步模式下，业务代码拿到的是 `CompletableFuture`，根本不需要 `get()`。（消费端 `cluster.call` 与 Provider 端 handler 外层都已织入 Filter 链，见 §2。）
 
-## 9. 与 Dubbo 异步模型的对比
+## 9. 真实验证件：jaws-store 的挂起场景把异步逼到极限
+
+前八层讲的是机制，但机制在短调用里其实**验不出真伪**——业务方法几毫秒就返回，future 在 `handleAsync` 往回传的路上早就完成了，§5 的 `whenComplete` 立即触发，你分不清框架是真异步、还是每层同步返回只是签名长得像异步。jaws-store 的长轮询挂起（[jaws-store.md](jaws-store.md) §4.6）是这条异步链最硬的实战检验：它让一个请求**实实在在悬最多 15 秒**，逼着 §1–§5 的每一层都必须"完成前先松手"，任何一层偷偷 `.get()`/`.join()` 都会当场露馅。
+
+**它逼出的第一件事：worker 必须被释放，否则挂起就是自我 denial-of-service**。[MessageStore.getMessageAsync](https://github.com/javahongxi/jaws/blob/main/jaws-store/src/main/java/org/hongxi/jaws/store/MessageStore.java) 空读时把请求挂进 hold 表、`return` 一个尚未完成的 future，这个 future 原样穿过 §3 的 `handleAsync` → §4 的 `DefaultProvider.invoke`（命中 `value instanceof CompletableFuture` 分支，`.orTimeout(25s).handle(...)`）→ §5 的 `NettyChannelHandler.processRequest`，最后 `sendResponse` 挂在它的下游回调上。因为写响应是回调、不是顺序执行的下一行，§5 那个 `serverExecutor` worker 在注册完回调、`processRequest` 返回后就回池了。**反过来想**：只要 Provider 链上任一层改成同步等结果，一个挂起 pull 就会钉住一个 worker 整整 15 秒；broker 的派发池是 `min=max=200`（[jaws-store.md](jaws-store.md) §8 的定容），200 个并发空轮询就能把池 100% 占满、后续请求全被 `EagerThreadPoolExecutor` 的准入门槛拒掉——这正是 [jaws-store.md](jaws-store.md) §8 冷启动吃满池（`40002 full thread pool`）的同款形状，只不过那里的持锁者是写线程卡在 `putMessageLock` 上，这里的持锁者会是等 future 的读线程。挂起场景能同时挂很多 pull 而不炸池，本身就是"六层无一处阻塞"的实证。
+
+**它逼出的第二件事：跨线程完成 + 零交接要正确**。请求登记在 `serverExecutor` worker 上，可 future 最终是被另一条线程 `complete` 的——reput 线程（[ReputMessageService](https://github.com/javahongxi/jaws/blob/main/jaws-store/src/main/java/org/hongxi/jaws/store/ReputMessageService.java) 建完 CQ 索引后调 `notifyMessageArrive`）或 `StoreHoldScan` 超时兜底线程（[PullRequestHoldService](https://github.com/javahongxi/jaws/blob/main/jaws-store/src/main/java/org/hongxi/jaws/store/PullRequestHoldService.java)）。这正是 §6.1 表格第一行「完成前注册回调 → 完成线程就地执行」的活样本：`complete` 沿同一条 `handle/thenAccept` 链把响应帧在**触发唤醒的那条线程**上编码写出，没有把写回再投回线程池、也就没有第二次线程切换。链路能这么接的前提，是 store 端契约七个方法全返回 `CompletableFuture`（§8 数据流的最右列），把"发现新消息的人"和"持有响应的人"用同一个 future 缝合起来。
+
+**它逼出的第三件事：消费端也不占线程，闭环才成立**。回程到消费端，[StoreConsumer](https://github.com/javahongxi/jaws/blob/main/jaws-store/src/main/java/org/hongxi/jaws/store/client/StoreConsumer.java) 的泵是 `pullAsync(...).whenComplete(onPullResult)`——发出即返回、回调里再装填下一轮，泵线程（`pumpExecutor`）在这 15 秒里同样没有 park。于是端到端**两侧都没有任何线程为一次挂起而被按住**：这才是 [jaws-store.md](jaws-store.md) §4.3 那句"延迟趋近 push、成本趋近 pull"能同时成立的根因——不是靠多开线程扛住挂起，而是挂起本身不耗电。
+
+**连优雅停机都被它验到**。一个"按设计比客户端活得久、且对端断连永远不会触发服务端完成"的挂起 future，是全链路异步最容易被排水拖死的边角。[StoreBroker](https://github.com/javahongxi/jaws/blob/main/jaws-store/src/main/java/org/hongxi/jaws/store/StoreBroker.java) 的关机会在 `unexport()` 优雅排水之前先调 `releaseHeldPulls()`，把 hold 表里的挂起 pull 以当前空读就地 `complete` 掉——走的就是上面同一条完成链，让排水不必为一个对端早已消失的请求干等满挂起窗口。
+
+两处诚实的取舍（不是反例，是代价的转移）：其一，`complete` 前先同步跑一次 `getMessage`（读盘 + 解码）再级联到写帧，所以响应编码与 `writeAndFlush` 顺带压在了 reput 线程上——这是 §6.1「零交接」省掉一次线程池 hop 的另一面，reput 线程不再纯粹只做建索引。其二，这条链上唯一的同步兜底是 §4 的 `orTimeout(25s)` 看门狗，它不阻塞线程（定时器触发 `exceptionally`），但提醒你：全链路异步把"线程等待"换成了"注册回调 + 一个超时哨兵"，哨兵仍是活性保障所必需。换句话说，异步省掉的从来不是超时逻辑，而是那根 park 住的线程。
+
+## 10. 与 Dubbo 异步模型的对比
 
 Dubbo 的异步演进经历了三个阶段：
 
@@ -589,7 +618,7 @@ Provider 端的差异更明显。Dubbo 的 `AsyncRpcResult` 是一个专门的�
 
 传输层方面，Dubbo 的 `ExchangeHandler.reply()` 返回 `CompletableFuture<Object>`，与 jaws 的 `MessageHandler.handleAsync()` 设计同构。两者都认识到：**传输层接口必须是异步的，否则上层异步会被 IO 线程的同步调用链打断**。
 
-## 10. 写在最后：异步是一种架构决策，不是一个 API
+## 11. 写在最后：异步是一种架构决策，不是一个 API
 
 回顾 jaws 的异步全链路，最深刻的体会是：**异步不是加一个 `async` 关键字或返回一个 `Future` 的事，它是一个贯穿消费端代理、Cluster 层、传输层、Provider 端、业务实现的架构决策**。任何一层用了同步模型，整条链路的异步就被打断。
 
@@ -599,7 +628,7 @@ jaws 的选择是：
 - **Filter 链**：`Filter.filter()` 返回 `CompletableFuture`，约定 `callAsync` + `thenApply`/`whenComplete` 组合，异步是接口硬契约
 - **传输层**：`MessageHandler.handleAsync()` 是一等公民的异步契约
 - **Provider 端**：`invoke()` 返回 `CompletableFuture<Response>`，自动适配同步/异步业务方法
-- **IO 层**：`whenComplete` 写回响应，event loop 零阻塞
+- **IO 层**：`thenAccept` 写回响应，event loop 零阻塞
 - **响应回调**：`DefaultResponseFuture` + `ScheduledThreadPoolExecutor` 超时调度（removeOnCancel），传输无关
 - **容错层**：`FailbackRegistry` 注册补偿异步重试（集群层 `FailbackCluster` 已移除，异步重试收敛到 registry 层）
 
