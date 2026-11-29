@@ -189,6 +189,25 @@ swap-list（requestsWrite/requestsRead 双列表 + ReentrantLock/Condition）让
 
 `MappedFileQueue.flush()` 先刷旧文件再返回最后文件的 flushed 前沿，保证返回值是真实的持久性边界。
 
+### 5.2 断电边界：哪些消息丢、哪些不丢
+
+断电会不会丢消息，判定只依赖一处顺序：[GroupCommitService](../jaws-store/src/main/java/org/hongxi/jaws/store/GroupCommitService.java) 里 `request.future.complete(null)` 排在 `commitLog.flush()` 返回之后——**`force(false)` 已获内核"数据到盘"的承诺，才回 PUT_OK**。于是时间线按断电时刻分四段：
+
+| 断电时刻 | 磁盘上 | 生产者拿到的 ACK | 后果 |
+|---|---|---|---|
+| append 进 mmap 后、fsync 前 | ❌ 无 | ❌ 无 | 脏页蒸发；但该批从未被确认，生产者按写失败重试 |
+| **`flush()` 执行中途** | 部分页已落（见下） | ❌ 无（future 未 complete） | 同上：组提交整批未 ACK，重试兜住 |
+| fsync 返回后、ACK 送达前 | ✅ 有 | ❌ 未达 | 生产者重发 → **重复**而非丢失 |
+| ACK 送达后 | ✅ 有 | ✅ 有 | 安全 |
+
+即同步刷盘的承诺是 **at-least-once**：没回 ACK 的一律算没写进去（客户端重试），回了 ACK 的必在盘上；代价是第三段的窗口产生重复，需下游幂等——与 RocketMQ 同步刷盘的保证边界同口径。丢"未提交"不算违约：`future.orTimeout` 到点回 `FLUSH_TIMEOUT` 本就是给这个窗口设计的显式失败出口。
+
+fsync 中途断电留下的**撕裂尾巴**由恢复吸收：`force(false)` 的持久化单位是 4KB 页而非一条记录，中断时跨页边界的记录可能前半在盘、后半为零；§6 的 [CommitLog.recover()](../jaws-store/src/main/java/org/hongxi/jaws/store/CommitLog.java) 对末文件逐记录验 `size`/`magic`/长度，第一条非法即 break、把 wrotePosition 钉在最后一个有效记录之后——撕裂尾被截断，有效前缀完整保留，不会读到半条消息。
+
+`MappedFileQueue.flush()` 的**先旧后新**循环次序在这里第二次起作用：任意中断点上，已 force 的永远是序列前缀，返回的 frontier 只承认真已持久化的位置，**绝不高估**——等待中的请求因此不会因前沿虚进而被提前 ACK。若反过来先刷新文件，才可能出现"中间有洞、前沿却声称刷到"的恢复噩梦。
+
+还剩一个理论窄缝：`force(false)` 不刷 inode 元数据（§5 首段），**新建文件**极端情况下可能连"存在/尺寸"都随元数据回退。缓解有两层——§3.3 的 warmUp 在新文件创建即逐页触碰并 force，块与数据页早已就位；ext4 类文件系统的 journal 本身秒级提交元数据。要彻底封死需 `force(true)` + 父目录 fsync，延迟代价明显，RocketMQ 与本模块都选择不付。
+
 ## 6. 重启恢复：原物权威，派生物可重算
 
 [MessageStore.start()](../jaws-store/src/main/java/org/hongxi/jaws/store/MessageStore.java) 的恢复策略刻意不做 checkpoint：
