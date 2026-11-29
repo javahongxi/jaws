@@ -156,6 +156,22 @@ CQ 是**派生物**：独立 1s 刷盘节拍、不参与组提交、无任何持
 
 jaws-store 按同款语义补齐：`StoreConsumer` 的 `pumpExecutor` 本就是 `ScheduledExecutorService`（缓存阈值 50ms、错误重投 1s 已在用），仅在**短轮询且空结果**时把下一轮改为 `schedule(shortPollingIntervalMillis)`（默认 1s，对齐 RocketMQ 暂停档），其余一律立即重投——长轮询默认路径行为不变。测试见 §10 的 `shortPollingSpacesOutEmptyPulls`（靠 `getPullCount()` 数出退避后的请求密度）。
 
+### 4.6 挂起的实体：incomplete future 如何一路压住响应帧不写
+
+§4.3 讲了三道竞态防线、§7 断言"挂起对 jaws 协议就是一次响应来得晚的普通异步调用"，这里把那句断言落到框架接线上——**"挂起"从头到尾没有阻塞任何线程，它压住的不是线程而是响应帧的写出**。整条链要跨到 jaws-core 才闭合，store 侧只负责"交出一个尚未完成的 future"。
+
+**store 侧交出的就是那个 future**：空读时 [MessageStore.getMessageAsync](../jaws-store/src/main/java/org/hongxi/jaws/store/MessageStore.java) 把 `HoldRequest` 挂进 holdTable，`return request.future`——此刻它 incomplete。[StoreBroker](../jaws-store/src/main/java/org/hongxi/jaws/store/StoreBroker.java) 的 `pullAsync` 原样把它作为业务方法返回值交给 RPC 层。
+
+**DefaultProvider 认出返回值是 CompletableFuture，把响应 future 串到它下游**：jaws-core [DefaultProvider.invoke](../jaws-core/src/main/java/org/hongxi/jaws/rpc/DefaultProvider.java) 反射调用后判 `value instanceof CompletableFuture`，命中就 `future.orTimeout(...)`（§4.4 的 25s provider 看门狗落在这）再接 `.handle((result, throwable) -> 打包 DefaultResponse)`。于是**框架返回的这个 `CompletableFuture<Response>` 是否完成，完全取决于 `request.future`**——它挂着，`handle` 就不触发。同步业务方法则走另一分支当场 `completedFuture`，挂起路径专属于"返回 future 的异步方法"。
+
+**RequestHandler 只再 `thenApply` 一层，链仍是一根**：[AbstractRequestHandler.callAsync](../jaws-core/src/main/java/org/hongxi/jaws/transport/AbstractRequestHandler.java) → [NormalRequestHandler.doHandleAsync](../jaws-core/src/main/java/org/hongxi/jaws/transport/NormalRequestHandler.java) 对响应 future 只做 `thenApply(设 serializationNumber)`，全程不 join、不 park。
+
+**真正把"写响应"挂到 future 完成后的是传输层终点**：jaws 二进制协议服务端 [NettyChannelHandler.processRequest](../jaws-core/src/main/java/org/hongxi/jaws/transport/netty/NettyChannelHandler.java) 拿到 `handleAsync(request)` 的 future 后，链是 `.handle(打包).thenAccept(response -> sendResponse(ctx, response))`，而 `sendResponse` 才做 `JawsCodec.encode` + `channel().writeAndFlush(buf)`。**`writeAndFlush` 位于 `thenAccept` 回调里，future 不完成它就不执行**——这就是"悬着不发"的全部机制。承载它的 `processRequest` 由 `serverExecutor` 的某个 worker 执行，注册完回调即返回，worker 随即被释放去处理别的请求；这也解释了为什么挂起不占业务线程。（HTTP/1.1 的 [HttpRequestHandler.dispatch](../jaws-core/src/main/java/org/hongxi/jaws/transport/http/HttpRequestHandler.java) 与 HTTP/2 wire 侧是同款 `handleAsync(...).thenAccept(写响应)` 形状，只是编码与帧不同。）
+
+**唤醒即点亮整条链**：[PullRequestHoldService.wakeup](../jaws-store/src/main/java/org/hongxi/jaws/store/PullRequestHoldService.java) 里 `request.future.complete(getMessage(...))` 一旦执行，`complete` 会**同步、就地**跑完所有下游回调——`DefaultProvider.handle` 包 Response → `NormalRequestHandler.thenApply` → `NettyChannelHandler.thenAccept` → `sendResponse` 写帧。执行线程就是触发 wakeup 的那条（reput 的 `notifyMessageArrive` 路径，或 `StoreHoldScan` 超时兜底路径），**零额外线程交接**。这也回扣 §4.2 的顺序契约：`complete` 前先跑 `getMessage` 取索引，索引就绪才发帧，被唤醒的 pull 必定读得到。
+
+**与 RocketMQ 唤醒形态的差别**：RocketMQ 的 `PullRequestHoldService` 唤醒走 `executeRequestWhenWakeup`——把整条 `PullRequest` 重新投进 `pullMessageExecutor` 重跑一遍拉取再回写（见 [挂起请求唤醒链路精读](mq/rocketmq-挂起请求唤醒链路.md)）。这里不重投：`complete` 里已经同步做完二次 `getMessage`，响应 future 直接被填，写出挂在同一条完成链上。前者是"重跑请求"，后者是"完成一个早就挂好的 future"——前者需要一个专用线程池承接重跑，后者把写回压回触发线程。链路能这么接的前提是 store 全程返回 `CompletableFuture`（§7 契约七个方法全异步），这是 jaws 全链路异步（另见 [async-full-chain.md](async-full-chain.md)）在存储上的真实用场。
+
 ## 5. 刷盘：两种策略一个基类
 
 先钉死数据路径的两个阶段。mmap 映射后，全局锁内那次 memcpy（`mappedByteBuffer.slice().put(...)`）**写的就是 page cache 本身**——堆外切片经页表直接映射到内核页，没有 write 系统调用，也不存在"堆 → page cache"的第二次拷贝（普通 write 路径才有这次内核拷贝）；但此时数据只是脏页，断电即丢。真正的落盘步骤是 [MappedFile.flush()](../jaws-store/src/main/java/org/hongxi/jaws/store/MappedFile.java) 里的 `fileChannel.force(false)`——mmap 场景下 fsync 的对应物（msync），把该文件脏页写回磁盘并等待设备确认，毫秒级重操作；`false` 表示不额外强刷元数据：文件长度在 map 时已定死，追加写不改文件尺寸。下表中"已进 page cache"指只完成第一阶段，两种策略里的"fsync"一律指第二阶段的 `force(false)`。
@@ -244,7 +260,7 @@ fsync 中途断电留下的**撕裂尾巴**由恢复吸收：`force(false)` 的�
 | broker 发现 | directUrl 逗号分隔多 broker，或注册中心 5s diff 刷新；上线建连展开订阅、下线停泵保留位点 | NameServer 路由 + rebalance 触发的最小替代（不做队列分配） |
 | 位点进度 | 客户端只有 `subscription.pullOffset` 一份内存值：attach 时向 broker 问一次，每批消费完提交回去（§7.3），本地不落盘 | RocketMQ 的 `RemoteBrokerOffsetStore` 额外维护内存表，因为它的提交是 5s 攒批、需要聚合点；这里 per-batch 提交，聚合点是 pullOffset 本身 |
 
-RPC 契约 [StoreService](../jaws-store/src/main/java/org/hongxi/jaws/store/StoreService.java) 有七个方法，均返回 CompletableFuture：`putAsync(StoreMessage)`、`putBatchAsync(List<StoreMessage>)`（显式批量，§7.2）、`pullAsync(topic, queueId, offset, maxBatch, suspendTimeoutMillis)`、`brokerInfoAsync()`（上报 brokerName，消费端位点的身份锚点），以及 `queryOffsetAsync` / `commitOffsetAsync` / `maxOffsetAsync`（§7.3：组进度读写 + 队列尾部）。长轮询的挂起对 jaws 协议就是一次"响应来得晚的普通异步调用"——provider 端全链路异步（返回 future 即挂起，不占业务线程等待）在这里拿到了真实场景，15s/30s/25s 的三级预算见 §4.4。本模块只导出这一个契约：没有额外的运维查询面，诊断靠日志（§1）。
+RPC 契约 [StoreService](../jaws-store/src/main/java/org/hongxi/jaws/store/StoreService.java) 有七个方法，均返回 CompletableFuture：`putAsync(StoreMessage)`、`putBatchAsync(List<StoreMessage>)`（显式批量，§7.2）、`pullAsync(topic, queueId, offset, maxBatch, suspendTimeoutMillis)`、`brokerInfoAsync()`（上报 brokerName，消费端位点的身份锚点），以及 `queryOffsetAsync` / `commitOffsetAsync` / `maxOffsetAsync`（§7.3：组进度读写 + 队列尾部）。长轮询的挂起对 jaws 协议就是一次"响应来得晚的普通异步调用"——provider 端全链路异步（返回 future 即挂起，不占业务线程等待）在这里拿到了真实场景（框架侧接线见 §4.6），15s/30s/25s 的三级预算见 §4.4。本模块只导出这一个契约：没有额外的运维查询面，诊断靠日志（§1）。
 
 同一 host:port 上的服务键 `group/interfaceName/version` 仅靠 interfaceName 区分——曾经把一份 `StoreAdminService` 与 `StoreService` 导出到同一端口，用以验证多 provider 同通道共存（`AbstractTransportFactory` 按 host:port 复用同一个 server）；该能力属 jaws-core，与存储引擎无关，契约已移除。
 
