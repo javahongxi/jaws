@@ -150,31 +150,11 @@ public class StoreConsumer {
     private volatile boolean stopped;
 
     /** A subscription as declared by the user, expanded per broker at runtime. */
-    private static class Template {
-        final String topic;
-        final int queueId;
-        final MessageListener listener;
-
-        Template(String topic, int queueId, MessageListener listener) {
-            this.topic = topic;
-            this.queueId = queueId;
-            this.listener = listener;
-        }
+    private record Template(String topic, int queueId, MessageListener listener) {
     }
 
-    private static class BrokerConnection {
-        final String address;
-        final ReferenceConfig<StoreService> referenceConfig;
-        final StoreService storeService;
-        final String brokerName;
-
-        BrokerConnection(String address, ReferenceConfig<StoreService> referenceConfig,
-                         StoreService storeService, String brokerName) {
-            this.address = address;
-            this.referenceConfig = referenceConfig;
-            this.storeService = storeService;
-            this.brokerName = brokerName;
-        }
+    private record BrokerConnection(String address, ReferenceConfig<StoreService> referenceConfig,
+                                    StoreService storeService, String brokerName) {
     }
 
     private static class Subscription {
@@ -300,10 +280,10 @@ public class StoreConsumer {
             throw new IllegalStateException("Failed to fetch broker identity from " + address, e);
         }
         for (BrokerConnection existing : brokers.values()) {
-            if (existing.brokerName.equals(brokerName)) {
+            if (existing.brokerName().equals(brokerName)) {
                 reference.destroy();
                 throw new IllegalStateException("Duplicate brokerName '" + brokerName + "' at " + address
-                        + " and " + existing.address + "; multi-master needs distinct names");
+                        + " and " + existing.address() + "; multi-master needs distinct names");
             }
         }
         BrokerConnection connection = new BrokerConnection(address, reference, storeService, brokerName);
@@ -322,9 +302,9 @@ public class StoreConsumer {
         }
         brokers.put(address, connection);
         for (Template template : templates.values()) {
-            Subscription subscription = new Subscription(connection, template.topic, template.queueId, template.listener);
-            subscription.pullOffset = starts.get(template.topic + "@" + template.queueId);
-            subscriptions.put(brokerName + "@" + template.topic + "@" + template.queueId, subscription);
+            Subscription subscription = new Subscription(connection, template.topic(), template.queueId(), template.listener());
+            subscription.pullOffset = starts.get(template.topic() + "@" + template.queueId());
+            subscriptions.put(brokerName + "@" + template.topic() + "@" + template.queueId(), subscription);
             pumpExecutor.execute(() -> pump(subscription));
         }
         log.info("Broker attached: {} ({}), {} subscription(s)", brokerName, address, templates.size());
@@ -350,16 +330,16 @@ public class StoreConsumer {
         }
         Map<String, CompletableFuture<OffsetResult>> queries = new HashMap<>();
         for (Template template : templates.values()) {
-            queries.put(template.topic + "@" + template.queueId,
-                    connection.storeService.queryOffsetAsync(consumerGroup, template.topic, template.queueId));
+            queries.put(template.topic() + "@" + template.queueId(),
+                    connection.storeService().queryOffsetAsync(consumerGroup, template.topic(), template.queueId()));
         }
         Map<String, Long> starts = new HashMap<>();
         List<String> fresh = new ArrayList<>();
         for (Map.Entry<String, CompletableFuture<OffsetResult>> entry : queries.entrySet()) {
-            OffsetResult result = await(entry.getValue(), "offset query", connection.brokerName, entry.getKey());
+            OffsetResult result = await(entry.getValue(), "offset query", connection.brokerName(), entry.getKey());
             if (result == null) {
                 throw new IllegalStateException("Empty offset answer for " + entry.getKey()
-                        + " on " + connection.brokerName);
+                        + " on " + connection.brokerName());
             }
             if (result.isFound()) {
                 starts.put(entry.getKey(), result.getOffset());
@@ -373,20 +353,20 @@ public class StoreConsumer {
         Map<String, CompletableFuture<Long>> tails = new HashMap<>();
         for (String key : fresh) {
             Template template = templates.get(key);
-            tails.put(key, connection.storeService.maxOffsetAsync(template.topic, template.queueId));
+            tails.put(key, connection.storeService().maxOffsetAsync(template.topic(), template.queueId()));
         }
         Map<String, Long> bootstrapped = new HashMap<>();
         for (Map.Entry<String, CompletableFuture<Long>> entry : tails.entrySet()) {
-            Long tail = await(entry.getValue(), "max offset query", connection.brokerName, entry.getKey());
+            Long tail = await(entry.getValue(), "max offset query", connection.brokerName(), entry.getKey());
             if (tail == null) {
                 throw new IllegalStateException("Empty max offset answer for " + entry.getKey()
-                        + " on " + connection.brokerName);
+                        + " on " + connection.brokerName());
             }
             starts.put(entry.getKey(), tail);
             bootstrapped.put(entry.getKey(), tail);
         }
         log.info("Group {} is new on {}, starting {} queue(s) at the tail: {}",
-                consumerGroup, connection.brokerName, bootstrapped.size(), bootstrapped);
+                consumerGroup, connection.brokerName(), bootstrapped.size(), bootstrapped);
         return starts;
     }
 
@@ -415,22 +395,22 @@ public class StoreConsumer {
         for (Template template : templates.values()) {
             LeaseResult result;
             try {
-                result = connection.storeService.claimLeaseAsync(consumerGroup, template.topic, template.queueId,
+                result = connection.storeService().claimLeaseAsync(consumerGroup, template.topic(), template.queueId(),
                         consumerId, consumerLeaseMillis).get(OFFSET_QUERY_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 releaseLeases(connection, claimed);
-                throw new IllegalStateException("Interrupted claiming lease for " + template.topic + "@"
-                        + template.queueId + " on " + connection.brokerName, e);
+                throw new IllegalStateException("Interrupted claiming lease for " + template.topic() + "@"
+                        + template.queueId() + " on " + connection.brokerName(), e);
             } catch (Exception e) {
                 releaseLeases(connection, claimed);
-                throw new IllegalStateException("Lease claim failed for " + template.topic + "@"
-                        + template.queueId + " on " + connection.brokerName, e);
+                throw new IllegalStateException("Lease claim failed for " + template.topic() + "@"
+                        + template.queueId() + " on " + connection.brokerName(), e);
             }
             if (!result.isGranted()) {
                 releaseLeases(connection, claimed);
-                throw new IllegalStateException("Queue " + template.topic + "@" + template.queueId + " on "
-                        + connection.brokerName + " is held by another consumer of group " + consumerGroup
+                throw new IllegalStateException("Queue " + template.topic() + "@" + template.queueId() + " on "
+                        + connection.brokerName() + " is held by another consumer of group " + consumerGroup
                         + (result.getHolder() == null ? "" : " (" + result.getHolder() + ")"));
             }
             claimed.add(template);
@@ -450,15 +430,15 @@ public class StoreConsumer {
             if (!subscription.active) {
                 continue;
             }
-            subscription.broker.storeService.renewLeaseAsync(consumerGroup, subscription.topic,
+            subscription.broker.storeService().renewLeaseAsync(consumerGroup, subscription.topic,
                             subscription.queueId, consumerId)
                     .whenComplete((result, ex) -> {
                         if (ex != null) {
                             log.warn("Lease renew failed for {}@{}@{}",
-                                    subscription.broker.brokerName, subscription.topic, subscription.queueId, ex);
+                                    subscription.broker.brokerName(), subscription.topic, subscription.queueId, ex);
                         } else if (!result.isGranted()) {
                             log.warn("Lease renew rejected for {}@{}@{}, a pull will re-claim or stand down",
-                                    subscription.broker.brokerName, subscription.topic, subscription.queueId);
+                                    subscription.broker.brokerName(), subscription.topic, subscription.queueId);
                         }
                     });
         }
@@ -468,11 +448,11 @@ public class StoreConsumer {
     private void releaseLeases(BrokerConnection connection, List<Template> templatesToRelease) {
         for (Template template : templatesToRelease) {
             try {
-                connection.storeService.releaseLeaseAsync(consumerGroup, template.topic, template.queueId, consumerId)
+                connection.storeService().releaseLeaseAsync(consumerGroup, template.topic(), template.queueId(), consumerId)
                         .get(2, TimeUnit.SECONDS);
             } catch (Exception e) {
                 log.warn("Lease release failed for {}@{}@{} on {}",
-                        connection.brokerName, template.topic, template.queueId, consumerId, e);
+                        connection.brokerName(), template.topic(), template.queueId(), consumerId, e);
             }
         }
     }
@@ -516,7 +496,7 @@ public class StoreConsumer {
         if (!subscription.active) {
             return;
         }
-        subscription.broker.storeService.commitOffsetAsync(consumerGroup, consumerId, subscription.topic,
+        subscription.broker.storeService().commitOffsetAsync(consumerGroup, consumerId, subscription.topic,
                         subscription.queueId, offset, increaseOnly)
                 .whenComplete((result, ex) -> {
                     if (ex != null) {
@@ -538,8 +518,8 @@ public class StoreConsumer {
                 subscriptions.remove(entry.getKey());
             }
         }
-        connection.referenceConfig.destroy();
-        log.info("Broker detached: {} ({})", connection.brokerName, address);
+        connection.referenceConfig().destroy();
+        log.info("Broker detached: {} ({})", connection.brokerName(), address);
     }
 
     /**
@@ -584,7 +564,7 @@ public class StoreConsumer {
             pumpExecutor.schedule(() -> pump(subscription), 50, TimeUnit.MILLISECONDS);
             return;
         }
-        subscription.broker.storeService.pullAsync(consumerGroup, consumerId, subscription.topic,
+        subscription.broker.storeService().pullAsync(consumerGroup, consumerId, subscription.topic,
                         subscription.queueId, subscription.pullOffset,
                         pullBatchSize, suspendTimeoutMillis)
                 .whenComplete((result, ex) -> onPullResult(subscription, result, ex));
@@ -594,7 +574,7 @@ public class StoreConsumer {
         if (stopped || !subscription.active) {
             return;
         }
-        String brokerName = subscription.broker.brokerName;
+        String brokerName = subscription.broker.brokerName();
         if (ex != null) {
             log.warn("Pull failed for {}@{}@{}, retry in 1s", brokerName, subscription.topic, subscription.queueId, ex);
             pumpExecutor.schedule(() -> pump(subscription), 1000, TimeUnit.MILLISECONDS);
@@ -641,7 +621,7 @@ public class StoreConsumer {
                 // this pump stands down for good — exclusivity means one reader per queue.
                 LeaseResult reclaim;
                 try {
-                    reclaim = subscription.broker.storeService.claimLeaseAsync(consumerGroup, subscription.topic,
+                    reclaim = subscription.broker.storeService().claimLeaseAsync(consumerGroup, subscription.topic,
                             subscription.queueId, consumerId, consumerLeaseMillis)
                             .get(OFFSET_QUERY_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
                 } catch (Exception e) {
@@ -699,20 +679,20 @@ public class StoreConsumer {
                 continue;
             }
             try {
-                subscription.broker.storeService.releaseLeaseAsync(consumerGroup, subscription.topic,
+                subscription.broker.storeService().releaseLeaseAsync(consumerGroup, subscription.topic,
                         subscription.queueId, consumerId).get(2, TimeUnit.SECONDS);
             } catch (Exception e) {
                 if (isBrokerUnreachable(e)) {
                     log.debug("Skipping lease hand-back for {}@{}@{}: broker unreachable",
-                            subscription.broker.brokerName, subscription.topic, subscription.queueId);
+                            subscription.broker.brokerName(), subscription.topic, subscription.queueId);
                 } else {
                     log.warn("Lease release on shutdown failed for {}@{}@{}",
-                            subscription.broker.brokerName, subscription.topic, subscription.queueId, e);
+                            subscription.broker.brokerName(), subscription.topic, subscription.queueId, e);
                 }
             }
         }
         for (BrokerConnection connection : brokers.values()) {
-            connection.referenceConfig.destroy();
+            connection.referenceConfig().destroy();
         }
         brokers.clear();
         subscriptions.clear();

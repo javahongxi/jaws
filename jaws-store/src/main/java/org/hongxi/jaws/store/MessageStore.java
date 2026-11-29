@@ -334,14 +334,13 @@ public class MessageStore implements ReputMessageService.DispatchListener {
             }
         }
         if (config.isSyncFlush() && maxEndOffset >= 0) {
-            long flushOffset = maxEndOffset;
-            return commitLog.submitFlush(flushOffset)
+            return commitLog.submitFlush(maxEndOffset)
                     .thenApply(v -> results)
                     .exceptionally(ex -> {
                         List<PutResult> timedOut = new ArrayList<>(results.size());
-                        for (int i = 0; i < results.size(); i++) {
-                            timedOut.add(results.get(i).isOk()
-                                    ? new PutResult(PutStatus.FLUSH_TIMEOUT) : results.get(i));
+                        for (PutResult result : results) {
+                            timedOut.add(result.isOk()
+                                    ? new PutResult(PutStatus.FLUSH_TIMEOUT) : result);
                         }
                         return timedOut;
                     });
