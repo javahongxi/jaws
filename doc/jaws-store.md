@@ -306,9 +306,9 @@ RPC 契约 [StoreService](../jaws-store/src/main/java/org/hongxi/jaws/store/Stor
 
 **起点引导策略**：无记录 = 新组 = 从队列尾部起，与 `CONSUME_FROM_LAST_OFFSET` 同结论——**代价是一个新组不会重放已存在的积压**（RocketMQ 用户熟悉的坑，这里按它的默认值复刻）。刻意不开放 `CONSUME_FROM_FIRST_OFFSET` / `CONSUME_FROM_TIMESTAMP`，也没有 resetOffsetByTime：要历史数据只能让应用自己拿 `pullAsync` 从 0 拉（契约本来就接受任意 offset）。仍然不做的还有：topic 删除时级联清位点（`cleanOffsetByTopic`）、广播模式 per-clientId 位点及其过期扫描（`BroadcastOffsetManager`）、位点过期清理。测试见 §10 的 ConsumerOffsetStoreTest（引擎侧 6 例）与 StoreOffsetRpcTest（协议侧 9 例，含两个租约用例）——后者 `secondInstanceResumesFromTheBroker` 断言零重放，`newGroupStartsAtTheQueueTail` 断言积压被跳过。
 
-## 8. 协议验证发现：冷启动突发熔断案例
+## 8. 协议验证发现：冷启动突发框架熔断案例
 
-这是 store 作为验证件的核心产出：`COUNT=5000 MODE=async` 首跑即熔断（`No available references`），benchmark 的稳态压测从未暴露过这条路径。
+这是 store 作为验证件的核心产出：`COUNT=5000 MODE=async` 首跑即因客户端连续错误触发框架熔断（`No available references`，见 jaws-core `AbstractClient` 的 error fusing），benchmark 的稳态压测从未暴露过这条路径。
 
 **定位方法**：突发窗口短于 30ms，单次 jstack 必然错过；在 producer 启动后连续密集采样 30~40 张线程 dump，才抓到 200 个业务线程的集体阻塞现场。
 
@@ -320,7 +320,7 @@ RPC 契约 [StoreService](../jaws-store/src/main/java/org/hongxi/jaws/store/Stor
 | 2 | 零容量队列准入上限：jaws 默认 `workerQueueSize=0`，`maxSubmittedTasks = maxWorkerThreads + queueSize = 200`，在途超 200 即 fail-fast | EXHAUSTED 日志 `task: 542 (completed: 342)`；EagerThreadPoolExecutor 容量公式                   | broker 配 `minWorkerThreads=200`（prestart 全池，首波不付建线程成本）+ `workerQueueSize>0`（当时取 1000，现取 1800）——该参数是**准入额度而不是队长**，取值按 Σ 客户端 inflight 定；语义、公式与为什么不照抄 RocketMQ 的 `10000` 见 §8.1 |
 | 3 | 客户端无流控：tight async loop 无限放大突发                                                                                          | 窗口 512 仍打满 200 线程的对照实验                                                              | StoreProducer 加 Semaphore inflight 窗口                                                                                                                                                                                                |
 
-**结论**："线程池耗尽"未必是业务慢——可能是类初始化锁，也可能是准入上限；存储型 broker 的冷启动毛刺必须用突发窗口内的密集采样定位，稳态 CPU 热点与单次 dump 都会误判。修复后同一负载从"首跑熔断"到 20000 条 async 全收（§10）。
+**结论**："线程池耗尽"未必是业务慢——可能是类初始化锁，也可能是准入上限；存储型 broker 的冷启动毛刺必须用突发窗口内的密集采样定位，稳态 CPU 热点与单次 dump 都会误判。修复后同一负载从"首跑触发框架熔断"到 20000 条 async 全收（§10）。
 
 ### 8.1 派发池准入线：额度而非队长，以及为什么不补队头清理
 
