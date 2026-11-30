@@ -170,7 +170,7 @@ jaws-store 按同款语义补齐：`StoreConsumer` 的 `pumpExecutor` 本就是 
 
 **唤醒即点亮整条链**：[PullRequestHoldService.wakeup](../jaws-store/src/main/java/org/hongxi/jaws/store/PullRequestHoldService.java) 里 `request.future.complete(getMessage(...))` 一旦执行，`complete` 会**同步、就地**跑完所有下游回调——`DefaultProvider.handle` 包 Response → `NormalRequestHandler.thenApply` → `NettyChannelHandler.thenAccept` → `sendResponse` 写帧。执行线程就是触发 wakeup 的那条（reput 的 `notifyMessageArrive` 路径，或 `StoreHoldScan` 超时兜底路径），**零额外线程交接**。这也回扣 §4.2 的顺序契约：`complete` 前先跑 `getMessage` 取索引，索引就绪才发帧，被唤醒的 pull 必定读得到。
 
-**与 RocketMQ 唤醒形态的差别**：RocketMQ 的 `PullRequestHoldService` 唤醒走 `executeRequestWhenWakeup`——把整条 `PullRequest` 重新投进 `pullMessageExecutor` 重跑一遍拉取再回写（见 [挂起请求唤醒链路精读](mq/rocketmq-挂起请求唤醒链路.md)）。这里不重投：`complete` 里已经同步做完二次 `getMessage`，响应 future 直接被填，写出挂在同一条完成链上。前者是"重跑请求"，后者是"完成一个早就挂好的 future"——前者需要一个专用线程池承接重跑，后者把写回压回触发线程。链路能这么接的前提是 store 全程返回 `CompletableFuture`（§7 契约七个方法全异步），这是 jaws 全链路异步（另见 [async-full-chain.md](async-full-chain.md)）在存储上的真实用场。
+**与 RocketMQ 唤醒形态的差别**：RocketMQ 的 `PullRequestHoldService` 唤醒走 `executeRequestWhenWakeup`——把整条 `PullRequest` 重新投进 `pullMessageExecutor` 重跑一遍拉取再回写（见 [挂起请求唤醒链路精读](mq/rocketmq-挂起请求唤醒链路.md)）。这里不重投：`complete` 里已经同步做完二次 `getMessage`，响应 future 直接被填，写出挂在同一条完成链上。前者是"重跑请求"，后者是"完成一个早就挂好的 future"——前者需要一个专用线程池承接重跑，后者把写回压回触发线程。链路能这么接的前提是 store 全程返回 `CompletableFuture`（§7 契约七个方法全异步），这是 jaws 全链路异步在存储上的真实用场；框架层的同款对照——RocketMQ 缺"接口返回 future"契约、唤醒走"重投重跑"而非 future "就地完成"——见 [async-full-chain.md](async-full-chain.md) §10。
 
 ## 5. 刷盘：两种策略一个基类
 
