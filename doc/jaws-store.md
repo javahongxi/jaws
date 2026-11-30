@@ -6,15 +6,15 @@ jaws-store 是 jaws 仓库内的存储引擎实践模块（约 4.6k 行 main + 1
 
 ## 1. 定位与边界
 
-| 维度 | 做 | 不做（声明式简化） |
-|---|---|---|
-| 存储内核 | mmap CommitLog + ConsumeQueue + 异步 reput 建索引（失败持位重试、越界熔断写，§4.2）+ 过期文件回收 / 磁盘水位（§6.1） | IndexFile（按 key/tag 旁路检索）、多路径存储 |
-| 持久性 | 异步刷盘节拍器 + SYNC_FLUSH 组提交 | HA 主从复制、Dledger |
+| 维度     | 做                                                                                                                                                                                                            | 不做（声明式简化）                                                                                 |
+|----------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|----------------------------------------------------------------------------------------------------|
+| 存储内核 | mmap CommitLog + ConsumeQueue + 异步 reput 建索引（失败持位重试、越界熔断写，§4.2）+ 过期文件回收 / 磁盘水位（§6.1）                                                                                          | IndexFile（按 key/tag 旁路检索）、多路径存储                                                       |
+| 持久性   | 异步刷盘节拍器 + SYNC_FLUSH 组提交                                                                                                                                                                            | HA 主从复制、Dledger                                                                               |
 | 消费模型 | 长轮询拉取、批量拉取、**broker 端位点权威 + 提交链路**（§7.3），客户端不留副本；订阅类型取 Pulsar 四式中的 **Exclusive，且做成服务端不变量**——消费者身份 + 租约，同组第二个并发 attach 被 broker 拒绝（§7.1） | Pop 消费、rebalance、Shared / Failover / Key_Shared 三式、位点过期清理、按 earliest/时间戳重置位点 |
-| 消息类型 | 普通消息 | 事务消息、延迟消息、顺序消息（及其所依赖的锁机制） |
-| 接入 | jaws 协议直连或注册中心发现（多 master 分片，§7.1） | NameServer 专用路由、topic 路由下发 |
-| 可观测性 | 日志，加上一个 `MessageStore.getPullCount()` 测试探针（证明请求真的到了 broker） | 运维查询契约、stats 快照、逐条延迟直方图、外部监控系统对接 |
-| 客户端 | sync/async/oneway 发送、**显式批量发送**（一次 RPC 多记录、共享一次 fsync 屏障，§7.2）、拉取泵、inflight 流控 | autoBatch（自动攒批）、压缩、MQFaultStrategy |
+| 消息类型 | 普通消息                                                                                                                                                                                                      | 事务消息、延迟消息、顺序消息（及其所依赖的锁机制）                                                 |
+| 接入     | jaws 协议直连或注册中心发现（多 master 分片，§7.1）                                                                                                                                                           | NameServer 专用路由、topic 路由下发                                                                |
+| 可观测性 | 日志，加上一个 `MessageStore.getPullCount()` 测试探针（证明请求真的到了 broker）                                                                                                                              | 运维查询契约、stats 快照、逐条延迟直方图、外部监控系统对接                                         |
+| 客户端   | sync/async/oneway 发送、**显式批量发送**（一次 RPC 多记录、共享一次 fsync 屏障，§7.2）、拉取泵、inflight 流控                                                                                                 | autoBatch（自动攒批）、压缩、MQFaultStrategy                                                       |
 
 依赖单向 `jaws-store → jaws-core`，core 不反向依赖；包结构沿用 harbor 风格——`org.hongxi.jaws.store` 根包直接放引擎，`org.hongxi.jaws.store.client` 放薄客户端。
 
@@ -40,17 +40,17 @@ consumer ◀──pullAsync─── getMessage：CQ 数组式寻址 → CommitL
 
 文件地图（`jaws-store/src/main/java/org/hongxi/jaws/store/`）：
 
-| 文件 | 职责 |
-|---|---|
-| [MappedFile](../jaws-store/src/main/java/org/hongxi/jaws/store/MappedFile.java) / [MappedFileQueue](../jaws-store/src/main/java/org/hongxi/jaws/store/MappedFileQueue.java) | 单文件 mmap 与文件序列管理，创建即预热 |
-| [CommitLog](../jaws-store/src/main/java/org/hongxi/jaws/store/CommitLog.java) / [MessageCodec](../jaws-store/src/main/java/org/hongxi/jaws/store/MessageCodec.java) | 全局物理日志、记录编解码、锁外编码 + 全局锁写入 |
-| [ConsumeQueue](../jaws-store/src/main/java/org/hongxi/jaws/store/ConsumeQueue.java) / [ReputMessageService](../jaws-store/src/main/java/org/hongxi/jaws/store/ReputMessageService.java) | 逻辑索引与异步派发 |
-| [AsyncFlushService](../jaws-store/src/main/java/org/hongxi/jaws/store/AsyncFlushService.java) / [GroupCommitService](../jaws-store/src/main/java/org/hongxi/jaws/store/GroupCommitService.java) | 两种刷盘策略，共享 [FlushService](../jaws-store/src/main/java/org/hongxi/jaws/store/FlushService.java) 基类 |
-| [PullRequestHoldService](../jaws-store/src/main/java/org/hongxi/jaws/store/PullRequestHoldService.java) | 长轮询挂起/唤醒/兜底扫描 |
-| [MessageStore](../jaws-store/src/main/java/org/hongxi/jaws/store/MessageStore.java) | 门面装配 + 重启恢复重放 |
-| [StoreBroker](../jaws-store/src/main/java/org/hongxi/jaws/store/StoreBroker.java) / [StoreService](../jaws-store/src/main/java/org/hongxi/jaws/store/StoreService.java) / [BrokerInfo](../jaws-store/src/main/java/org/hongxi/jaws/store/BrokerInfo.java) | jaws 协议导出与 RPC 契约（全 CompletableFuture），BrokerInfo 上报 brokerName |
-| [ConsumerOffsetStore](../jaws-store/src/main/java/org/hongxi/jaws/store/ConsumerOffsetStore.java) / [OffsetResult](../jaws-store/src/main/java/org/hongxi/jaws/store/OffsetResult.java) | broker 端位点表（RocketMQ `ConsumerOffsetManager` 角色）与位点 RPC 的 found/offset 结果（§7.3） |
-| [client/](../jaws-store/src/main/java/org/hongxi/jaws/store/client/) | StoreProducer / StoreConsumer / MessageListener |
+| 文件                                                                                                                                                                                                                                                      | 职责                                                                                                        |
+|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------|
+| [MappedFile](../jaws-store/src/main/java/org/hongxi/jaws/store/MappedFile.java) / [MappedFileQueue](../jaws-store/src/main/java/org/hongxi/jaws/store/MappedFileQueue.java)                                                                               | 单文件 mmap 与文件序列管理，创建即预热                                                                      |
+| [CommitLog](../jaws-store/src/main/java/org/hongxi/jaws/store/CommitLog.java) / [MessageCodec](../jaws-store/src/main/java/org/hongxi/jaws/store/MessageCodec.java)                                                                                       | 全局物理日志、记录编解码、锁外编码 + 全局锁写入                                                             |
+| [ConsumeQueue](../jaws-store/src/main/java/org/hongxi/jaws/store/ConsumeQueue.java) / [ReputMessageService](../jaws-store/src/main/java/org/hongxi/jaws/store/ReputMessageService.java)                                                                   | 逻辑索引与异步派发                                                                                          |
+| [AsyncFlushService](../jaws-store/src/main/java/org/hongxi/jaws/store/AsyncFlushService.java) / [GroupCommitService](../jaws-store/src/main/java/org/hongxi/jaws/store/GroupCommitService.java)                                                           | 两种刷盘策略，共享 [FlushService](../jaws-store/src/main/java/org/hongxi/jaws/store/FlushService.java) 基类 |
+| [PullRequestHoldService](../jaws-store/src/main/java/org/hongxi/jaws/store/PullRequestHoldService.java)                                                                                                                                                   | 长轮询挂起/唤醒/兜底扫描                                                                                    |
+| [MessageStore](../jaws-store/src/main/java/org/hongxi/jaws/store/MessageStore.java)                                                                                                                                                                       | 门面装配 + 重启恢复重放                                                                                     |
+| [StoreBroker](../jaws-store/src/main/java/org/hongxi/jaws/store/StoreBroker.java) / [StoreService](../jaws-store/src/main/java/org/hongxi/jaws/store/StoreService.java) / [BrokerInfo](../jaws-store/src/main/java/org/hongxi/jaws/store/BrokerInfo.java) | jaws 协议导出与 RPC 契约（全 CompletableFuture），BrokerInfo 上报 brokerName                                |
+| [ConsumerOffsetStore](../jaws-store/src/main/java/org/hongxi/jaws/store/ConsumerOffsetStore.java) / [OffsetResult](../jaws-store/src/main/java/org/hongxi/jaws/store/OffsetResult.java)                                                                   | broker 端位点表（RocketMQ `ConsumerOffsetManager` 角色）与位点 RPC 的 found/offset 结果（§7.3）             |
+| [client/](../jaws-store/src/main/java/org/hongxi/jaws/store/client/)                                                                                                                                                                                      | StoreProducer / StoreConsumer / MessageListener                                                             |
 
 数据目录：`{storePath}/commitlog/` 放物理日志（文件名为 20 位零填充起始偏移，默认单文件 1GB），`{storePath}/consumequeue/{topic}/{queueId}/` 放索引（默认 300000 单元 × 20B = 6MB/文件），`{storePath}/config/consumerOffsets.properties` 放 broker 端位点快照（§7.3）。
 
@@ -60,17 +60,17 @@ consumer ◀──pullAsync─── getMessage：CQ 数组式寻址 → CommitL
 
 [MessageCodec](../jaws-store/src/main/java/org/hongxi/jaws/store/MessageCodec.java) 定义 44 字节定长头 + body + 尾部 topic（大端）：
 
-| 偏移 | 字段 | 类型 | 说明 |
-|---|---|---|---|
-| 0 | totalSize | int | 整条记录长度，恢复扫描的步进依据 |
-| 4 | magic | int | `0x4A415753`（"JAWS"），合法性校验 |
-| 8 | queueId | int | 逻辑队列号 |
-| 12 | bodyCrc | int | body CRC32（读路径暂不复核） |
-| 16 | queueOffset | long | **全局锁内 patch**（编码时只有占位 0，见 §3.2） |
-| 24 | physicalOffset | long | **全局锁内 patch**（编码时只有占位 0） |
-| 32 | storeTimestamp | long | **全局锁内 patch** |
-| 40 | bodyLen | int | body 长度 |
-| 44 | body + topicLen(1B) + topic | bytes | topic 上限 255 字节 |
+| 偏移 | 字段                        | 类型  | 说明                                            |
+|------|-----------------------------|-------|-------------------------------------------------|
+| 0    | totalSize                   | int   | 整条记录长度，恢复扫描的步进依据                |
+| 4    | magic                       | int   | `0x4A415753`（"JAWS"），合法性校验              |
+| 8    | queueId                     | int   | 逻辑队列号                                      |
+| 12   | bodyCrc                     | int   | body CRC32（读路径暂不复核）                    |
+| 16   | queueOffset                 | long  | **全局锁内 patch**（编码时只有占位 0，见 §3.2） |
+| 24   | physicalOffset              | long  | **全局锁内 patch**（编码时只有占位 0）          |
+| 32   | storeTimestamp              | long  | **全局锁内 patch**                              |
+| 40   | bodyLen                     | int   | body 长度                                       |
+| 44   | body + topicLen(1B) + topic | bytes | topic 上限 255 字节                             |
 
 对比 RocketMQ 的 CommitLog 编码：去掉了 bornHost/storeHost、sysFlag、properties 等字段，保留"定长头 + 变长 body + 尾部 topic"的骨架——恢复扫描和 reput 派发依赖的正是 totalSize/magic/queueOffset 这几个字段。
 
@@ -138,11 +138,11 @@ CQ 是**派生物**：独立 1s 刷盘节拍、不参与组提交、无任何持
 
 数值与 RocketMQ 客户端常量对齐（`DefaultMQPushConsumerImpl` L114-115）：
 
-| 环节 | jaws-store | RocketMQ | 说明 |
-|---|---|---|---|
-| broker 挂起上限 | **15s** | `BROKER_SUSPEND_MAX_TIME_MILLIS` = 15s | 消费端在 `pullAsync` 里带上的期望挂起时长 |
-| 消费端 RPC 超时 | **30s** | `CONSUMER_TIMEOUT_MILLIS_WHEN_SUSPEND` = 30s | 恰为挂起的 2 倍，覆盖挂起 + 扫描 + 网络 |
-| provider 异步看门狗 | **25s** | 无对应物（broker 不做请求级看门狗） | jaws 侧 `DefaultProvider.orTimeout`，不配则落默认 1000ms |
+| 环节                | jaws-store | RocketMQ                                     | 说明                                                     |
+|---------------------|------------|----------------------------------------------|----------------------------------------------------------|
+| broker 挂起上限     | **15s**    | `BROKER_SUSPEND_MAX_TIME_MILLIS` = 15s       | 消费端在 `pullAsync` 里带上的期望挂起时长                |
+| 消费端 RPC 超时     | **30s**    | `CONSUMER_TIMEOUT_MILLIS_WHEN_SUSPEND` = 30s | 恰为挂起的 2 倍，覆盖挂起 + 扫描 + 网络                  |
+| provider 异步看门狗 | **25s**    | 无对应物（broker 不做请求级看门狗）          | jaws 侧 `DefaultProvider.orTimeout`，不配则落默认 1000ms |
 
 **计时起点是挂起入表那一刻，不含请求处理耗时**：`HoldRequest` 构造里取 `System.currentTimeMillis() + suspendTimeoutMillis`，而它是在 `getMessageAsync` 查完消息确认 `NO_NEW_MSG` 之后才 new 的——与 RocketMQ 在 `PULL_NOT_FOUND` 分支才 `new PullRequest(..., messageStore.now(), ...)` 同形。broker 侧不 clamp 客户端传来的挂起时长，也和 RocketMQ 一致（15s 是客户端自选值，不是服务端硬限）。
 
@@ -176,12 +176,12 @@ jaws-store 按同款语义补齐：`StoreConsumer` 的 `pumpExecutor` 本就是 
 
 先钉死数据路径的两个阶段。mmap 映射后，全局锁内那次 memcpy（`mappedByteBuffer.slice().put(...)`）**写的就是 page cache 本身**——堆外切片经页表直接映射到内核页，没有 write 系统调用，也不存在"堆 → page cache"的第二次拷贝（普通 write 路径才有这次内核拷贝）；但此时数据只是脏页，断电即丢。真正的落盘步骤是 [MappedFile.flush()](../jaws-store/src/main/java/org/hongxi/jaws/store/MappedFile.java) 里的 `fileChannel.force(false)`——mmap 场景下 fsync 的对应物（msync），把该文件脏页写回磁盘并等待设备确认，毫秒级重操作；`false` 表示不额外强刷元数据：文件长度在 map 时已定死，追加写不改文件尺寸。下表中"已进 page cache"指只完成第一阶段，两种策略里的"fsync"一律指第二阶段的 `force(false)`。
 
-| 维度 | ASYNC_FLUSH（默认） | SYNC_FLUSH |
-|---|---|---|
-| 实现 | [AsyncFlushService](../jaws-store/src/main/java/org/hongxi/jaws/store/AsyncFlushService.java)：500ms 节拍器 | [GroupCommitService](../jaws-store/src/main/java/org/hongxi/jaws/store/GroupCommitService.java)：swap-list 组提交 |
-| PUT_OK 语义 | 已进 page cache，持久性后台收敛 | fsync 到盘才返回 |
-| 等待方式 | 无等待 | `request.future.orTimeout(5s)`，超时映射 FLUSH_TIMEOUT |
-| fsync 摊薄 | 天然批量（一个节拍刷全部脏页） | 一次 `commitLog.flush()` 满足 flushOffset 之前的**所有**请求 |
+| 维度        | ASYNC_FLUSH（默认）                                                                                         | SYNC_FLUSH                                                                                                        |
+|-------------|-------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------|
+| 实现        | [AsyncFlushService](../jaws-store/src/main/java/org/hongxi/jaws/store/AsyncFlushService.java)：500ms 节拍器 | [GroupCommitService](../jaws-store/src/main/java/org/hongxi/jaws/store/GroupCommitService.java)：swap-list 组提交 |
+| PUT_OK 语义 | 已进 page cache，持久性后台收敛                                                                             | fsync 到盘才返回                                                                                                  |
+| 等待方式    | 无等待                                                                                                      | `request.future.orTimeout(5s)`，超时映射 FLUSH_TIMEOUT                                                            |
+| fsync 摊薄  | 天然批量（一个节拍刷全部脏页）                                                                              | 一次 `commitLog.flush()` 满足 flushOffset 之前的**所有**请求                                                      |
 
 ### 5.1 组提交不是批量攒消息，而是并发请求分摊一次 fsync
 
@@ -209,12 +209,12 @@ swap-list（requestsWrite/requestsRead 双列表 + ReentrantLock/Condition）让
 
 断电会不会丢消息，判定只依赖一处顺序：[GroupCommitService](../jaws-store/src/main/java/org/hongxi/jaws/store/GroupCommitService.java) 里 `request.future.complete(null)` 排在 `commitLog.flush()` 返回之后——**`force(false)` 已获内核"数据到盘"的承诺，才回 PUT_OK**。于是时间线按断电时刻分四段：
 
-| 断电时刻 | 磁盘上 | 生产者拿到的 ACK | 后果 |
-|---|---|---|---|
-| append 进 mmap 后、fsync 前 | ❌ 无 | ❌ 无 | 脏页蒸发；但该批从未被确认，生产者按写失败重试 |
-| **`flush()` 执行中途** | 部分页已落（见下） | ❌ 无（future 未 complete） | 同上：组提交整批未 ACK，重试兜住 |
-| fsync 返回后、ACK 送达前 | ✅ 有 | ❌ 未达 | 生产者重发 → **重复**而非丢失 |
-| ACK 送达后 | ✅ 有 | ✅ 有 | 安全 |
+| 断电时刻                    | 磁盘上             | 生产者拿到的 ACK            | 后果                                           |
+|-----------------------------|--------------------|-----------------------------|------------------------------------------------|
+| append 进 mmap 后、fsync 前 | ❌ 无              | ❌ 无                       | 脏页蒸发；但该批从未被确认，生产者按写失败重试 |
+| **`flush()` 执行中途**      | 部分页已落（见下） | ❌ 无（future 未 complete） | 同上：组提交整批未 ACK，重试兜住               |
+| fsync 返回后、ACK 送达前    | ✅ 有              | ❌ 未达                     | 生产者重发 → **重复**而非丢失                  |
+| ACK 送达后                  | ✅ 有              | ✅ 有                       | 安全                                           |
 
 即同步刷盘的承诺是 **at-least-once**：没回 ACK 的一律算没写进去（客户端重试），回了 ACK 的必在盘上；代价是第三段的窗口产生重复，需下游幂等——与 RocketMQ 同步刷盘的保证边界同口径。丢"未提交"不算违约：`future.orTimeout` 到点回 `FLUSH_TIMEOUT` 本就是给这个窗口设计的显式失败出口。
 
@@ -251,14 +251,14 @@ fsync 中途断电留下的**撕裂尾巴**由恢复吸收：`force(false)` 的�
 
 ## 7. 薄客户端
 
-| 组件 | 机制 | 对照 RocketMQ |
-|---|---|---|
-| [StoreProducer](../jaws-store/src/main/java/org/hongxi/jaws/store/client/StoreProducer.java) | 线上调用恒为 async；sync = future.get(timeout)，oneway = 只记失败日志；另提供 `sendBatchSync/sendBatchAsync` 显式批量（§7.2） | 三种发送语义同款 + 批量发送，仍不做 autoBatch/压缩/MQFaultStrategy |
-| inflight 窗口 | Semaphore（默认 512），窗口满则发送方阻塞——背压的最简形态；**按引用算窗口，不按连接算**（见本节 "连接模型" 行） | 对应异步发送的信号量 + 重试机制 |
-| [StoreConsumer](../jaws-store/src/main/java/org/hongxi/jaws/store/client/StoreConsumer.java) | 拉取泵：每 (broker, queue) 一个泵，每次回调后继续装填下一轮 pull；batch=32，本地缓存超 1000 暂停（自身流控）；短轮询（suspend<=0）时空结果按 `shortPollingIntervalMillis` 调度退避、不忙等（§4.5） | PullMessageService + ProcessQueue 流控的最小切片 |
-| 连接模型 | 客户端按远程 host:port 共享：`TransportFactory` 是 singleton SPI，`AbstractTransportFactory.createClient` 用 `clientMap` + 引用计数复用同一个 `Client`，最后一个引用 `destroy` 才真正关连接——同进程内 N 个 `StoreProducer` / `StoreConsumer` 指向同一 broker 只有**一条** TCP 连接、一个写 EventLoop | 与 Dubbo 默认 `shareConnections`、RocketMQ 对单 broker 一条长连接多路复用同款；并发度靠 in-flight 而非连接数 |
-| broker 发现 | directUrl 逗号分隔多 broker，或注册中心 5s diff 刷新；上线建连展开订阅、下线停泵保留位点 | NameServer 路由 + rebalance 触发的最小替代（不做队列分配） |
-| 位点进度 | 客户端只有 `subscription.pullOffset` 一份内存值：attach 时向 broker 问一次，每批消费完提交回去（§7.3），本地不落盘 | RocketMQ 的 `RemoteBrokerOffsetStore` 额外维护内存表，因为它的提交是 5s 攒批、需要聚合点；这里 per-batch 提交，聚合点是 pullOffset 本身 |
+| 组件                                                                                         | 机制                                                                                                                                                                                                                                                                                                 | 对照 RocketMQ                                                                                                                           |
+|----------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------|
+| [StoreProducer](../jaws-store/src/main/java/org/hongxi/jaws/store/client/StoreProducer.java) | 线上调用恒为 async；sync = future.get(timeout)，oneway = 只记失败日志；另提供 `sendBatchSync/sendBatchAsync` 显式批量（§7.2）                                                                                                                                                                        | 三种发送语义同款 + 批量发送，仍不做 autoBatch/压缩/MQFaultStrategy                                                                      |
+| inflight 窗口                                                                                | Semaphore（默认 512），窗口满则发送方阻塞——背压的最简形态；**按引用算窗口，不按连接算**（见本节 "连接模型" 行）                                                                                                                                                                                      | 对应异步发送的信号量 + 重试机制                                                                                                         |
+| [StoreConsumer](../jaws-store/src/main/java/org/hongxi/jaws/store/client/StoreConsumer.java) | 拉取泵：每 (broker, queue) 一个泵，每次回调后继续装填下一轮 pull；batch=32，本地缓存超 1000 暂停（自身流控）；短轮询（suspend<=0）时空结果按 `shortPollingIntervalMillis` 调度退避、不忙等（§4.5）                                                                                                   | PullMessageService + ProcessQueue 流控的最小切片                                                                                        |
+| 连接模型                                                                                     | 客户端按远程 host:port 共享：`TransportFactory` 是 singleton SPI，`AbstractTransportFactory.createClient` 用 `clientMap` + 引用计数复用同一个 `Client`，最后一个引用 `destroy` 才真正关连接——同进程内 N 个 `StoreProducer` / `StoreConsumer` 指向同一 broker 只有**一条** TCP 连接、一个写 EventLoop | 与 Dubbo 默认 `shareConnections`、RocketMQ 对单 broker 一条长连接多路复用同款；并发度靠 in-flight 而非连接数                            |
+| broker 发现                                                                                  | directUrl 逗号分隔多 broker，或注册中心 5s diff 刷新；上线建连展开订阅、下线停泵保留位点                                                                                                                                                                                                             | NameServer 路由 + rebalance 触发的最小替代（不做队列分配）                                                                              |
+| 位点进度                                                                                     | 客户端只有 `subscription.pullOffset` 一份内存值：attach 时向 broker 问一次，每批消费完提交回去（§7.3），本地不落盘                                                                                                                                                                                   | RocketMQ 的 `RemoteBrokerOffsetStore` 额外维护内存表，因为它的提交是 5s 攒批、需要聚合点；这里 per-batch 提交，聚合点是 pullOffset 本身 |
 
 RPC 契约 [StoreService](../jaws-store/src/main/java/org/hongxi/jaws/store/StoreService.java) 有七个方法，均返回 CompletableFuture：`putAsync(StoreMessage)`、`putBatchAsync(List<StoreMessage>)`（显式批量，§7.2）、`pullAsync(topic, queueId, offset, maxBatch, suspendTimeoutMillis)`、`brokerInfoAsync()`（上报 brokerName，消费端位点的身份锚点），以及 `queryOffsetAsync` / `commitOffsetAsync` / `maxOffsetAsync`（§7.3：组进度读写 + 队列尾部）。长轮询的挂起对 jaws 协议就是一次"响应来得晚的普通异步调用"——provider 端全链路异步（返回 future 即挂起，不占业务线程等待）在这里拿到了真实场景（框架侧接线见 §4.6），15s/30s/25s 的三级预算见 §4.4。本模块只导出这一个契约：没有额外的运维查询面，诊断靠日志（§1）。
 
@@ -314,13 +314,33 @@ RPC 契约 [StoreService](../jaws-store/src/main/java/org/hongxi/jaws/store/Stor
 
 **三重叠加根因**（每一重都由 dump 或对照实验钉死）：
 
-| # | 根因 | 证据 | 修复 |
-|---|---|---|---|
-| 1 | fastjson2 类初始化风暴：首个 JSONB 请求触发 `JSONFactory.<clinit>`，200 线程同堵 class-init monitor | dump 中全员 `waiting on the Class initialization monitor for com.alibaba.fastjson2.JSONFactory` | [StoreBroker](../jaws-store/src/main/java/org/hongxi/jaws/store/StoreBroker.java) 导出前对 6 个 wire POJO 做序列化 round-trip 预热 |
-| 2 | 零容量队列准入上限：jaws 默认 `workerQueueSize=0`，`maxSubmittedTasks = maxWorkerThreads + queueSize = 200`，在途超 200 即 fail-fast | EXHAUSTED 日志 `task: 542 (completed: 342)`；EagerThreadPoolExecutor 容量公式 | broker 配 `minWorkerThreads=200`（prestart 全池，首波不付建线程成本）+ `workerQueueSize>0`（当时取 1000，现按 [jaws-store-benchmark.md §12](jaws-store-benchmark.md) 调到 1800）——该参数是**准入余量而不是队长**：`maxSubmittedTasks = maxWorkerThreads + workerQueueSize`，1800 即 2000 个在途额度，取值按 Σ 客户端 inflight（默认 512/引用 ≈ 4 个引用）定，不抄 RocketMQ 的 `sendThreadPoolQueueCapacity=10000` |
-| 3 | 客户端无流控：tight async loop 无限放大突发 | 窗口 512 仍打满 200 线程的对照实验 | StoreProducer 加 Semaphore inflight 窗口 |
+| # | 根因                                                                                                                                 | 证据                                                                                            | 修复                                                                                                                                                                                                                                    |
+|---|--------------------------------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| 1 | fastjson2 类初始化风暴：首个 JSONB 请求触发 `JSONFactory.<clinit>`，200 线程同堵 class-init monitor                                  | dump 中全员 `waiting on the Class initialization monitor for com.alibaba.fastjson2.JSONFactory` | [StoreBroker](../jaws-store/src/main/java/org/hongxi/jaws/store/StoreBroker.java) 导出前对 6 个 wire POJO 做序列化 round-trip 预热                                                                                                      |
+| 2 | 零容量队列准入上限：jaws 默认 `workerQueueSize=0`，`maxSubmittedTasks = maxWorkerThreads + queueSize = 200`，在途超 200 即 fail-fast | EXHAUSTED 日志 `task: 542 (completed: 342)`；EagerThreadPoolExecutor 容量公式                   | broker 配 `minWorkerThreads=200`（prestart 全池，首波不付建线程成本）+ `workerQueueSize>0`（当时取 1000，现取 1800）——该参数是**准入额度而不是队长**，取值按 Σ 客户端 inflight 定；语义、公式与为什么不照抄 RocketMQ 的 `10000` 见 §8.1 |
+| 3 | 客户端无流控：tight async loop 无限放大突发                                                                                          | 窗口 512 仍打满 200 线程的对照实验                                                              | StoreProducer 加 Semaphore inflight 窗口                                                                                                                                                                                                |
 
 **结论**："线程池耗尽"未必是业务慢——可能是类初始化锁，也可能是准入上限；存储型 broker 的冷启动毛刺必须用突发窗口内的密集采样定位，稳态 CPU 热点与单次 dump 都会误判。修复后同一负载从"首跑熔断"到 20000 条 async 全收（§10）。
+
+### 8.1 派发池准入线：额度而非队长，以及为什么不补队头清理
+
+**`workerQueueSize` 不是队列长度**：[EagerThreadPoolExecutor](../jaws-core/src/main/java/org/hongxi/jaws/common/threadpool/EagerThreadPoolExecutor.java) 的工作队列 [WorkQueue](../jaws-core/src/main/java/org/hongxi/jaws/common/threadpool/WorkQueue.java) 继承 `LinkedTransferQueue`（本身无界，`offer` 永不因满而失败），容量只以 `+queueCapacity` 的形式进入 `maxSubmittedTasks = maximumPoolSize + queueCapacity` 那一次加法——它是**准入额度**，不是排队缓冲。这与 RocketMQ 的 `sendThreadPoolQueueCapacity=10000` 不是同一个量：后者挂在 core==max 的真有界 `ThreadPoolQueue` 上，队长本身就是闸门。jaws-store 现默认 `workerQueueSize=1800`（配 `maxWorkerThreads=200` → 准入线 2000 ≈ 4 个引用的 inflight 之和），取值按 Σ 客户端 inflight（默认 512/引用）定，不抄 RocketMQ 的队列数字；取值来由与放宽前后的 A/B 实测（只换失败形状、不抬吞吐天花板）见 [jaws-store-benchmark.md §12](jaws-store-benchmark.md)。
+
+**RocketMQ 敢把 send 队列放到 10000，靠三件同伴机制**，而 jaws-store 对它们的态度各不相同，不能一句"都没有"抹平：
+
+- **入口 page-cache 探针——已有**：[CommitLog.isOSPageCacheBusy()](../jaws-store/src/main/java/org/hongxi/jaws/store/CommitLog.java) 同样读 `beginTimeInLock`（持锁时写、`finally` 里清零）、阈值 1000ms，判定点在 [MessageStore.putMessageAsync](../jaws-store/src/main/java/org/hongxi/jaws/store/MessageStore.java) 开头（仅次于索引熔断的 `SERVICE_NOT_AVAILABLE`），在任何 append 之前回 `OS_PAGE_CACHE_BUSY`——见 §3.2。
+- **send/pull 分池——明确不做**：put/pull/query/commit 共享一个派发池，墙在全局锁上，分池零提速只有隔离收益，决定记在 §11。
+- **按等待时长的队头清理（`BrokerFastFailure`）——确实没有**：缺它的代价实测在 [jaws-store-benchmark.md §12](jaws-store-benchmark.md)——8,192 个在途按 Little 定律兑成 ~68ms 排队，broker 只能干等 25s provider 看门狗，没有任何一只把手伸进队列把注定超时的请求摘出来回错。
+
+所以在"共享池 + 无清理"这个组合下，放宽 `workerQueueSize` 的含义与 RocketMQ 完全不同：它允许一次写突发占满额度、让 pull/query 排在写后面（没有分池兜底），而且排到 200ms、2s 都没人管（没有清理兜底）。RocketMQ 那条队列是"排不进就拒、排太久也拒"，jaws 这条只会剩"排不进才拒"。**抄队列数字而不抄分池与快速失败，恰是唯一那组更差的组合**——这正是 jaws-store 把额度压在 2000（而非 10200）的理由。
+
+**队头清理的最小落地形状（未实现，只记设计）**：一个 10ms 周期的调度任务，对 [EagerThreadPoolExecutor](../jaws-core/src/main/java/org/hongxi/jaws/common/threadpool/EagerThreadPoolExecutor.java) 的队列做"`peek()` 队头 → 比它的入队时刻 → 超阈值则摘出并回错，否则 break"。只看队头就够：队列 FIFO，队头的等待时间必然最长，队头未超则后面全未超，所以判定是 O(1)、与队长无关——这才敢每 10ms 跑。落点应在 jaws-core（`AbstractNettyServer` 建池时注册阈值）而不是 jaws-store 私有，因为它对任何走派发池的服务端都成立。照搬 RocketMQ 的 `RequestTask` 需要三处适配，后两处是 jaws 这边特有的坑：
+
+- 现在提交进池的是 [NettyChannelHandler](../jaws-core/src/main/java/org/hongxi/jaws/transport/netty/NettyChannelHandler.java) 里的一个裸 lambda（体为 `processFrame(ctx, frame)`，外加一个释放 ByteBuf 的 `finally`），没有入队时刻，得换成一个记 `createTimestamp` 并带 abort 回调的包装类；回调可直接复用同类拒绝路径已有的回错逻辑（`ctx` 与 `frame` 都在闭包里，等价于 RocketMQ 的 `returnResponse`）。
+- **必须回退准入计数**：`submittedTasksCount` 只在 `afterExecute` 递减，而被摘掉的任务永远跑不到那里——不补一次 `decrementAndGet` 就等于每清一个任务就把闸门永久关窄一格。
+- **必须释放 retain**：提交前为异步处理做过 `frame.body().retain()`，正常路径在 lambda 的 `finally` 里 release；任务从队列里被摘走时那段 `finally` 不会执行，漏掉就是堆外泄漏。
+
+当下不做有量化理由：线只有 2000，驻留上限约 2000 ÷ 120k/s = 16ms，远小于 RocketMQ 的 200ms 阈值——**在现默认额度下这条清理永远不会触发**，它是额度放到万级、或池被慢请求普遍拖住时才需要的东西。
 
 ## 9. 演示说明
 
@@ -357,24 +377,24 @@ java ... org.hongxi.jaws.sample.store.StoreProducerMain
 
 **单元测试**：41 个用例全部通过（jaws-core 272 个同时全绿）——
 
-| 测试类 | 覆盖 |
-|---|---|
-| MappedFileTest（1） | 刷盘被关机中断时记 debug 不记 ERROR，并镜像通道关闭状态使后续终刷静默（§4.1） |
-| CommitLogTest（5） | 写读回环、文件滚动保内容与位点、恢复接续 queueOffset、超大消息拒绝、多队列位点独立 |
-| MessageStoreTest（11） | 跨文件边界拉取、组提交满足整批、重启重放重建索引、长轮询到达唤醒、长轮询超时返回、非法位点上报、**批量回环保序（§7.2）**、清理回收文件并推进 min offset（§6.1）、**索引落空持位重试不留空洞（§4.2）**、**重试越界熔断写入并自愈（§4.2）**、**同队列并发写不暴露索引空洞（§3.2）** |
-| StoreRpcTest（5） | 走真实 jaws 协议的 broker + producer + consumer 端到端（consumer 先启动触发长轮询挂起）；短轮询空结果按间隔退避、不忙等；**批量发送经协议端到端投递（§7.2）**；**broker 已宕机时 shutdown 归还租约按不可达静默跳过、不再产生该 WARN（§7.3，捕获 StoreConsumer 日志断言无 WARN 且走了 debug 跳过分支）**；**优雅停止返回时位点已等于已交付进度——先 drain 在途提交再交还租约（§7.3）** |
-| ConsumerOffsetStoreTest（6） | 缺失与 0 可区分、increaseOnly 单调不后退、重置可覆盖、组/队列键隔离、快照重启回环与文件内容、脏行不丢整表（§7.3） |
-| ConsumerLeaseStoreTest（4） | 首个认领胜出、第二个被拒到释放为止、同 `consumerId` 重认领幂等、过期租约可被下一个接管、续约只对当前持有者开放且不能续回已过期的、仅持有者可释放（§7.1） |
-| StoreOffsetRpcTest（9） | 位点 RPC 真实协议回环（含幂等/重置/组隔离，均先认领租约以过围栏）、尾部查询回环且与组提交互不干扰（`maxOffsetAsync` 不随 commit 移动）、泵把进度提交到 broker（消费先于发送以避开新组引导）、**第二个实例从 broker 续读零重放**、**新组从队列尾部起并跳过积压**、broker 重启后快照生效、双 broker 记录互不串、**同组第二个 `StoreConsumer.start()` 被拒**、**租约丢失后非持有者的 pull 回 `NOT_LEASED`、commit 被回退**（§7.1、§7.3） |
+| 测试类                       | 覆盖                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+|------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| MappedFileTest（1）          | 刷盘被关机中断时记 debug 不记 ERROR，并镜像通道关闭状态使后续终刷静默（§4.1）                                                                                                                                                                                                                                                                                                                                                         |
+| CommitLogTest（5）           | 写读回环、文件滚动保内容与位点、恢复接续 queueOffset、超大消息拒绝、多队列位点独立                                                                                                                                                                                                                                                                                                                                                    |
+| MessageStoreTest（11）       | 跨文件边界拉取、组提交满足整批、重启重放重建索引、长轮询到达唤醒、长轮询超时返回、非法位点上报、**批量回环保序（§7.2）**、清理回收文件并推进 min offset（§6.1）、**索引落空持位重试不留空洞（§4.2）**、**重试越界熔断写入并自愈（§4.2）**、**同队列并发写不暴露索引空洞（§3.2）**                                                                                                                                                     |
+| StoreRpcTest（5）            | 走真实 jaws 协议的 broker + producer + consumer 端到端（consumer 先启动触发长轮询挂起）；短轮询空结果按间隔退避、不忙等；**批量发送经协议端到端投递（§7.2）**；**broker 已宕机时 shutdown 归还租约按不可达静默跳过、不再产生该 WARN（§7.3，捕获 StoreConsumer 日志断言无 WARN 且走了 debug 跳过分支）**；**优雅停止返回时位点已等于已交付进度——先 drain 在途提交再交还租约（§7.3）**                                                  |
+| ConsumerOffsetStoreTest（6） | 缺失与 0 可区分、increaseOnly 单调不后退、重置可覆盖、组/队列键隔离、快照重启回环与文件内容、脏行不丢整表（§7.3）                                                                                                                                                                                                                                                                                                                     |
+| ConsumerLeaseStoreTest（4）  | 首个认领胜出、第二个被拒到释放为止、同 `consumerId` 重认领幂等、过期租约可被下一个接管、续约只对当前持有者开放且不能续回已过期的、仅持有者可释放（§7.1）                                                                                                                                                                                                                                                                              |
+| StoreOffsetRpcTest（9）      | 位点 RPC 真实协议回环（含幂等/重置/组隔离，均先认领租约以过围栏）、尾部查询回环且与组提交互不干扰（`maxOffsetAsync` 不随 commit 移动）、泵把进度提交到 broker（消费先于发送以避开新组引导）、**第二个实例从 broker 续读零重放**、**新组从队列尾部起并跳过积压**、broker 重启后快照生效、双 broker 记录互不串、**同组第二个 `StoreConsumer.start()` 被拒**、**租约丢失后非持有者的 pull 回 `NOT_LEASED`、commit 被回退**（§7.1、§7.3） |
 
 **吞吐实测**：
 
-| 场景 | 条数 | 耗时 | 吞吐 | 消费完整性 |
-|---|---|---|---|---|
-| sync | 1000 | ~420ms | ~2.4k msg/s | 全收 |
-| async | 5000 | 366ms | 13.7k msg/s | 全收 |
-| async + SYNC_FLUSH | 5000 | 346ms | 14.5k msg/s | 全收 |
-| async（大流量） | 20000 | 627ms | **31.9k msg/s** | 全收 |
+| 场景               | 条数  | 耗时   | 吞吐            | 消费完整性 |
+|--------------------|-------|--------|-----------------|------------|
+| sync               | 1000  | ~420ms | ~2.4k msg/s     | 全收       |
+| async              | 5000  | 366ms  | 13.7k msg/s     | 全收       |
+| async + SYNC_FLUSH | 5000  | 346ms  | 14.5k msg/s     | 全收       |
+| async（大流量）    | 20000 | 627ms  | **31.9k msg/s** | 全收       |
 
 两个值得注意的现象：
 
@@ -385,22 +405,22 @@ java ... org.hongxi.jaws.sample.store.StoreProducerMain
 
 ## 11. 与 RocketMQ 的简化对照
 
-| 机制 | RocketMQ | jaws-store | 简化的代价 |
-|---|---|---|---|
-| 文件预分配 | AllocateMappedFileService 异步预创建 + mlock | 创建时同步预热 + 启动期预分配首文件 | 滚动瞬间付预热成本（低频） |
-| 恢复 | checkpoint + 正常/异常退出分支 | 只扫描末文件 + CQ 全量重放 | 启动 O(全量)，无 checkpoint 簿记 |
-| 位点 | broker 端集中存储（`consumerOffset.json` / RocksDB V2）+ 客户端内存表（5s 攒批提交）+ 过期清理 + 多种起始策略 | 内存表 + properties 快照 + commit/query/maxOffset RPC（§7.3），客户端不留副本、per-batch 提交 | 无位点过期清理、无广播模式分叉、新组只能从尾部起（不可选 earliest/时间戳） |
-| 消费流控 | ProcessQueue 多维阈值 | 本地缓存计数单阈值 | 够演示，不够生产 |
-| 长/短轮询切换 | 经典 suspend 值驱动 + LitePullConsumer 应用 poll 定频；Pop 模式另有具名 longPollingEnable 开关 | suspend 值单参数驱动；短轮询空结果靠 ScheduledExecutor 定频退避（非 sleep） | 无 Pop 模式与具名开关 |
-| 刷盘 | 异步/同步/组提交 + 刷盘链 | 节拍器 + swap-list 组提交 | 无 transientStorePool（读写分离堆外池） |
-| 请求线程池 | 按请求类型拆 ~14 个专用池，`sendMessageThreadPool` 与 `pullMessageThreadPool` 相互独立——写突发再猛也占不满服务读的线程，是饥饿隔离 | put/pull 都跑在同一个 RPC 派发池上（`min=max=200` prestart，§8），不做读写分池 | 写突发把派发 worker 全堵在全局 `putMessageLock` 上排队时，同池的 pull/query 可能拿不到线程（RPC 闭环压测里的 `40002 full thread pool`，它的开关是准入线 `maxWorkerThreads + workerQueueSize` 而非线程数，见同文 §11/§12）；但两道墙都不在线程数：含消费的 RPC 闭环写天花板 ~120–130k/s 来自单条共享连接上的序列化 + 派发 + ASYNC_FLUSH 流水（连接按 host:port 共享，加生产者线程不加连接，见 §7 连接模型与 [jaws-store-benchmark.md §10](jaws-store-benchmark.md)；该数是闭环读数——这一天花板既不按生产者线程数均摊、也不是 broker 纯写墙，摘掉 consumer 后同一 broker 到 ~170k/s，见同文 §13），全局 `putMessageLock` 则是内核直驱 ~1.9M/s 的那道墙（同文 §4），拆池两道都挪不动，单 master 演示规模下分池零提速，故只在类注释与本表记录 RocketMQ 的做法、不实现 |
-| 高可用 | 主从复制 / Dledger Raft | 无（多 master 分片不是 HA） | 单实例数据无冗余，宕机期间该分片不可用 |
-| 集群组织 | broker 组主从 + NameServer 路由 + rebalance | 多 master 分片 + 注册中心发现，每实例全量消费 | 无队列级并行扩展，一个 group 一个消费实例 |
-| 订阅类型 | 无此概念，改用两种 messageModel：集群消费（rebalance 把队列在实例间分摊）、广播消费（每实例全量） | 按 Pulsar 四式取 Exclusive 并做成服务端不变量：消费者身份 + 内存租约表（ConsumerLeaseStore），一组一队列一个活跃持有者，同组第二个 attach 被拒、非持有者的 pull/commit 被围栏；并行度 = 队列数，位点是单一偏移即 cumulative 形状（§7.1） | 租约只在内存、不落盘：broker 重启即清空，靠客户端续约/重新认领恢复；到期接管有 lease 空窗（旧持有者停续到下一个 claim 成功之间），且仍是"下一台先到先得"、无 standby 与优先级；不对外暴露当前持有者（无 metrics，见"可观测"行），只能从日志与 `NOT_LEASED` 反推 |
-| 索引落空处理 | 派发内原地重试 30 次 × 1s，仍失败则跳过该单元并 `makeLogicsQueueError` 熔断写入（RocksDB 版则抛异常、位置持住由外层 1ms 重试） | 50ms 起指数退避（上限 1s）重试同一条记录，越界（默认 30 次）则置不可写位、写入回 `SERVICE_NOT_AVAILABLE`；位点始终持住，自愈自动清位（§4.2） | 熔断只关写入口，不对外暴露健康状态（无 metrics，见"可观测"行），运维侧只能从那条 ERROR 日志发现 |
-| 空间回收 | DeleteMapFileService 定期删过期文件 + disk full 优先 | mappedFile 粒度过期删除 + 磁盘水位强制删（§6.1），联动 CQ 与 min offset | 无 per-queue 精细过期 / 切片竞态，整文件为粒度 |
-| 可观测 | 多维度 metrics + 外部监控对接 | 无：只有日志，加上 `getPullCount()` 一个测试探针 | 哑雷式故障（磁盘撑爆、reput 滞后、page cache 失速）只能从日志与拒收状态码反推 |
-| 批量发送 | 客户端 autoBatch 自动攒批 + 批量接口 | 仅显式批量（一次 RPC 共享一次 fsync 屏障，§7.2） | 无服务端自动攒批 |
+| 机制          | RocketMQ                                                                                                                           | jaws-store                                                                                                                                                                                                                               | 简化的代价                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+|---------------|------------------------------------------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| 文件预分配    | AllocateMappedFileService 异步预创建 + mlock                                                                                       | 创建时同步预热 + 启动期预分配首文件                                                                                                                                                                                                      | 滚动瞬间付预热成本（低频）                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| 恢复          | checkpoint + 正常/异常退出分支                                                                                                     | 只扫描末文件 + CQ 全量重放                                                                                                                                                                                                               | 启动 O(全量)，无 checkpoint 簿记                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| 位点          | broker 端集中存储（`consumerOffset.json` / RocksDB V2）+ 客户端内存表（5s 攒批提交）+ 过期清理 + 多种起始策略                      | 内存表 + properties 快照 + commit/query/maxOffset RPC（§7.3），客户端不留副本、per-batch 提交                                                                                                                                            | 无位点过期清理、无广播模式分叉、新组只能从尾部起（不可选 earliest/时间戳）                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| 消费流控      | ProcessQueue 多维阈值                                                                                                              | 本地缓存计数单阈值                                                                                                                                                                                                                       | 够演示，不够生产                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| 长/短轮询切换 | 经典 suspend 值驱动 + LitePullConsumer 应用 poll 定频；Pop 模式另有具名 longPollingEnable 开关                                     | suspend 值单参数驱动；短轮询空结果靠 ScheduledExecutor 定频退避（非 sleep）                                                                                                                                                              | 无 Pop 模式与具名开关                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| 刷盘          | 异步/同步/组提交 + 刷盘链                                                                                                          | 节拍器 + swap-list 组提交                                                                                                                                                                                                                | 无 transientStorePool（读写分离堆外池）                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| 请求线程池    | 按请求类型拆 ~14 个专用池，`sendMessageThreadPool` 与 `pullMessageThreadPool` 相互独立——写突发再猛也占不满服务读的线程，是饥饿隔离 | put/pull 都跑在同一个 RPC 派发池上（`min=max=200` prestart，§8），不做读写分池；队列是准入额度而非队长，且无队头清理，三件同伴机制逐件状态见 §8.1                                                                                        | 写突发把派发 worker 全堵在全局 `putMessageLock` 上排队时，同池的 pull/query 可能拿不到线程（RPC 闭环压测里的 `40002 full thread pool`，它的开关是准入线 `maxWorkerThreads + workerQueueSize` 而非线程数，见同文 §11/§12）；但两道墙都不在线程数：含消费的 RPC 闭环写天花板 ~120–130k/s 来自单条共享连接上的序列化 + 派发 + ASYNC_FLUSH 流水（连接按 host:port 共享，加生产者线程不加连接，见 §7 连接模型与 [jaws-store-benchmark.md §10](jaws-store-benchmark.md)；该数是闭环读数——这一天花板既不按生产者线程数均摊、也不是 broker 纯写墙，摘掉 consumer 后同一 broker 到 ~170k/s，见同文 §13），全局 `putMessageLock` 则是内核直驱 ~1.9M/s 的那道墙（同文 §4），拆池两道都挪不动，单 master 演示规模下分池零提速，故只在类注释与本表记录 RocketMQ 的做法、不实现 |
+| 高可用        | 主从复制 / Dledger Raft                                                                                                            | 无（多 master 分片不是 HA）                                                                                                                                                                                                              | 单实例数据无冗余，宕机期间该分片不可用                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| 集群组织      | broker 组主从 + NameServer 路由 + rebalance                                                                                        | 多 master 分片 + 注册中心发现，每实例全量消费                                                                                                                                                                                            | 无队列级并行扩展，一个 group 一个消费实例                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| 订阅类型      | 无此概念，改用两种 messageModel：集群消费（rebalance 把队列在实例间分摊）、广播消费（每实例全量）                                  | 按 Pulsar 四式取 Exclusive 并做成服务端不变量：消费者身份 + 内存租约表（ConsumerLeaseStore），一组一队列一个活跃持有者，同组第二个 attach 被拒、非持有者的 pull/commit 被围栏；并行度 = 队列数，位点是单一偏移即 cumulative 形状（§7.1） | 租约只在内存、不落盘：broker 重启即清空，靠客户端续约/重新认领恢复；到期接管有 lease 空窗（旧持有者停续到下一个 claim 成功之间），且仍是"下一台先到先得"、无 standby 与优先级；不对外暴露当前持有者（无 metrics，见"可观测"行），只能从日志与 `NOT_LEASED` 反推                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| 索引落空处理  | 派发内原地重试 30 次 × 1s，仍失败则跳过该单元并 `makeLogicsQueueError` 熔断写入（RocksDB 版则抛异常、位置持住由外层 1ms 重试）     | 50ms 起指数退避（上限 1s）重试同一条记录，越界（默认 30 次）则置不可写位、写入回 `SERVICE_NOT_AVAILABLE`；位点始终持住，自愈自动清位（§4.2）                                                                                             | 熔断只关写入口，不对外暴露健康状态（无 metrics，见"可观测"行），运维侧只能从那条 ERROR 日志发现                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| 空间回收      | DeleteMapFileService 定期删过期文件 + disk full 优先                                                                               | mappedFile 粒度过期删除 + 磁盘水位强制删（§6.1），联动 CQ 与 min offset                                                                                                                                                                  | 无 per-queue 精细过期 / 切片竞态，整文件为粒度                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| 可观测        | 多维度 metrics + 外部监控对接                                                                                                      | 无：只有日志，加上 `getPullCount()` 一个测试探针                                                                                                                                                                                         | 哑雷式故障（磁盘撑爆、reput 滞后、page cache 失速）只能从日志与拒收状态码反推                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| 批量发送      | 客户端 autoBatch 自动攒批 + 批量接口                                                                                               | 仅显式批量（一次 RPC 共享一次 fsync 屏障，§7.2）                                                                                                                                                                                         | 无服务端自动攒批                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 
 每一处简化都是声明式的：范围钉死在存储内核 + 薄客户端，把"为什么这样设计"留给五篇精读文章，把"最小可运行实现"留在代码里。
 
@@ -416,11 +436,11 @@ CPU 访问某地址时由 MMU 查页表翻译。若目标页当前没有有效�
 
 ### 12.2 三类缺页
 
-| 类型 | 触发场景 | 代价 |
-|---|---|---|
-| 无效访问 | 地址根本没映射（越界、NULL） | 直接 SIGSEGV，不恢复 |
-| 主缺页 major | 页需从磁盘读入（mmap 冷数据、被回收后又访问） | 最贵，含磁盘 IO |
-| 次缺页 minor | 数据已在 page cache，只需分配页框 + 建映射 | 无 IO 但仍陷内核；写新页还要先清零 |
+| 类型         | 触发场景                                      | 代价                               |
+|--------------|-----------------------------------------------|------------------------------------|
+| 无效访问     | 地址根本没映射（越界、NULL）                  | 直接 SIGSEGV，不恢复               |
+| 主缺页 major | 页需从磁盘读入（mmap 冷数据、被回收后又访问） | 最贵，含磁盘 IO                    |
+| 次缺页 minor | 数据已在 page cache，只需分配页框 + 建映射    | 无 IO 但仍陷内核；写新页还要先清零 |
 
 本模块关心的是第三类：`mmap` 一个新 commitlog 文件后，**第一次**触碰每一页都是一次 minor fault——内核要分配页框、把稀疏文件的实际尺寸撑到该页、建页表项。
 
