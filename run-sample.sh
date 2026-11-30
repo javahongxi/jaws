@@ -162,7 +162,7 @@ usage() {
     STORE_PATH         bench-store data dir (default /tmp/jaws-store-bench, wiped at start)
     MSG_SIZE           bench-store message body bytes (default 128)
     QUEUES             bench-store queue count (default 8)
-    PRODUCERS          bench-store producer thread count (default 16)
+    PRODUCERS          bench-store producer thread count per JVM (default 16)
     STEPS              bench-store staged target rates msg/s, comma separated, 0 = free-run (default 50000,100000,200000,400000,0)
     STEP_SECONDS       bench-store seconds per paced stage (default 30)
     RETENTION_MILLIS   bench-store commitlog file retention, keep short to bound disk (default 60000)
@@ -173,6 +173,17 @@ usage() {
     SEND_MODE          bench-store-rpc send semantics: async (default) or oneway
     PULL_BATCH         bench-store-rpc StoreConsumer pullBatchSize (default 32)
     SUSPEND_TIMEOUT    bench-store-rpc long-polling hold ms, <=0 switches to short polling (default 15000)
+    MAX_INFLIGHT       bench-store-rpc StoreProducer inflight window per reference (default 512)
+    PRODUCER_PROCS     bench-store-rpc producer PROCESS count (default 1, ROLE=producer only). The
+                       client is shared per remote host:port, so -DPRODUCERS only adds caller
+                       threads on one connection; a second process is what adds a second broker
+                       connection and its own write EventLoop. Each process's stdout goes to
+                       LOG_DIR/jaws-bench-rpc-<port>-producer-<n>.log and the stage lines are
+                       summed at the end. Size the total in-flight before reading the numbers:
+                       the broker gate is maxWorkerThreads + workerQueueSize (2000 now) against
+                       PRODUCER_PROCS * PRODUCERS * MAX_INFLIGHT, so use PRODUCERS=1 to keep the
+                       connection dimension un-saturated by that gate.
+    LOG_DIR            bench-store-rpc per-producer log directory under PRODUCER_PROCS (default /tmp)
 
   Examples:
     ./run-sample.sh build
@@ -213,6 +224,13 @@ usage() {
     ROLE=broker   ./run-sample.sh bench-store-rpc
     ROLE=consumer ./run-sample.sh bench-store-rpc
     ROLE=producer ./run-sample.sh bench-store-rpc
+    # Connection dimension: 4 producer JVMs = 4 broker connections (start them together, one
+    # free-run stage, and read the aggregate rate from the consumer process's prodRate column).
+    # Keep PRODUCER_PROCS * PRODUCERS * MAX_INFLIGHT under the broker gate: 4*1*256 = 1024 fits,
+    # 4*1*512 = 2048 would cross the 2000 admission line and answer a different question.
+    # Measured: one producer JVM tops out near 157k/s alone, the broker plateau is ~170k/s at
+    # 2 processes - see doc/jaws-store-benchmark.md section 13.
+    ROLE=producer PRODUCER_PROCS=4 PRODUCERS=1 MAX_INFLIGHT=256 STEPS=0 ./run-sample.sh bench-store-rpc
     THREADS=8 DURATION=20 ./run-sample.sh bench-jaws
     SERIALIZATION=hessian2 ./run-sample.sh bench-jaws
     TRANSPORT=http2 THREADS=20 DURATION=40 ./run-sample.sh bench-jaws
@@ -1572,29 +1590,127 @@ cmd_bench_store() {
         "$STORE_BENCH_MAIN"
 }
 
+#
+# Fold the per-process producer stage reports into one line per stage. Rates are
+# already per-second diffs over the same nominal stage window, so they sum; failures
+# and stalls sum; the average send latency is weighted by each process's accepted
+# share (an unweighted mean would let a starved process speak as loudly as a busy
+# one); the max latency is the worst single send across all processes. A stage is
+# reported SEND_FAILED if any process was rejected, PACER_SHORTFALL if only pacing
+# fell short. Field positions come from StorePipelineBenchmark.summarizeProducerStep:
+#   step <i> target=<t> | offered <o> accepted <a>/s | failed=<f> | send avg <u>us max <m>ms stalls=<s> | <verdict>
+#
+aggregate_producer_reports() {
+    local files=("$@")
+    local lines
+    lines=$(grep -h '^step ' "${files[@]}" 2>/dev/null || true)
+    echo "============================================"
+    echo "Aggregate producer report over ${#files[@]} producer process(es), one broker connection each:"
+    if [ -z "$lines" ]; then
+        echo "  no 'step ...' lines found in ${files[*]} - check those logs for startup errors."
+        echo "============================================"
+        return 0
+    fi
+    printf "%-6s %-10s %12s %12s %12s %12s %11s %10s  %s\n" \
+        step target offered/s accepted/s failed "send avg" "send max" stalls verdict
+    echo "$lines" | awk '
+    BEGIN { last = -1 }
+    {
+        i = $2 + 0
+        tgt = $3; sub(/^target=/, "", tgt)
+        off = $6
+        acc = $8; sub(/\/s$/, "", acc)
+        fail = $10; sub(/^failed=/, "", fail)
+        avg = $14; sub(/us$/, "", avg)
+        max = $16; sub(/ms$/, "", max)
+        st = $17; sub(/^stalls=/, "", st)
+        verdict = $19
+        procs[i]++; target[i] = tgt
+        offered[i] += off; accepted[i] += acc
+        failed[i] += fail; stalls[i] += st
+        wsum[i] += avg * acc
+        if (max + 0 > wmax[i] + 0) wmax[i] = max
+        if (verdict == "SEND_FAILED") verdicts[i] = "SEND_FAILED"
+        else if (verdict == "PACER_SHORTFALL" && verdicts[i] != "SEND_FAILED") verdicts[i] = "PACER_SHORTFALL"
+        else if (verdicts[i] == "") verdicts[i] = "OFFER_OK"
+        if (i > last) last = i
+    }
+    END {
+        for (i = 0; i <= last; i++) {
+            if (!(i in procs)) continue
+            avg = accepted[i] > 0 ? wsum[i] / accepted[i] : 0
+            printf "%-6d %-10s %12.0f %12.0f %12d %9.0fus %9.1fms %10d  %s (%d procs)\n", \
+                i, target[i], offered[i], accepted[i], failed[i], avg, wmax[i], stalls[i], \
+                verdicts[i], procs[i]
+        }
+    }'
+    echo "============================================"
+    echo "Per-process details: ${files[*]}"
+    echo "Aggregate production rate is also measurable broker-side: the consumer process"
+    echo "prints prodRate/s from sum(maxOffset), independent of these logs."
+}
+
 cmd_bench_store_rpc() {
     ensure_built
     local cp
     cp=$(build_classpath "$STORE_MODULE")
-    echo "Running Benchmark [jaws-store RPC closed loop] role=${ROLE:-all} host=${HOST:-127.0.0.1} port=${PORT:-10911} path=${STORE_PATH:-/tmp/jaws-store-bench-rpc} queues=${QUEUES:-8} producers=${PRODUCERS:-16} group=${GROUP:-bench-group} sendMode=${SEND_MODE:-async} steps=${STEPS:-50000,100000,200000,400000,600000,800000,0}"
+    local role="${ROLE:-all}"
+    local procs="${PRODUCER_PROCS:-1}"
+    local max_inflight="${MAX_INFLIGHT:-512}"
+    echo "Running Benchmark [jaws-store RPC closed loop] role=$role host=${HOST:-127.0.0.1} port=${PORT:-10911} path=${STORE_PATH:-/tmp/jaws-store-bench-rpc} queues=${QUEUES:-8} producers=${PRODUCERS:-16} producerProcs=$procs logDir=${LOG_DIR:-/tmp} maxInflight=$max_inflight group=${GROUP:-bench-group} sendMode=${SEND_MODE:-async} steps=${STEPS:-50000,100000,200000,400000,600000,800000,0}"
     echo "--------------------------------------------"
-    java -cp "$cp:$STORE_MODULE/target/classes" \
-        -Drole="${ROLE:-all}" \
-        -Dhost="${HOST:-127.0.0.1}" \
-        -DstorePath="${STORE_PATH:-/tmp/jaws-store-bench-rpc}" \
-        -Dport="${PORT:-10911}" \
-        -DmsgSize="${MSG_SIZE:-128}" \
-        -Dqueues="${QUEUES:-8}" \
-        -Dproducers="${PRODUCERS:-16}" \
-        -Dgroup="${GROUP:-bench-group}" \
-        -DsendMode="${SEND_MODE:-async}" \
-        -DpullBatch="${PULL_BATCH:-32}" \
-        -DsuspendTimeout="${SUSPEND_TIMEOUT:-15000}" \
-        -Dsteps="${STEPS:-50000,100000,200000,400000,600000,800000,0}" \
-        -DstepSeconds="${STEP_SECONDS:-30}" \
-        -DretentionMillis="${RETENTION_MILLIS:-60000}" \
-        -DcleanupIntervalMillis="${CLEANUP_MILLIS:-3000}" \
-        "$STORE_PIPELINE_BENCH_MAIN"
+    local -a bench_args=(
+        -Drole="$role"
+        -Dhost="${HOST:-127.0.0.1}"
+        -DstorePath="${STORE_PATH:-/tmp/jaws-store-bench-rpc}"
+        -Dport="${PORT:-10911}"
+        -DmsgSize="${MSG_SIZE:-128}"
+        -Dqueues="${QUEUES:-8}"
+        -Dproducers="${PRODUCERS:-16}"
+        -Dgroup="${GROUP:-bench-group}"
+        -DsendMode="${SEND_MODE:-async}"
+        -DmaxInflight="$max_inflight"
+        -DpullBatch="${PULL_BATCH:-32}"
+        -DsuspendTimeout="${SUSPEND_TIMEOUT:-15000}"
+        -Dsteps="${STEPS:-50000,100000,200000,400000,600000,800000,0}"
+        -DstepSeconds="${STEP_SECONDS:-30}"
+        -DretentionMillis="${RETENTION_MILLIS:-60000}"
+        -DcleanupIntervalMillis="${CLEANUP_MILLIS:-3000}"
+    )
+    if [ "$role" != "producer" ] || [ "$procs" -le 1 ]; then
+        [ "$procs" -gt 1 ] && echo "PRODUCER_PROCS=$procs ignored: only ROLE=producer fans out into separate processes."
+        java -cp "$cp:$STORE_MODULE/target/classes" "${bench_args[@]}" "$STORE_PIPELINE_BENCH_MAIN"
+        return
+    fi
+    # One JVM per broker connection: the transport shares a single client per remote
+    # host:port, so fanning out threads cannot add sockets - only fanning out processes can.
+    # The classpath is resolved once above so the launches land within the same few hundred
+    # milliseconds; every process runs its own stage clock and the aggregate assumes they align.
+    # Logs go under LOG_DIR (default /tmp) instead of the worktree, so a run leaves no repo residue.
+    local log_dir="${LOG_DIR:-/tmp}"
+    local log_prefix="${log_dir%/}/jaws-bench-rpc-${PORT:-10911}-producer"
+    local -a logs=() pids=()
+    local n
+    for ((n = 1; n <= procs; n++)); do
+        local log="${log_prefix}-${n}.log"
+        logs+=("$log")
+        java -cp "$cp:$STORE_MODULE/target/classes" "${bench_args[@]}" "$STORE_PIPELINE_BENCH_MAIN" \
+            > "$log" 2>&1 &
+        local pid=$!
+        pids+=("$pid")
+        echo "Producer #$n started (PID=$pid, log: $log)"
+    done
+    local died=0
+    for ((n = 0; n < ${#pids[@]}; n++)); do
+        if ! wait "${pids[$n]}"; then
+            died=$((died + 1))
+            echo "!! producer #$((n + 1)) exited non-zero, see ${logs[$n]}"
+        fi
+    done
+    aggregate_producer_reports "${logs[@]}"
+    if [ $died -gt 0 ]; then
+        exit 1
+    fi
 }
 
 cmd_bench_injvm() {
