@@ -17,7 +17,7 @@ RPC 核心由 **jaws-core → jaws-wire** 两个模块构成；**jaws-harbor** �
 | RPC 核心   | `jaws-core`   | RPC 骨架六层（传输 → 协议/序列化 → 代理 → 集群 → 注册发现 → 配置）与 SPI 扩展机制；jaws 协议支持 Netty TCP 与 HTTP/2 传输，亦支持 HTTP/1.1 REST 与单端口自适应             |
 | RPC 核心   | `jaws-wire`   | 基于 core 的基础设施，零 grpc-java 依赖手写 gRPC 线格式，与原生 gRPC 双向互通，支持一元及三种流式调用                                                                      |
 | 配套验证件 | `jaws-harbor` | 基于 wire 的 WireServer 实现兼容 nacos-client 的轻量级注册中心与配置中心：临时实例走 Distro AP，持久实例与配置走自研 Raft CP；以真实 nacos-client 负载验证 wire 协议兼容性 |
-| 配套验证件 | `jaws-store`  | RocketMQ 风格存储引擎实践模块，以长轮询、高并发异步发送等 MQ 负载对 jaws 协议做高吞吐实战验证                                                                              |
+| 配套验证件 | `jaws-store`  | RocketMQ 风格存储引擎实践模块，以长轮询、高并发异步发送等 MQ 负载对 jaws 协议做高吞吐和全链路异步实战验证                                                                              |
 
 ## 特性
 
