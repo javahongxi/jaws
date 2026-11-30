@@ -602,7 +602,26 @@ Consumer Netty Event Loop
 
 两处诚实的取舍（不是反例，是代价的转移）：其一，`complete` 前先同步跑一次 `getMessage`（读盘 + 解码）再级联到写帧，所以响应编码与 `writeAndFlush` 顺带压在了 reput 线程上——这是 §6.1「零交接」省掉一次线程池 hop 的另一面，reput 线程不再纯粹只做建索引。其二，这条链上唯一的同步兜底是 §4 的 `orTimeout(25s)` 看门狗，它不阻塞线程（定时器触发 `exceptionally`），但提醒你：全链路异步把"线程等待"换成了"注册回调 + 一个超时哨兵"，哨兵仍是活性保障所必需。换句话说，异步省掉的从来不是超时逻辑，而是那根 park 住的线程。
 
-## 10. 与 Dubbo 异步模型的对比
+## 10. 与 RocketMQ 挂起-唤醒的对比：就地完成 vs 重放重跑
+
+§9 说挂起是全链路异步最硬的验证件——那不妨拿它的原型 RocketMQ 放到同一杆秤上称一次。两家的**出发点相同**：挂起期间不许 park 任何线程。RocketMQ 的 [挂起请求唤醒链路精读](mq/rocketmq-挂起请求唤醒链路.md) §⑤ 收口第 1 条写得很清楚——"等待的实体是数据结构不是线程"，挂起 = `pullRequestTable` 里一个对象 + 一个晾着的 channel；jaws 的 [jaws-store.md](jaws-store.md) §4.6 讲的是同一件事。**分歧在唤醒之后那一下：响应究竟怎么被写出去。**
+
+**RocketMQ 在这一层没有"接口返回 future"的原语。** 它的 RPC 契约 `NettyRequestProcessor.processRequest(ctx, request)` 是**同步返回 `RemotingCommand`** 的签名——"这次调用是异步的"从没写进接口，框架也就没有 §4 那种 `value instanceof CompletableFuture` 的探测。它的异步散在两处：客户端发送是 `SendCallback` / `InvokeCallback` 回调对象（配 `responseTable` 按 opaque 对号、定时器扫超时），不是可 `thenCompose` 编排的 future；broker 侧"这发先不回"则靠 **`processRequest` 返回 null + 手动 hold 住 channel/request**。
+
+于是同一个挂起场景，两家的唤醒路径长成两种形状（存储侧的这组对照 [jaws-store.md](jaws-store.md) §4.6 已记，这里升到框架层）：
+
+| | jaws（§9 的挂起 pull） | RocketMQ 经典 pull 挂起 |
+|---|---|---|
+| 异步契约所在层 | 服务方法签名返回 `CompletableFuture`，框架探测并把响应串在其下游 | 无签名级契约；散在客户端回调对象与 broker"返回 null" |
+| "暂不回复"如何表达 | 交出 **incomplete future**，写响应已挂在它的下游 `thenAccept` | `processRequest` **返回 null**，手动把 request+channel 存进 hold 表 |
+| 唤醒后如何回包 | `complete(...)` → 回调沿链在**触发线程就地**编码写出 | `executeRequestWhenWakeup` → **重投 `pullMessageExecutor` 重跑一遍 `processRequest`**（`brokerAllowSuspend=false`）→ 手动 `writeResponse` |
+| 唤醒时刻的线程成本 | 借调用 `complete` 的那条线程顺手写完，零再投递 | 必须占一个拉取线程池 worker 重走取数 + 组包 |
+
+**分野一句话：RocketMQ 的"稍后写响应"是重放式的**——事件只负责"催"，消息本体和那次回包永远靠把原始请求重新投回线程池、再同步跑一遍 `processRequest` 拿返回值来兑现；**jaws 是完成式的**——回包早就作为 future 的下游回调挂好了，唤醒只是 `complete`，不需要重放，也不需要在唤醒那一下再借一个业务 worker。两者都省掉了"睡着的线程"，但 RocketMQ 在唤醒点仍付一次**线程池 hop + 逻辑重跑**，jaws 把它压成了零交接（正是 §6.1 表格第一行"完成线程就地跑回调"的活样本）。这也解释了 RocketMQ 为何要养一个专用的 `pullMessageExecutor` 承接唤醒——派发线程 `ReputMessageService` 是全 broker 可见性的命脉，不能被一次拉取的磁盘 IO 卡住；而 jaws-store 恰恰反着做，让 reput 线程 `complete` 时就地把写帧跑完（代价见 §9 末"取舍"第一条：reput 线程不再纯粹只做建索引）。这是两种各自自洽的权衡，不是谁对谁错。
+
+需要如实补一句演进：**4.9 之后 RocketMQ 引入了可返回 `CompletableFuture<RemotingCommand>` 的异步 processor 变体，5.0 的 gRPC proxy 更是直接以 future / `Mono` 为一等契约**——在"返回 future、框架 `whenComplete` 写响应"这点上已和 jaws 同构。但**存储内核 + 长轮询挂起这条主干至今仍是"返回 null + 重放重跑"**，没改成"交出一个 held future 就地完成"。所以准确说法是：RocketMQ 的**传输边缘在向 future 契约收敛，挂起语义仍是重放式**；jaws 从接口签名一路组合到回包，挂起与短调用走的是同一套完成链，不必再维护第二套重放机制。
+
+## 11. 与 Dubbo 异步模型的对比
 
 Dubbo 的异步演进经历了三个阶段：
 
@@ -618,7 +637,7 @@ Provider 端的差异更明显。Dubbo 的 `AsyncRpcResult` 是一个专门的�
 
 传输层方面，Dubbo 的 `ExchangeHandler.reply()` 返回 `CompletableFuture<Object>`，与 jaws 的 `MessageHandler.handleAsync()` 设计同构。两者都认识到：**传输层接口必须是异步的，否则上层异步会被 IO 线程的同步调用链打断**。
 
-## 11. 写在最后：异步是一种架构决策，不是一个 API
+## 12. 写在最后：异步是一种架构决策，不是一个 API
 
 回顾 jaws 的异步全链路，最深刻的体会是：**异步不是加一个 `async` 关键字或返回一个 `Future` 的事，它是一个贯穿消费端代理、Cluster 层、传输层、Provider 端、业务实现的架构决策**。任何一层用了同步模型，整条链路的异步就被打断。
 
