@@ -67,7 +67,10 @@ import java.util.concurrent.atomic.AtomicInteger;
  *
  * <p>Progress lives on the broker, not here. On attach the consumer reads the
  * group's stored offset from that broker and treats it as authoritative; every
- * successful batch commits it back with increaseOnly. Nothing is persisted
+ * successful batch commits it back with increaseOnly. A graceful {@link #shutdown()} drains
+ * whatever the listener has already seen before handing the leases back, since the broker
+ * fences a commit from a caller outside the lease and would otherwise drop that tail silently.
+ * Nothing is persisted
  * locally: {@code subscription.pullOffset} is the only in-process copy, so a
  * restart, a rebuilt container or a fresh process all start from the same
  * server-side position. RocketMQ's client does keep an offset table in memory
@@ -123,6 +126,13 @@ public class StoreConsumer {
      */
     private static final long OFFSET_QUERY_TIMEOUT_MILLIS = 3_000;
 
+    /**
+     * Budget for the trailing offset commit a graceful shutdown still owes the broker.
+     * Same order as the lease hand-back's own wait, because both bound one round trip on a
+     * reachable local broker; expiry is reported, never retried forever.
+     */
+    private static final long OFFSET_COMMIT_DRAIN_TIMEOUT_MILLIS = 2_000;
+
     private final String directUrls;
     private final List<RegistryConfig> registries;
     private final String serialization;
@@ -163,6 +173,15 @@ public class StoreConsumer {
         final int queueId;
         final MessageListener listener;
         volatile long pullOffset;
+        /**
+         * Highest queue offset already handed to the listener — the progress a graceful stop
+         * owes the broker. Kept apart from {@code pullOffset} on purpose: that one runs ahead as
+         * soon as a pull is answered, so committing it would skip batches the listener never saw
+         * (and a listener that threw deliberately leaves its offset where it was).
+         */
+        volatile long deliveredOffset = -1L;
+        /** Offset the broker last acknowledged, taken from its answer rather than from what was asked. */
+        volatile long committedOffset = -1L;
         volatile boolean active = true;
         final AtomicInteger cachedCount = new AtomicInteger(0);
 
@@ -502,8 +521,70 @@ public class StoreConsumer {
                     if (ex != null) {
                         log.warn("Offset commit failed for {}@{}@{} = {}",
                                 subscription.broker.brokerName, subscription.topic, subscription.queueId, offset, ex);
+                        return;
+                    }
+                    // The answer carries the authoritative offset, so a write that was refused
+                    // (fenced, or merged upward) is recorded as what actually stands rather than
+                    // as what this instance asked for — that is what drainDeliveredOffsets compares.
+                    if (result != null && result.isFound()) {
+                        subscription.committedOffset = result.getOffset();
                     }
                 });
+    }
+
+    /**
+     * Bring the broker up to what the listener has already seen, before the leases are handed
+     * back. Ordering is the whole of it: the per-batch commit is fire-and-forget, and the broker
+     * refuses a commit from a caller outside the lease by answering with the offset that currently
+     * stands instead of failing — so a release that overtakes the trailing commit turns that commit
+     * into a loss nobody can see. Draining first makes the stop deterministic rather than lucky.
+     *
+     * <p>Re-sending the delivered offset is idempotent (increaseOnly merges to the max), so a run
+     * whose commits all landed costs one map comparison per subscription and no round trip at all.
+     * Anything still short afterwards is logged: a refusal that leaves the group behind is exactly
+     * the case the silent fence branch used to hide.
+     */
+    private void drainDeliveredOffsets() {
+        for (Subscription subscription : subscriptions.values()) {
+            if (!subscription.active || subscription.deliveredOffset <= subscription.committedOffset) {
+                continue;
+            }
+            long target = subscription.deliveredOffset;
+            OffsetResult result;
+            try {
+                result = subscription.broker.storeService().commitOffsetAsync(consumerGroup, consumerId,
+                                subscription.topic, subscription.queueId, target, true)
+                        .get(OFFSET_COMMIT_DRAIN_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
+            } catch (Exception e) {
+                // A broker that is simply gone loses the tail either way, and its server-side
+                // state dies with the process — the same quiet skip the lease hand-back uses.
+                // A connection that answered nothing inside the budget is a different thing: the
+                // write may or may not have landed, and swallowing that is what this method exists
+                // to stop.
+                if (e instanceof TimeoutException) {
+                    log.warn("Trailing offset commit for {}@{}@{} = {} got no answer within the budget",
+                            subscription.broker.brokerName(), subscription.topic, subscription.queueId, target);
+                } else if (isBrokerUnreachable(e)) {
+                    log.debug("Skipping the trailing offset commit for {}@{}@{}: broker unreachable",
+                            subscription.broker.brokerName(), subscription.topic, subscription.queueId);
+                } else {
+                    log.warn("Trailing offset commit failed for {}@{}@{} = {}",
+                            subscription.broker.brokerName(), subscription.topic, subscription.queueId, target, e);
+                }
+                continue;
+            }
+            if (result == null || !result.isFound()) {
+                log.warn("Trailing offset commit for {}@{}@{} = {} got no answer",
+                        subscription.broker.brokerName(), subscription.topic, subscription.queueId, target);
+            } else if (result.getOffset() < target) {
+                log.warn("Trailing offset commit for {}@{}@{} was refused: the group stands at {}, "
+                                + "the listener had reached {} — a replay of that gap follows",
+                        subscription.broker.brokerName(), subscription.topic, subscription.queueId,
+                        result.getOffset(), target);
+            } else {
+                subscription.committedOffset = result.getOffset();
+            }
+        }
     }
 
     /** Drop one broker's pumps and connection; its offsets stay for its return. */
@@ -596,6 +677,7 @@ public class StoreConsumer {
                         return;
                     }
                     subscription.cachedCount.addAndGet(-messages.size());
+                    subscription.deliveredOffset = nextOffset;
                     commitOffset(subscription, nextOffset, true);
                 });
             }
@@ -610,6 +692,10 @@ public class StoreConsumer {
                 log.warn("Offset reset for {}@{}@{}: {} -> {}", brokerName, subscription.topic, subscription.queueId,
                         subscription.pullOffset, result.getNextBeginOffset());
                 subscription.pullOffset = result.getNextBeginOffset();
+                // A reset says the queue no longer stands where this instance thought it had
+                // got to, so the delivered marker has to move with it: leaving a larger stale
+                // value behind would have shutdown's drain push it back over the reset.
+                subscription.deliveredOffset = result.getNextBeginOffset();
                 // A reset may move backwards (the requested offset was already
                 // cleaned), so this one must overwrite rather than merge upward.
                 commitOffset(subscription, result.getNextBeginOffset(), false);
@@ -667,6 +753,9 @@ public class StoreConsumer {
                 consumeExecutor.shutdownNow();
             }
         }
+        // Land the delivered progress while this instance still holds the leases, so the tail of
+        // a batch cannot be refused by the hand-back below; see drainDeliveredOffsets.
+        drainDeliveredOffsets();
         // Hand the queues back before the connections go, so a clean stop does not
         // make the next instance of the group wait out the lease. Best-effort: when the
         // broker is already gone the hand-back cannot land, and its in-memory lease dies

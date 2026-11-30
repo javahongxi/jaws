@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -248,6 +249,56 @@ class StoreRpcTest {
                 consumer.shutdown();
             }
             if (!brokerDown) {
+                broker.shutdown();
+            }
+        }
+    }
+
+    /**
+     * A graceful shutdown must leave the group's stored offset equal to what the listener has
+     * already seen, with no settle wait after shutdown() returns: that return is the moment by
+     * which the delivered progress must already stand in the broker's table. The drain in
+     * StoreConsumer.shutdown() is what makes this an ordering guarantee rather than an outcome.
+     *
+     * <p>Honest scope: before the drain existed this assertion still passed, because the lease
+     * hand-back's own round trip usually left the trailing fire-and-forget commit time to land
+     * first. The window is real but needs the release to get ahead of the commit — forcing that
+     * order lost 11 of 20 rounds, and lost them silently, since a fenced commit answers with the
+     * offset that currently stands instead of failing. So this test guards the contract; it does
+     * not reproduce the race by itself.
+     */
+    @Test
+    void gracefulShutdownFlushesTheDeliveredProgress() throws Exception {
+        int total = 8;
+        for (int round = 0; round < 12; round++) {
+            StoreConfig config = config("drain-" + round);
+            int port = freePort();
+            StoreBroker broker = new StoreBroker(config, port);
+            broker.start();
+            String directUrl = "127.0.0.1:" + port;
+            StoreProducer producer = new StoreProducer(directUrl);
+            StoreConsumer consumer = new StoreConsumer(directUrl, "drain-group");
+            try {
+                AtomicInteger delivered = new AtomicInteger();
+                CountDownLatch latch = new CountDownLatch(total);
+                consumer.subscribe("drain-demo", 0, messages -> {
+                    delivered.addAndGet(messages.size());
+                    messages.forEach(m -> latch.countDown());
+                });
+                consumer.start();
+                for (int i = 0; i < total; i++) {
+                    assertEquals(PutStatus.PUT_OK,
+                            producer.sendSync(StoreMessage.of("drain-demo", 0, "d-" + i)).getStatus());
+                }
+                assertTrue(latch.await(15, TimeUnit.SECONDS),
+                        "round " + round + " delivered only " + delivered.get());
+                consumer.shutdown();
+                Long stored = broker.getOffsetStore().queryOffset("drain-group", "drain-demo", 0);
+                assertEquals(total, stored == null ? -1L : stored,
+                        "round " + round + ": the delivered progress must stand in the broker once shutdown returns");
+            } finally {
+                consumer.shutdown();
+                producer.shutdown();
                 broker.shutdown();
             }
         }

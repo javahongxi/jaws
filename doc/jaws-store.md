@@ -300,6 +300,8 @@ RPC 契约 [StoreService](../jaws-store/src/main/java/org/hongxi/jaws/store/Stor
 
 **客户端**（[StoreConsumer](../jaws-store/src/main/java/org/hongxi/jaws/store/client/StoreConsumer.java)）：`addBroker` 在挂订阅前先用 `startOffsets()` 定完每个队列的起点、再对每个队列 `claimLeaseAsync` 认领独占租约（§7.1）——两者任一失败都抛 `IllegalStateException`、这个 broker 保持未 attach。起点：先把所有 `queryOffsetAsync` future 发出去再逐个 `get(3s)`，所以一个不可达 broker 只付一次超时而不是每队列一次；有记录就用，无记录再发一轮 `maxOffsetAsync` 取队列尾部。认领成功后，续约节拍每 lease/3 走一次 `renewLeaseAsync`（fire-and-forget，只在 pump 线程派发不阻塞），`shutdown` 则对每个活跃订阅 `releaseLeaseAsync` 主动归还（broker 已宕机、归还投递不出去时按"不可达"静默跳过、只留 debug 不刷 WARN——因为能连上的 broker 对这一个返回值调用根本不会抛异常，抛了就等价于投递失败，其内存租约随进程一起消散）。消费侧 FOUND 落位后 fire-and-forget 提交 `increaseOnly=true`，`OFFSET_ILLEGAL` 重置提交 `increaseOnly=false`；拿到 `NOT_LEASED` 时先试重新认领——本地停顿导致租约刚好过期且无人接管就续上，否则（被别的消费者拿走）置 `active=false` 永久停掉这一路泵。提交失败只 warn：内存里的 `pullOffset` 已前进，下一轮成功提交自然补齐；若进程恰好死在这个窗口里，赔的是一段差值重放。
 
+**优雅停止把顺序钉死：先落进度，再交资格**。每个订阅记两个值——已交付给 listener 的最高偏移 `deliveredOffset`，与 broker 上次确认的权威位点 `committedOffset`（取它**回给你的值**，不是你要的数）。`shutdown()` 在交还租约之前逐个比较两者，落后就同步补一次 `increaseOnly` 提交并等回答。这不是洁癖：提交是 fire-and-forget，而 `commitOffsetAsync` 的围栏分支遇到非持有者时**正常返回当前权威位点、不抛异常**——所以只要交还抢在尾部提交之前落地，那段进度就静默消失，一条日志都不留（把顺序人为颠倒来量，20 轮里 11 轮永久停在小于 5 的位置，全程零条 WARN；这也是当初那条跨 broker 位点断言偶发误报的来源）。补交本身幂等（`increaseOnly` 取 max），而且确实有活要干：加临时探针量过，12 轮端到端里 **12 轮**在 `shutdown()` 走到收尾时 `committedOffset` 都还落后于 `deliveredOffset`（差 1~7 条）——`commitOffsetAsync` 在 broker 侧是同步写、立刻 `completedFuture`，落后的只是**客户端还没观测到回执**，所以补交通常只多一次往返、把"已经写了但没看到"变成"确认过"；真被拒则打一条 WARN 说清"组停在几、listener 到过几"，把原来看不见的缺口变成可见。另外 `OFFSET_ILLEGAL` 的向后重置会顺手把 `deliveredOffset` 挪到新位点——否则收尾会拿一个更大的陈旧值把重置又抬回去。守卫见 §10 的 `gracefulShutdownFlushesTheDeliveredProgress`（它钉的是这条顺序契约；单 broker 自然路径上那次竞速本来就罕见，别把它读成复现）。
+
 **为什么客户端不再留副本**：RocketMQ 的 `RemoteBrokerOffsetStore` 确实有一张内存表（`ConcurrentMap<MessageQueue, ControllableOffset>`，`updateOffset` 只写内存不发 RPC，`persistAll` 每 5s 批量落 broker），但它存在的理由是**攒批提交需要一个聚合点**——而且这个类的 `load()` 是空实现、全文没有任何文件 IO，落盘那半专属 BROADCASTING 的 `LocalFileOffsetStore`。本模块每批立即提交，聚合点就是 `pullOffset` 自身，`subscription.pullOffset` 已经是运行期驱动拉取的那份内存状态；再养一张表只会多出第二个答案，而"一个组只有一个位置"的卖点恰恰是唯一答案。
 
 **起点引导策略**：无记录 = 新组 = 从队列尾部起，与 `CONSUME_FROM_LAST_OFFSET` 同结论——**代价是一个新组不会重放已存在的积压**（RocketMQ 用户熟悉的坑，这里按它的默认值复刻）。刻意不开放 `CONSUME_FROM_FIRST_OFFSET` / `CONSUME_FROM_TIMESTAMP`，也没有 resetOffsetByTime：要历史数据只能让应用自己拿 `pullAsync` 从 0 拉（契约本来就接受任意 offset）。仍然不做的还有：topic 删除时级联清位点（`cleanOffsetByTopic`）、广播模式 per-clientId 位点及其过期扫描（`BroadcastOffsetManager`）、位点过期清理。测试见 §10 的 ConsumerOffsetStoreTest（引擎侧 6 例）与 StoreOffsetRpcTest（协议侧 9 例，含两个租约用例）——后者 `secondInstanceResumesFromTheBroker` 断言零重放，`newGroupStartsAtTheQueueTail` 断言积压被跳过。
@@ -353,14 +355,14 @@ java ... org.hongxi.jaws.sample.store.StoreProducerMain
 
 环境：macOS arm64（Apple Silicon）/ Temurin JDK 21 / loopback 直连 / fastjson2 JSONB / 单 topic 单队列 / 消息体约 10 字节。数据为 `run-sample.sh store` 实测（producer 端计时，含 RPC 往返）。
 
-**单元测试**：40 个用例全部通过（jaws-core 272 个同时全绿）——
+**单元测试**：41 个用例全部通过（jaws-core 272 个同时全绿）——
 
 | 测试类 | 覆盖 |
 |---|---|
 | MappedFileTest（1） | 刷盘被关机中断时记 debug 不记 ERROR，并镜像通道关闭状态使后续终刷静默（§4.1） |
 | CommitLogTest（5） | 写读回环、文件滚动保内容与位点、恢复接续 queueOffset、超大消息拒绝、多队列位点独立 |
 | MessageStoreTest（11） | 跨文件边界拉取、组提交满足整批、重启重放重建索引、长轮询到达唤醒、长轮询超时返回、非法位点上报、**批量回环保序（§7.2）**、清理回收文件并推进 min offset（§6.1）、**索引落空持位重试不留空洞（§4.2）**、**重试越界熔断写入并自愈（§4.2）**、**同队列并发写不暴露索引空洞（§3.2）** |
-| StoreRpcTest（4） | 走真实 jaws 协议的 broker + producer + consumer 端到端（consumer 先启动触发长轮询挂起）；短轮询空结果按间隔退避、不忙等；**批量发送经协议端到端投递（§7.2）**；**broker 已宕机时 shutdown 归还租约按不可达静默跳过、不再产生该 WARN（§7.3，捕获 StoreConsumer 日志断言无 WARN 且走了 debug 跳过分支）** |
+| StoreRpcTest（5） | 走真实 jaws 协议的 broker + producer + consumer 端到端（consumer 先启动触发长轮询挂起）；短轮询空结果按间隔退避、不忙等；**批量发送经协议端到端投递（§7.2）**；**broker 已宕机时 shutdown 归还租约按不可达静默跳过、不再产生该 WARN（§7.3，捕获 StoreConsumer 日志断言无 WARN 且走了 debug 跳过分支）**；**优雅停止返回时位点已等于已交付进度——先 drain 在途提交再交还租约（§7.3）** |
 | ConsumerOffsetStoreTest（6） | 缺失与 0 可区分、increaseOnly 单调不后退、重置可覆盖、组/队列键隔离、快照重启回环与文件内容、脏行不丢整表（§7.3） |
 | ConsumerLeaseStoreTest（4） | 首个认领胜出、第二个被拒到释放为止、同 `consumerId` 重认领幂等、过期租约可被下一个接管、续约只对当前持有者开放且不能续回已过期的、仅持有者可释放（§7.1） |
 | StoreOffsetRpcTest（9） | 位点 RPC 真实协议回环（含幂等/重置/组隔离，均先认领租约以过围栏）、尾部查询回环且与组提交互不干扰（`maxOffsetAsync` 不随 commit 移动）、泵把进度提交到 broker（消费先于发送以避开新组引导）、**第二个实例从 broker 续读零重放**、**新组从队列尾部起并跳过积压**、broker 重启后快照生效、双 broker 记录互不串、**同组第二个 `StoreConsumer.start()` 被拒**、**租约丢失后非持有者的 pull 回 `NOT_LEASED`、commit 被回退**（§7.1、§7.3） |
