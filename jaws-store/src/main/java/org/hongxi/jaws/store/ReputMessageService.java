@@ -31,6 +31,9 @@ public class ReputMessageService {
 
     /** Idle poll step, and the retry spacing bounds for a held position. */
     private static final long IDLE_SLEEP_MILLIS = 1;
+
+    /** Dispatcher thread name; the hold service uses it to attribute wakeups to this thread. */
+    public static final String THREAD_NAME = "StoreReput";
     private static final long RETRY_BACKOFF_MIN_MILLIS = 50;
     private static final long RETRY_BACKOFF_MAX_MILLIS = 1000;
 
@@ -77,7 +80,7 @@ public class ReputMessageService {
     }
 
     public void start() {
-        thread = new Thread(this::runLoop, "StoreReput");
+        thread = new Thread(this::runLoop, THREAD_NAME);
         thread.setDaemon(true);
         thread.start();
     }

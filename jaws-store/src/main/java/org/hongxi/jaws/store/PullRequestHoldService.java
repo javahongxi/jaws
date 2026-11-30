@@ -8,7 +8,14 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAdder;
 
 /**
  * Long polling: pulls with no new message are held here instead of returning
@@ -49,9 +56,62 @@ public class PullRequestHoldService {
     private volatile boolean stopped;
     private Thread scanThread;
 
-    public PullRequestHoldService(MessageStore messageStore, int scanIntervalMillis) {
+    /**
+     * Which path completed a held pull. The dispatcher only TRIGGERS a wakeup;
+     * the completion itself — the read plus every downstream callback already
+     * chained on the future, up to encoding the response and handing it to the
+     * connection EventLoop — now runs on the {@code StoreWakeup} pool, not on
+     * whichever thread noticed the arrival. This mirrors RocketMQ's
+     * {@code executeRequestWhenWakeup} re-dispatching to {@code pullMessageExecutor}
+     * instead of reading inline on the reput dispatcher. The probe below keeps
+     * charging each completion to its SOURCE and to the reput thread
+     * ({@link ReputMessageService#THREAD_NAME}): after the offload the
+     * dispatcher count for {@link #ARRIVE} is expected to sit at zero, and only
+     * climbs if someone ever folds the read back onto the dispatch thread.
+     */
+    public enum WakeupSource {
+        /** Arrival noticed by the dispatcher right after the CQ unit landed. */
+        ARRIVE,
+        /** Deadline sweep / missed-notification safety net. */
+        SCAN,
+        /** Re-check on the pull thread right after registering the hold. */
+        RECHECK,
+        /** Shutdown drain releasing every held pull. */
+        QUIESCE
+    }
+
+    private static final int SOURCES = WakeupSource.values().length;
+    private final LongAdder[] wakeupCount = new LongAdder[SOURCES];
+    private final LongAdder[] wakeupNanos = new LongAdder[SOURCES];
+    private final AtomicLong[] wakeupMaxNanos = new AtomicLong[SOURCES];
+    private final LongAdder[] wakeupOnDispatcher = new LongAdder[SOURCES];
+
+    /**
+     * Pool that runs held-pull completions off the reput dispatcher. Unbounded
+     * queue on purpose: it never rejects, so the dispatcher's submit is a plain
+     * enqueue and never falls back to running the read inline (a CallerRuns
+     * policy would defeat the whole point by putting the read back on reput).
+     * The backlog is naturally bounded by the number of outstanding held pulls.
+     */
+    private final ExecutorService wakeupExecutor;
+
+    public PullRequestHoldService(MessageStore messageStore, int scanIntervalMillis, int wakeupThreads) {
         this.messageStore = messageStore;
         this.scanIntervalMillis = scanIntervalMillis;
+        int threads = Math.max(1, wakeupThreads);
+        ThreadFactory factory = r -> {
+            Thread t = new Thread(r, "StoreWakeup");
+            t.setDaemon(true);
+            return t;
+        };
+        this.wakeupExecutor = new ThreadPoolExecutor(threads, threads, 0L, TimeUnit.MILLISECONDS,
+                new LinkedBlockingQueue<>(), factory);
+        for (int i = 0; i < SOURCES; i++) {
+            wakeupCount[i] = new LongAdder();
+            wakeupNanos[i] = new LongAdder();
+            wakeupMaxNanos[i] = new AtomicLong();
+            wakeupOnDispatcher[i] = new LongAdder();
+        }
     }
 
     public void start() {
@@ -65,7 +125,12 @@ public class PullRequestHoldService {
                 k -> new CopyOnWriteArrayList<>()).add(request);
     }
 
-    /** Called by reput after the index unit is in place. */
+    /**
+     * Called by reput after the index unit is in place. Note there is no per-group
+     * key here: the table is addressed by {@code topic@queueId}, so one arrival
+     * fans out to every group currently holding a pull on that queue, each with its
+     * own read and its own response frame, serially on the dispatcher thread.
+     */
     public void notifyMessageArrive(String topic, int queueId, long maxOffset) {
         List<HoldRequest> requests = holdTable.get(CommitLog.topicQueueKey(topic, queueId));
         if (requests == null) {
@@ -73,19 +138,98 @@ public class PullRequestHoldService {
         }
         for (HoldRequest request : requests) {
             if (maxOffset > request.offset) {
-                wakeup(request);
+                wakeup(request, WakeupSource.ARRIVE);
             }
         }
     }
 
-    void wakeup(HoldRequest request) {
-        if (request.completed.compareAndSet(false, true)) {
-            List<HoldRequest> requests = holdTable.get(CommitLog.topicQueueKey(request.topic, request.queueId));
-            if (requests != null) {
-                requests.remove(request);
-            }
-            request.future.complete(messageStore.getMessage(
-                    request.topic, request.queueId, request.offset, request.maxCount));
+    void wakeup(HoldRequest request, WakeupSource source) {
+        if (!request.completed.compareAndSet(false, true)) {
+            return;
+        }
+        // Detach on the caller (possibly the reput dispatcher): this is only the
+        // CAS, the list removal and the hand-off, so the dispatcher never reads,
+        // encodes or writes here. Ordering is still safe because the CQ unit was
+        // built before notifyMessageArrive fired, so the pool read finds its index.
+        List<HoldRequest> requests = holdTable.get(CommitLog.topicQueueKey(request.topic, request.queueId));
+        if (requests != null) {
+            requests.remove(request);
+        }
+        // Everything below runs on the StoreWakeup pool, off the dispatcher:
+        // the synchronous read plus every downstream callback already registered
+        // on the future, up to and including handing the encoded frame to the
+        // connection's EventLoop.
+        wakeupExecutor.execute(() -> completeHeld(request, source));
+    }
+
+    private void completeHeld(HoldRequest request, WakeupSource source) {
+        long begin = System.nanoTime();
+        request.future.complete(messageStore.getMessage(
+                request.topic, request.queueId, request.offset, request.maxCount));
+        recordWakeup(source, System.nanoTime() - begin);
+    }
+
+    private void recordWakeup(WakeupSource source, long elapsedNanos) {
+        int i = source.ordinal();
+        wakeupCount[i].increment();
+        wakeupNanos[i].add(elapsedNanos);
+        wakeupMaxNanos[i].accumulateAndGet(elapsedNanos, Math::max);
+        if (ReputMessageService.THREAD_NAME.equals(Thread.currentThread().getName())) {
+            wakeupOnDispatcher[i].increment();
+        }
+    }
+
+    /** Cumulative wakeup activity per source since the last {@link #resetProbe()}. */
+    public WakeupSnapshot snapshot() {
+        long[] count = new long[SOURCES];
+        long[] nanos = new long[SOURCES];
+        long[] maxNanos = new long[SOURCES];
+        long[] onDispatcher = new long[SOURCES];
+        for (int i = 0; i < SOURCES; i++) {
+            count[i] = wakeupCount[i].sum();
+            nanos[i] = wakeupNanos[i].sum();
+            maxNanos[i] = wakeupMaxNanos[i].get();
+            onDispatcher[i] = wakeupOnDispatcher[i].sum();
+        }
+        return new WakeupSnapshot(count, nanos, maxNanos, onDispatcher);
+    }
+
+    /** Clear the probe; only ever used between measurement phases. */
+    public void resetProbe() {
+        for (int i = 0; i < SOURCES; i++) {
+            wakeupCount[i].reset();
+            wakeupNanos[i].reset();
+            wakeupMaxNanos[i].set(0);
+            wakeupOnDispatcher[i].reset();
+        }
+    }
+
+    /**
+     * Immutable per-source view of the wakeup probe, indexed by
+     * {@link WakeupSource#ordinal()}.
+     */
+    public record WakeupSnapshot(long[] count, long[] totalNanos, long[] maxNanos, long[] onDispatcherThread) {
+
+        public long count(WakeupSource source) {
+            return count[source.ordinal()];
+        }
+
+        /** Mean time one completion of this source kept its thread busy, in milliseconds. */
+        public double avgMillis(WakeupSource source) {
+            int i = source.ordinal();
+            return count[i] == 0 ? 0 : totalNanos[i] / 1e6 / count[i];
+        }
+
+        public double totalMillis(WakeupSource source) {
+            return totalNanos[source.ordinal()] / 1e6;
+        }
+
+        public double maxMillis(WakeupSource source) {
+            return maxNanos[source.ordinal()] / 1e6;
+        }
+
+        public long onDispatcherThread(WakeupSource source) {
+            return onDispatcherThread[source.ordinal()];
         }
     }
 
@@ -100,7 +244,7 @@ public class PullRequestHoldService {
         stopped = true;
         for (List<HoldRequest> requests : holdTable.values()) {
             for (HoldRequest request : requests) {
-                wakeup(request);
+                wakeup(request, WakeupSource.QUIESCE);
             }
         }
     }
@@ -123,7 +267,7 @@ public class PullRequestHoldService {
                 for (HoldRequest request : requests) {
                     if (now >= request.deadlineMillis
                             || messageStore.getMaxOffsetInQueue(request.topic, request.queueId) > request.offset) {
-                        wakeup(request);
+                        wakeup(request, WakeupSource.SCAN);
                     }
                 }
             }
@@ -139,6 +283,17 @@ public class PullRequestHoldService {
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
+        }
+        // Drain the handed-off completions so no held pull is left un-completed;
+        // the unbounded queue means everything quiesce submitted is already enqueued.
+        wakeupExecutor.shutdown();
+        try {
+            if (!wakeupExecutor.awaitTermination(3, TimeUnit.SECONDS)) {
+                wakeupExecutor.shutdownNow();
+            }
+        } catch (InterruptedException e) {
+            wakeupExecutor.shutdownNow();
+            Thread.currentThread().interrupt();
         }
         log.info("PullRequestHoldService stopped");
     }

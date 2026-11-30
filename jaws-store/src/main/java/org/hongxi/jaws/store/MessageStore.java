@@ -64,7 +64,8 @@ public class MessageStore implements ReputMessageService.DispatchListener {
         this.config = config;
         this.commitLog = new CommitLog(config);
         this.reputMessageService = new ReputMessageService(commitLog, this, config.getIndexDispatchMaxRetries());
-        this.pullRequestHoldService = new PullRequestHoldService(this, config.getHoldScanIntervalMillis());
+        this.pullRequestHoldService = new PullRequestHoldService(this, config.getHoldScanIntervalMillis(),
+                config.getHoldWakeupThreads());
     }
 
     public void start() throws IOException {
@@ -404,7 +405,7 @@ public class MessageStore implements ReputMessageService.DispatchListener {
         // empty read and the suspend, whose notification we just missed — or
         // shutdown may have quiesced the table right before this request landed
         if (getMaxOffsetInQueue(topic, queueId) > offset || pullRequestHoldService.isStopped()) {
-            pullRequestHoldService.wakeup(request);
+            pullRequestHoldService.wakeup(request, PullRequestHoldService.WakeupSource.RECHECK);
         }
         return request.future;
     }
@@ -432,6 +433,33 @@ public class MessageStore implements ReputMessageService.DispatchListener {
     /** Live write frontier of the log, for lag and roll-size assertions. */
     public long getCommitLogMaxOffset() {
         return commitLog.getMaxOffset();
+    }
+
+    /**
+     * Dispatch position of the reput thread; the gap to {@link #getCommitLogMaxOffset()}
+     * is how far index building trails the write frontier. Kept off the reput path
+     * because it must never be slowed by a reader.
+     */
+    public long getReputFromOffset() {
+        return reputMessageService.getReputFromOffset();
+    }
+
+    /**
+     * Bytes the index dispatch lags behind the write frontier — the number that
+     * grows when wakeups pile CPU work onto the single reput thread.
+     */
+    public long getReputLagBytes() {
+        return commitLog.getMaxOffset() - reputMessageService.getReputFromOffset();
+    }
+
+    /** Cumulative wakeup activity by trigger source; the ARRIVE on-dispatcher count is the offload regression guard. */
+    public PullRequestHoldService.WakeupSnapshot getWakeupSnapshot() {
+        return pullRequestHoldService.snapshot();
+    }
+
+    /** Clear the wakeup probe; only used between measurement phases. */
+    public void resetWakeupProbe() {
+        pullRequestHoldService.resetProbe();
     }
 
     public void shutdown() {

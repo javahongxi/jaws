@@ -41,6 +41,13 @@ public class StoreConfig {
     /** Fallback scan interval of the long-polling hold service. */
     private int holdScanIntervalMillis = 5000;
 
+    /** Threads draining held-pull completions (read + response encode/write) off the
+     * reput dispatcher, so arrival fan-out never delays index building. Mirrors RocketMQ
+     * handing {@code executeRequestWhenWakeup} to {@code pullMessageExecutor}. Backlog is
+     * an unbounded queue bounded in practice by outstanding held pulls, so this pool never
+     * rejects and the dispatcher never runs the read inline. */
+    private int holdWakeupThreads = Math.max(2, Runtime.getRuntime().availableProcessors() / 2);
+
     /** Interval between CommitLog/ConsumeQueue cleanup sweeps; 0 disables the
      * cleanup ticker. Mirrors RocketMQ's cleanCommitLog/cleanConsumeQueue run
      * cadence, reduced to one thin sweep thread here. */
@@ -155,6 +162,14 @@ public class StoreConfig {
 
     public void setHoldScanIntervalMillis(int holdScanIntervalMillis) {
         this.holdScanIntervalMillis = holdScanIntervalMillis;
+    }
+
+    public int getHoldWakeupThreads() {
+        return holdWakeupThreads;
+    }
+
+    public void setHoldWakeupThreads(int holdWakeupThreads) {
+        this.holdWakeupThreads = Math.max(1, holdWakeupThreads);
     }
 
     public int getCleanupIntervalMillis() {
