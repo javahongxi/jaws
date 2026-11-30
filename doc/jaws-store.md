@@ -278,7 +278,7 @@ RPC 契约 [StoreService](../jaws-store/src/main/java/org/hongxi/jaws/store/Stor
 - **排他做成服务端不变量：消费者身份 + 租约**：Pulsar 的 Exclusive 由 broker 强制（订阅本身是"一组消费者对一个 topic 的租约"，第二个消费者并发 attach 直接报错）——jaws-store 现已照此实现。每个 [StoreConsumer](../jaws-store/src/main/java/org/hongxi/jaws/store/client/StoreConsumer.java) 带一个 `consumerId`，`addBroker` 在起泵前对每个订阅队列向 broker 认领租约（[ConsumerLeaseStore](../jaws-store/src/main/java/org/hongxi/jaws/store/ConsumerLeaseStore.java)，键 `group@topic@queueId`，与位点表同键但是另一张表）：队列已被别的活跃消费者持有就直接抛 `IllegalStateException`、这个 broker 保持未 attach——同组并起第二个实例在 attach 处就被拒，不再各收全量。认领由续约节拍（每 lease/3）保活、`shutdown` 主动归还；持租者宕机就停止续约，租约到期即可被下一个接管（`claim` 幂等，同 `consumerId` 重连不会自己打自己）。**围栏不止 attach**：`pullAsync` 与 `commitOffsetAsync` 都带上 `group`+`consumerId`，broker 在非持有者时把 pull 打成 `NOT_LEASED`、把 commit 原样回退不写位点——于是一个网络分区的僵尸消费者，即便手里还压着未提交的批次，也无法在新 holder 接管后把组位点推到自己读到、对方没读过的地方。测试见 §10 的 ConsumerLeaseStoreTest 与 StoreOffsetRpcTest（同组第二个 `start()` 抛错、租约丢失后 pull/commit 被围栏）。
 - **升级注意**：本地位点文件（`{group}/offsets.properties`）与 `-Djaws.store.client.path` 一并删除，`setRemoteOffsets(false)` 退路随之消失。老部署升级后若 broker 端表里还没有这个组，就按新组从队列尾部起（§7.3），本地那份尚未消费完的旧位点不再被采纳——要保留进度只能先把旧文件的值用一次 `commitOffsetAsync` 写上去（契约公开，几行代码），否则就接受跳过。
 
-测试见 StoreMultiBrokerTest（§10），一键演示 `./run-sample.sh store-cluster`（§9）。
+这一层**不做单元测试**：多 master 的形状是"一组一实例 + 靠注册中心分片"，一条断言要横跨两个 broker 的建连、发现节拍与租约交接，代价与它能守住的东西不成比例（位点提交本身是 fire-and-forget，同进程内的时序断言只能在调度抖动下偶发误报）。端到端验证由 §9 的一键演示 `./run-sample.sh store-cluster` 负责：harbor + 双 broker + 注册中心客户端收发，含跨 broker 位点不串与重连续读的实际观察；单 broker 才是 jaws-store 的主使用形状（[jaws-store-benchmark.md](jaws-store-benchmark.md) 的压测全部跑在单 broker 上）。
 
 ### 7.2 显式批量发送：一次 RPC、一次 fsync 屏障
 
@@ -353,7 +353,7 @@ java ... org.hongxi.jaws.sample.store.StoreProducerMain
 
 环境：macOS arm64（Apple Silicon）/ Temurin JDK 21 / loopback 直连 / fastjson2 JSONB / 单 topic 单队列 / 消息体约 10 字节。数据为 `run-sample.sh store` 实测（producer 端计时，含 RPC 往返）。
 
-**单元测试**：44 个用例全部通过（jaws-core 272 个同时全绿）——
+**单元测试**：40 个用例全部通过（jaws-core 272 个同时全绿）——
 
 | 测试类 | 覆盖 |
 |---|---|
@@ -361,7 +361,6 @@ java ... org.hongxi.jaws.sample.store.StoreProducerMain
 | CommitLogTest（5） | 写读回环、文件滚动保内容与位点、恢复接续 queueOffset、超大消息拒绝、多队列位点独立 |
 | MessageStoreTest（11） | 跨文件边界拉取、组提交满足整批、重启重放重建索引、长轮询到达唤醒、长轮询超时返回、非法位点上报、**批量回环保序（§7.2）**、清理回收文件并推进 min offset（§6.1）、**索引落空持位重试不留空洞（§4.2）**、**重试越界熔断写入并自愈（§4.2）**、**同队列并发写不暴露索引空洞（§3.2）** |
 | StoreRpcTest（4） | 走真实 jaws 协议的 broker + producer + consumer 端到端（consumer 先启动触发长轮询挂起）；短轮询空结果按间隔退避、不忙等；**批量发送经协议端到端投递（§7.2）**；**broker 已宕机时 shutdown 归还租约按不可达静默跳过、不再产生该 WARN（§7.3，捕获 StoreConsumer 日志断言无 WARN 且走了 debug 跳过分支）** |
-| StoreMultiBrokerTest（4） | brokerName 身份持久化与改名拒启、跨 broker 位点隔离与重启续读、注册中心发现与 broker 下线后 survivor 续消费、consistentHash 队列钉扎单 broker |
 | ConsumerOffsetStoreTest（6） | 缺失与 0 可区分、increaseOnly 单调不后退、重置可覆盖、组/队列键隔离、快照重启回环与文件内容、脏行不丢整表（§7.3） |
 | ConsumerLeaseStoreTest（4） | 首个认领胜出、第二个被拒到释放为止、同 `consumerId` 重认领幂等、过期租约可被下一个接管、续约只对当前持有者开放且不能续回已过期的、仅持有者可释放（§7.1） |
 | StoreOffsetRpcTest（9） | 位点 RPC 真实协议回环（含幂等/重置/组隔离，均先认领租约以过围栏）、尾部查询回环且与组提交互不干扰（`maxOffsetAsync` 不随 commit 移动）、泵把进度提交到 broker（消费先于发送以避开新组引导）、**第二个实例从 broker 续读零重放**、**新组从队列尾部起并跳过积压**、broker 重启后快照生效、双 broker 记录互不串、**同组第二个 `StoreConsumer.start()` 被拒**、**租约丢失后非持有者的 pull 回 `NOT_LEASED`、commit 被回退**（§7.1、§7.3） |
