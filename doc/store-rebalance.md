@@ -10,33 +10,33 @@
 
 真正的卡点只有一个，而且它不在分配算法上——分配是 [doc/mq 精读](mq/kafka-消费者rebalance精读.md) 已经讲透的纯函数。卡点是**成员名单从哪来**：
 
-| 事实 | 代码位置 | 后果 |
-|---|---|---|
-| 消费者之间互不知晓，broker 也不知道某个 group 里有几个活实例 | [StoreConsumer.claimLeases](../jaws-store/src/main/java/org/hongxi/jaws/store/client/StoreConsumer.java)、[ConsumerLeaseStore](../jaws-store/src/main/java/org/hongxi/jaws/store/ConsumerLeaseStore.java) | 没有 `cidAll`，任何分配函数都无从算起 |
-| 队列集合来自静态 `subscribe(topic, queueId)` 模板，`queueId` 由消息自带、首次写时惰性建队列 | [StoreConsumer.subscribe](../jaws-store/src/main/java/org/hongxi/jaws/store/client/StoreConsumer.java)、[StoreMessage](../jaws-store/src/main/java/org/hongxi/jaws/store/StoreMessage.java) | `StoreConfig` 无 per-topic 队列数概念（全模块 grep `queueNum/queueCount` 零命中），`mqAll` 只能靠"同组实例声明同一份模板"约定，或新增一个只读队列清单查询 |
-| 认领是 broker 粒度全量、任一队列被拒就整台回滚并抛 `IllegalStateException` | [StoreConsumer.claimLeases L412-L437](../jaws-store/src/main/java/org/hongxi/jaws/store/client/StoreConsumer.java) | 现语义是"抢不到全部就不 attach"，与 rebalance 要的"只领自己那份"正相反，必须改成队列粒度部分认领 |
+| 事实                                                                                        | 代码位置                                                                                                                                                                                                  | 后果                                                                                                                                                      |
+|---------------------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------|
+| 消费者之间互不知晓，broker 也不知道某个 group 里有几个活实例                                | [StoreConsumer.claimLeases](../jaws-store/src/main/java/org/hongxi/jaws/store/client/StoreConsumer.java)、[ConsumerLeaseStore](../jaws-store/src/main/java/org/hongxi/jaws/store/ConsumerLeaseStore.java) | 没有 `cidAll`，任何分配函数都无从算起                                                                                                                     |
+| 队列集合来自静态 `subscribe(topic, queueId)` 模板，`queueId` 由消息自带、首次写时惰性建队列 | [StoreConsumer.subscribe](../jaws-store/src/main/java/org/hongxi/jaws/store/client/StoreConsumer.java)、[StoreMessage](../jaws-store/src/main/java/org/hongxi/jaws/store/StoreMessage.java)               | `StoreConfig` 无 per-topic 队列数概念（全模块 grep `queueNum/queueCount` 零命中），`mqAll` 只能靠"同组实例声明同一份模板"约定，或新增一个只读队列清单查询 |
+| 认领是 broker 粒度全量、任一队列被拒就整台回滚并抛 `IllegalStateException`                  | [StoreConsumer.claimLeases L412-L437](../jaws-store/src/main/java/org/hongxi/jaws/store/client/StoreConsumer.java)                                                                                        | 现语义是"抢不到全部就不 attach"，与 rebalance 要的"只领自己那份"正相反，必须改成队列粒度部分认领                                                          |
 
 其余部分反而已经是现成的地基（下一节列），所以这项工作比看上去小：**难的那半（队列粒度排他、位点权威、换手围栏）早已就位，缺的那半（成员发现 + 分配 + 部分认领）是薄的。**
 
 ## 2. 已有地基 vs 缺口
 
-| 维度 | 已就位（rebalance 直接复用） | 还缺（本次要补） |
-|---|---|---|
-| 排他粒度 | [ConsumerLeaseStore](../jaws-store/src/main/java/org/hongxi/jaws/store/ConsumerLeaseStore.java) 键即 `group@topic@queueId`，本就是队列粒度——分配结果落地无需新协议，`claim`/`release` 就是 apply 动作 | 认领入口从 broker 全量降到队列粒度 |
-| 拆停粒度 | 每 `(broker, queue)` 一连接一泵，`subscription.active` 单队列开关，位点键 `brokerName@topic@queueId` | 泵/订阅按 owner 集合展开而非"全 broker 展开" |
-| 接管路径 | `NOT_LEASED` 分支已实现 reclaim-or-stand-down（[StoreConsumer.onPullResult L703-L727](../jaws-store/src/main/java/org/hongxi/jaws/store/client/StoreConsumer.java)） | 无（到期接管逻辑现成） |
-| 换手安全 | 位点权威在 broker、`increaseOnly` 提交、租约围栏僵尸、先 commit 后 release 的排水顺序（[drainDeliveredOffsets](../jaws-store/src/main/java/org/hongxi/jaws/store/client/StoreConsumer.java)，机理见 store.md §7.3） | 无（交接正确性保护现成） |
-| 调度串行点 | `refreshBrokers` 已跑在单线程 `pumpExecutor` 上，与泵 re-arm 天然无竞态（[StoreConsumer L611-L638](../jaws-store/src/main/java/org/hongxi/jaws/store/client/StoreConsumer.java)） | rebalance 任务挂同一串行点即可 |
-| 成员发现 | 注册中心 5s diff 已能列 broker 地址（`discoveryReference...getCluster().getReferences()`） | **消费实例自身的注册与列举**——心跳注册与 broker 端 `cidAll` 仍未实现（见 memory 口径） |
+| 维度       | 已就位（rebalance 直接复用）                                                                                                                                                                                        | 还缺（本次要补）                                                                       |
+|------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|----------------------------------------------------------------------------------------|
+| 排他粒度   | [ConsumerLeaseStore](../jaws-store/src/main/java/org/hongxi/jaws/store/ConsumerLeaseStore.java) 键即 `group@topic@queueId`，本就是队列粒度——分配结果落地无需新协议，`claim`/`release` 就是 apply 动作               | 认领入口从 broker 全量降到队列粒度                                                     |
+| 拆停粒度   | 每 `(broker, queue)` 一连接一泵，`subscription.active` 单队列开关，位点键 `brokerName@topic@queueId`                                                                                                                | 泵/订阅按 owner 集合展开而非"全 broker 展开"                                           |
+| 接管路径   | `NOT_LEASED` 分支已实现 reclaim-or-stand-down（[StoreConsumer.onPullResult L703-L727](../jaws-store/src/main/java/org/hongxi/jaws/store/client/StoreConsumer.java)）                                                | 无（到期接管逻辑现成）                                                                 |
+| 换手安全   | 位点权威在 broker、`increaseOnly` 提交、租约围栏僵尸、先 commit 后 release 的排水顺序（[drainDeliveredOffsets](../jaws-store/src/main/java/org/hongxi/jaws/store/client/StoreConsumer.java)，机理见 store.md §7.3） | 无（交接正确性保护现成）                                                               |
+| 调度串行点 | `refreshBrokers` 已跑在单线程 `pumpExecutor` 上，与泵 re-arm 天然无竞态（[StoreConsumer L611-L638](../jaws-store/src/main/java/org/hongxi/jaws/store/client/StoreConsumer.java)）                                   | rebalance 任务挂同一串行点即可                                                         |
+| 成员发现   | 注册中心 5s diff 已能列 broker 地址（`discoveryReference...getCluster().getReferences()`）                                                                                                                          | **消费实例自身的注册与列举**——心跳注册与 broker 端 `cidAll` 仍未实现（见 memory 口径） |
 
 ## 3. 成员发现：两条路线与选型
 
 rebalance 的第一块基石是让每个实例拿到 `cidAll`（组内活跃成员名单）。两条路与 Kafka/RocketMQ 的分叉同构（对照见 [doc/mq/kafka-消费者rebalance精读.md §6](mq/kafka-消费者rebalance精读.md)）：
 
-| 方案 | cidAll 来源 | broker 改动 | 与现有设计契合度 | 对标 |
-|---|---|---|---|---|
-| **A. 客户端自主**（推荐） | 消费者以 ephemeral 实例注册到**注册中心**（独立服务名，如按 `group` 分组），实例间 5s diff 互相发现，分配在本地算 | 零新增 RPC | 复用 jaws registry naming 基础设施（[RegistryConfig](../jaws-core/src/main/java/org/hongxi/jaws/config/RegistryConfig.java)）与现有租约围栏；一致性押在"排序后 cidAll/mqAll 对所有实例一致" | RocketMQ 4.x 客户端自主 rebalance |
-| B. broker 端权威 | `StoreService` 加成员心跳注册 + `queryAssignmentAsync`，broker 侧建一张仿 ConsumerLeaseStore 的内存成员表 | 加接口方法 + 成员表 + 序列化预热 | 与"租约已是服务端权威"叠加后收益有限，且把组协调状态从"无"引入"有一份内存账" | RocketMQ 5.x `queryAssignment` / Kafka KIP-848 |
+| 方案                      | cidAll 来源                                                                                                       | broker 改动                      | 与现有设计契合度                                                                                                                                                                            | 对标                                           |
+|---------------------------|-------------------------------------------------------------------------------------------------------------------|----------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|------------------------------------------------|
+| **A. 客户端自主**（推荐） | 消费者以 ephemeral 实例注册到**注册中心**（独立服务名，如按 `group` 分组），实例间 5s diff 互相发现，分配在本地算 | 零新增 RPC                       | 复用 jaws registry naming 基础设施（[RegistryConfig](../jaws-core/src/main/java/org/hongxi/jaws/config/RegistryConfig.java)）与现有租约围栏；一致性押在"排序后 cidAll/mqAll 对所有实例一致" | RocketMQ 4.x 客户端自主 rebalance              |
+| B. broker 端权威          | `StoreService` 加成员心跳注册 + `queryAssignmentAsync`，broker 侧建一张仿 ConsumerLeaseStore 的内存成员表         | 加接口方法 + 成员表 + 序列化预热 | 与"租约已是服务端权威"叠加后收益有限，且把组协调状态从"无"引入"有一份内存账"                                                                                                                | RocketMQ 5.x `queryAssignment` / Kafka KIP-848 |
 
 **选 A**：分配是纯函数、位点与排他已在 broker 侧兜底，客户端自主不需要新的服务端协调状态，改动面最小。**代价与边界**必须写清：
 
@@ -71,13 +71,13 @@ rebalance 需要一个周期性/事件驱动的对账任务，跑在**单线程 
 
 ## 7. 一致性红线（照做则不回退任何现有保证）
 
-| 关注点 | 现状保证 | rebalance 后的要求 |
-|---|---|---|
-| **Exclusive 不变量** | 一组一队列一个活持有者，第二个 attach 被拒 | 保持——一队列仍只有一个 owner，只是 owner 在不同实例间迁移；租约围栏一字不改 |
-| **位点形状** | 单一 `group@topic@queueId -> long`，cumulative | 不变——rebalance 是队列在实例间搬移，不是多读者共享一个队列 |
-| **僵尸推进** | 非持有者 pull 回 `NOT_LEASED`、commit 被回退 | 不变——换手由租约权威裁决，旧 owner 被围栏 |
-| **优雅停止顺序** | 先 drain 进度、再交资格 | 每条被让出的队列都走同一顺序，不能因 rebalance 批量让出而省排水 |
-| **成员/订阅一致性** | 无（单实例不涉及） | 组内订阅集合必须一致，否则不收敛——升级为协议前提并写入 Javadoc |
+| 关注点               | 现状保证                                       | rebalance 后的要求                                                          |
+|----------------------|------------------------------------------------|-----------------------------------------------------------------------------|
+| **Exclusive 不变量** | 一组一队列一个活持有者，第二个 attach 被拒     | 保持——一队列仍只有一个 owner，只是 owner 在不同实例间迁移；租约围栏一字不改 |
+| **位点形状**         | 单一 `group@topic@queueId -> long`，cumulative | 不变——rebalance 是队列在实例间搬移，不是多读者共享一个队列                  |
+| **僵尸推进**         | 非持有者 pull 回 `NOT_LEASED`、commit 被回退   | 不变——换手由租约权威裁决，旧 owner 被围栏                                   |
+| **优雅停止顺序**     | 先 drain 进度、再交资格                        | 每条被让出的队列都走同一顺序，不能因 rebalance 批量让出而省排水             |
+| **成员/订阅一致性**  | 无（单实例不涉及）                             | 组内订阅集合必须一致，否则不收敛——升级为协议前提并写入 Javadoc              |
 
 ## 8. 语义与文档回归清单（已执行）
 
