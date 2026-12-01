@@ -87,6 +87,14 @@ import java.util.concurrent.atomic.AtomicInteger;
  * pullThresholdForQueue the pump pauses briefly — the consumer's own
  * backpressure gate, so broker speed never floods the listener.
  *
+ * <p>Ordering: one queue keeps at most a single pull in flight (the next is armed only
+ * after the current result is handled), so batches enter the listener-dispatch pool in
+ * offset order. Under the default multi-thread pool those batches can still run
+ * concurrently and land out of order; {@link #setOrderly(boolean) orderly} pins the pool
+ * to one thread so a queue's batches are delivered to the listener in offset order.
+ * This orders delivery only — a throwing listener is logged, not retried in place, so
+ * there is no delivery-on-success ordering (RocketMQ's MessageListenerOrderly).
+ *
  * <p>Deliberately absent vs RocketMQ consumer: rebalance (every instance
  * consumes every queue of every broker; run one instance per group),
  * ProcessQueue sliding-window reorder, retry/DLQ.
@@ -117,6 +125,9 @@ public class StoreConsumer {
      * pump is scheduled on the pump executor, never a blocking Thread.sleep.
      */
     private static final long SHORT_POLLING_INTERVAL_MILLIS = 1_000;
+
+    /** Default size of the listener-dispatch pool. */
+    private static final int DEFAULT_CONSUME_THREADS = 2;
 
     /**
      * Budget for each offset query issued before a broker's pumps start. A round
@@ -153,6 +164,10 @@ public class StoreConsumer {
     private int pullThresholdForQueue = 1000;
     private long suspendTimeoutMillis = BROKER_SUSPEND_MAX_TIME_MILLIS;
     private long shortPollingIntervalMillis = SHORT_POLLING_INTERVAL_MILLIS;
+    private int consumeThreadCount = DEFAULT_CONSUME_THREADS;
+    /** Ordered consumption: when true the listener-dispatch pool is pinned to a single
+     * thread, so one queue's batches reach the listener in offset order (see class doc). */
+    private boolean orderly;
 
     private ReferenceConfig<StoreService> discoveryReference;
     private ScheduledExecutorService pumpExecutor;
@@ -234,7 +249,8 @@ public class StoreConsumer {
             return t;
         };
         pumpExecutor = Executors.newScheduledThreadPool(1, pumpFactory);
-        consumeExecutor = Executors.newFixedThreadPool(2, consumeFactory);
+        int consumeThreads = orderly ? 1 : Math.max(1, consumeThreadCount);
+        consumeExecutor = Executors.newFixedThreadPool(consumeThreads, consumeFactory);
         if (registries == null) {
             for (String address : directUrls.split(",")) {
                 addBroker(address.trim());
@@ -255,8 +271,8 @@ public class StoreConsumer {
         // and the next pull drives the real re-claim-or-stand-down decision.
         long renewInterval = Math.max(1000, consumerLeaseMillis / 3);
         pumpExecutor.scheduleAtFixedRate(this::renewLeases, renewInterval, renewInterval, TimeUnit.MILLISECONDS);
-        log.info("StoreConsumer started (consumerId={}), {} template(s), mode={}", consumerId,
-                templates.size(), registries == null ? "direct" : "registry");
+        log.info("StoreConsumer started (consumerId={}, consumeThreads={}), {} template(s), mode={}",
+                consumerId, consumeThreads, templates.size(), registries == null ? "direct" : "registry");
     }
 
     private ReferenceConfig<StoreService> baseReference() {
@@ -828,5 +844,35 @@ public class StoreConsumer {
 
     public long getConsumerLeaseMillis() {
         return consumerLeaseMillis;
+    }
+
+    /**
+     * Size of the listener-dispatch pool ({@code consumeExecutor}); set before
+     * {@link #start()}. Ignored (forced to 1) when {@link #setOrderly(boolean) orderly}
+     * is set. Default 2 — one more than the pull scheduler, purely to keep a slow
+     * listener off the re-arm path.
+     */
+    public void setConsumeThreadCount(int consumeThreadCount) {
+        this.consumeThreadCount = Math.max(1, consumeThreadCount);
+    }
+
+    public int getConsumeThreadCount() {
+        return orderly ? 1 : consumeThreadCount;
+    }
+
+    /**
+     * Ordered consumption. When true the dispatch pool is pinned to a single thread, so
+     * a queue's batches — already pulled one-in-flight and submitted in offset order —
+     * reach the listener in offset order. The price is that all queues then share one
+     * listener thread. This orders delivery only: a listener that throws is still just
+     * logged, with no per-queue suspend/retry, so it is not RocketMQ's
+     * delivery-on-success {@code MessageListenerOrderly}.
+     */
+    public void setOrderly(boolean orderly) {
+        this.orderly = orderly;
+    }
+
+    public boolean isOrderly() {
+        return orderly;
     }
 }

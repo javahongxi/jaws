@@ -39,6 +39,12 @@ import java.util.concurrent.TimeoutException;
  * sends promise no cross-broker order; for ordered sends pass
  * loadBalance=consistentHash, which pins one (topic, queueId) to one broker
  * via StoreMessage.toString().
+ *
+ * <p>Ordered sending — within one queue, the offset is handed out inside CommitLog's
+ * global putMessageLock, so offset order equals physical append order. That is append
+ * order, not send order: concurrent puts race the same lock, so their queue order can
+ * differ from the call order — only a single-threaded serial {@link #sendSync} (send the
+ * next once the previous returns) makes the two coincide.
  */
 public class StoreProducer {
 
