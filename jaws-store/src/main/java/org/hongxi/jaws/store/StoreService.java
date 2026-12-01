@@ -15,11 +15,15 @@ import java.util.concurrent.CompletableFuture;
  *
  * <p>The three lease methods make Exclusive consumption a server-side invariant:
  * a consumer claims the queue's lease before it can act on it, renews it on a
- * cadence to keep it alive, and releases it on a clean shutdown. A pull and an
- * offset commit both carry the caller's identity and are refused unless it holds
- * that queue's live lease, so a second consumer of the same group is rejected at
- * attach time and a disconnected former holder can never advance the group from
- * an in-flight batch after another has taken over.
+ * cadence to keep it alive, and releases it on a clean shutdown or when a
+ * reconcile pass moves the queue to another instance. A pull and an offset commit
+ * both carry the caller's identity and are refused unless it holds that queue's
+ * live lease, so exclusivity is per queue rather than per group: a second consumer
+ * of the group is refused the queues its peers were assigned and may still take the
+ * rest, which is what lets a group split its queues across instances with no
+ * coordinator behind it. Whatever two instances believe about who should own a
+ * queue, at most one of them can win the claim, and a disconnected former holder
+ * can never advance the group from an in-flight batch after a handover.
  *
  * <p>Client-side send semantics (sync/async/oneway) are layered on top by
  * StoreProducer; the wire contract stays uniformly async.
@@ -53,7 +57,9 @@ public interface StoreService {
      * Take the queue's exclusive lease for this consumer. Granted when the queue
      * is free, its current lease has expired, or this consumer already holds it
      * (idempotent re-attach); denied with the live holder otherwise. This is the
-     * attach point where a second concurrent consumer of the group is refused.
+     * per-queue point where a competing consumer is refused, and the answer — not
+     * any client's computed assignment — is the authority on who holds the queue,
+     * so a disagreement inside a group costs one denial rather than two streams.
      */
     CompletableFuture<LeaseResult> claimLeaseAsync(String group, String topic, int queueId,
                                                    String consumerId, long leaseMillis);
@@ -62,8 +68,9 @@ public interface StoreService {
      * a holder whose lease already lapsed must claim again, not renew itself back in. */
     CompletableFuture<LeaseResult> renewLeaseAsync(String group, String topic, int queueId, String consumerId);
 
-    /** Hand the queue back early on a clean shutdown so the next consumer need not
-     * wait out the lease. Only the current holder's release takes effect. */
+    /** Hand the queue back early — on a clean shutdown, or when a reconcile pass gave
+     * it to another instance — so the next consumer need not wait out the lease. Only
+     * the current holder's release takes effect. */
     CompletableFuture<Boolean> releaseLeaseAsync(String group, String topic, int queueId, String consumerId);
 
     /** Report the stable broker identity; consumers key offsets by it. */

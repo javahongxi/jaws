@@ -18,6 +18,7 @@ import org.slf4j.LoggerFactory;
 
 import java.net.InetAddress;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -56,14 +57,44 @@ import java.util.concurrent.atomic.AtomicInteger;
  * for its Shared and Key_Shared types.
  *
  * <p>Exclusivity is enforced on the broker, not left to convention. Each instance
- * carries a consumerId and, before a broker's pumps start, claims that broker's
- * lease for every subscribed queue; a queue already held by another live consumer
- * is refused, so a second concurrent instance of the group fails to attach rather
- * than silently receiving a duplicate stream. The claim is kept alive by a renew
+ * carries a consumerId and, before a broker's pumps start, claims the queues that
+ * the group's assignment gives it on that broker; a queue already held by another
+ * live consumer is refused, so a second instance never receives a duplicate
+ * stream. How a refusal is read depends on whether there is an assignment to
+ * consult: in registry mode the queue belongs to a peer and is skipped while the
+ * rest of the slice is taken, in direct mode there is no peer set at all, so any
+ * refusal means an unmanaged second instance and the whole attach is refused —
+ * the instance fails to start rather than consume alongside the first. The claim
+ * is kept alive by a renew
  * ticker (every third of the lease) and handed back on shutdown; a crashed or
  * partitioned instance simply stops renewing, and once its lease lapses another
  * can claim it — its in-flight pulls and commits are then fenced off with
  * {@code NOT_LEASED}, so a zombie can never advance the group after handover.
+ *
+ * <p>Which queues those are is decided locally by {@code StoreAssignor} and reconciled on
+ * a timer: the group's live members (listed by {@code PeerDirectory}) and the full
+ * {@code brokerName/topic/queueId} set are sorted, so every instance computes the same
+ * disjoint split without anyone handing it out. {@link #rebalance()} re-runs that split on
+ * the pump executor, claims what it gives this instance and does not yet hold, and hands
+ * back what it took away, so the group converges when an instance joins or leaves with no
+ * coordinator involved; a queue refused because its previous holder's lease had not lapsed
+ * is simply asked for again next round. What that costs a crashed member is bounded and worth
+ * stating: its queues stay unowned for the time still left on their leases, plus at most one
+ * roster refresh before the split names a new owner and one reconcile pass before that owner
+ * asks — at the defaults (30s lease, 5s ticks) on the order of half a minute. A graceful
+ * {@link #shutdown()} pays none of it, since it lands its tail and hands the queues back in one
+ * round trip, and a denial carries no deadline to retry against, so shortening the window means
+ * shortening the lease rather than polling harder. Two instances disagreeing about the group
+ * costs a refused claim, never a duplicate stream: the split says who should hold a queue, the
+ * broker's lease table says who does.
+ *
+ * <p>That the group converges rests on one prerequisite the caller owns: every instance of a
+ * group must declare exactly the same {@code (topic, queueId)} subscriptions, because each builds
+ * its own {@code mqAll} from what it subscribes and a split computed over two different queue
+ * sets is not one split. RocketMQ's 4.x client states the same rule; nothing here can enforce it,
+ * because there is no coordinator to notice a mismatch — an instance subscribed to a queue its
+ * peers do not know about simply consumes it, and one subscribed to fewer leaves the rest with no
+ * owner it will ever take.
  *
  * <p>Progress lives on the broker, not here. On attach the consumer reads the
  * group's stored offset from that broker and treats it as authoritative; every
@@ -95,15 +126,20 @@ import java.util.concurrent.atomic.AtomicInteger;
  * This orders delivery only — a throwing listener is logged, not retried in place, so
  * there is no delivery-on-success ordering (RocketMQ's MessageListenerOrderly).
  *
- * <p>Deliberately absent vs RocketMQ consumer: rebalance (every instance
- * consumes every queue of every broker; run one instance per group),
- * ProcessQueue sliding-window reorder, retry/DLQ.
+ * <p>Deliberately absent vs RocketMQ consumer: ProcessQueue sliding-window reorder,
+ * retry topic/DLQ, and the stop-everything pause of an Eager rebalance — a reconcile pass
+ * touches only the queues whose ownership actually moved, the rest keep pumping.
  */
 public class StoreConsumer {
 
     private static final Logger log = LoggerFactory.getLogger(StoreConsumer.class);
 
-    /** Interval between registry discovery refreshes. */
+    /**
+     * Interval between the ticks that keep this instance's view of the group current: broker
+     * discovery, member discovery, and the reconcile pass that reads both. One cadence for all
+     * three because a pass costs nothing while nothing moved — it asks no RPC for a queue this
+     * instance already holds — so a shorter one would only add round trips to a settled group.
+     */
     private static final long DISCOVERY_REFRESH_INTERVAL_SECONDS = 5;
 
     /**
@@ -155,6 +191,17 @@ public class StoreConsumer {
     /** This instance's identity in the group; the lease is granted to it. Distinct
      * per process by default, overridable so an operator can name a consumer. */
     private volatile String consumerId = defaultConsumerId();
+
+    /**
+     * Membership channel of the group, present only in registry mode: it publishes
+     * this instance and lists the live peers. In direct mode there is no registry to
+     * ask, so the group stays one instance and {@link #currentMembers()} answers with
+     * this consumer alone.
+     */
+    private PeerDirectory peerDirectory;
+
+    /** This instance's view of the group's live consumer ids, refreshed by {@link #refreshPeers()}. */
+    private volatile List<String> cidAll = List.of();
 
     /** How long a claimed lease lasts before it must be renewed; the renew ticker
      * runs at a third of this so three ticks can be missed before the queue frees. */
@@ -262,7 +309,20 @@ public class StoreConsumer {
             // init the directory; the proxy itself is never called — pulls go
             // through the per-broker direct references
             discoveryReference.getRef();
+            // Publish this instance and keep its view of the group current on the same
+            // tick as broker discovery; both feed the rebalance decision, which runs on
+            // this single-threaded executor and therefore needs no locking against pumps.
+            peerDirectory = new PeerDirectory(registries, consumerGroup, consumerId);
+            peerDirectory.start();
+            refreshPeers();
             pumpExecutor.scheduleAtFixedRate(this::refreshBrokers, 0,
+                    DISCOVERY_REFRESH_INTERVAL_SECONDS, TimeUnit.SECONDS);
+            pumpExecutor.scheduleAtFixedRate(this::refreshPeers, DISCOVERY_REFRESH_INTERVAL_SECONDS,
+                    DISCOVERY_REFRESH_INTERVAL_SECONDS, TimeUnit.SECONDS);
+            // Reconcile on the same cadence as the two views it reads. A member coming or
+            // going triggers a pass outright (see refreshPeers), so the tick is left to cover
+            // what no event announces: a crashed peer's lease lapsing quietly.
+            pumpExecutor.scheduleAtFixedRate(this::rebalance, DISCOVERY_REFRESH_INTERVAL_SECONDS,
                     DISCOVERY_REFRESH_INTERVAL_SECONDS, TimeUnit.SECONDS);
         }
         // Keep every claimed lease alive. Dispatched on the pump executor like the
@@ -298,7 +358,61 @@ public class StoreConsumer {
         return reference;
     }
 
-    /** Connect one broker, learn its identity and expand every template onto it. */
+    /**
+     * This instance's slice of every queue on the given brokers. Sorting is the whole
+     * protocol (see {@code StoreAssignor}), so the answer turns only on which brokers this
+     * instance can see and which members it lists. With no membership channel the group is
+     * this instance alone, so the answer is every queue — the pre-rebalance shape.
+     */
+    private Set<StoreAssignor.QueueRef> allocateOver(Collection<BrokerConnection> visible) {
+        List<StoreAssignor.QueueRef> mqAll = new ArrayList<>();
+        for (BrokerConnection broker : visible) {
+            expandOnto(mqAll, broker.brokerName());
+        }
+        return StoreAssignor.allocate(consumerId, mqAll, currentMembers());
+    }
+
+    /** The templates behind an assignment, narrowed to one broker. */
+    private List<Template> templatesOn(Set<StoreAssignor.QueueRef> owned, String brokerName) {
+        List<Template> mine = new ArrayList<>();
+        for (StoreAssignor.QueueRef queue : owned) {
+            if (!queue.brokerName().equals(brokerName)) {
+                continue;
+            }
+            Template template = templates.get(queue.topic() + "@" + queue.queueId());
+            if (template != null) {
+                mine.add(template);
+            }
+        }
+        return mine;
+    }
+
+    /**
+     * The queues to take on a broker that is attaching. The split is computed with that
+     * broker already among the visible ones, so an attach never hands a peer a queue this
+     * instance cannot see, and it never depends on which broker happened to attach first:
+     * {@code StoreAssignor} slices per (broker, topic), so adding another broker to the
+     * list cannot move this one's queues.
+     */
+    private List<Template> ownedTemplates(BrokerConnection attaching) {
+        List<BrokerConnection> visible = new ArrayList<>(brokers.values());
+        visible.add(attaching);
+        return templatesOn(allocateOver(visible), attaching.brokerName());
+    }
+
+    /** Every subscribed queue of one broker, added to the candidate list. */
+    private void expandOnto(List<StoreAssignor.QueueRef> mqAll, String brokerName) {
+        for (Template template : templates.values()) {
+            mqAll.add(new StoreAssignor.QueueRef(brokerName, template.topic(), template.queueId()));
+        }
+    }
+
+    /** The key a queue's pump is registered under — the same name its offset lives under. */
+    private static String subscriptionKey(String brokerName, String topic, int queueId) {
+        return brokerName + "@" + topic + "@" + queueId;
+    }
+
+    /** Connect one broker, learn its identity, then take only the queues named for this instance. */
     private void addBroker(String address) {
         if (stopped || brokers.containsKey(address)) {
             return;
@@ -322,13 +436,14 @@ public class StoreConsumer {
             }
         }
         BrokerConnection connection = new BrokerConnection(address, reference, storeService, brokerName);
+        List<Template> owned = ownedTemplates(connection);
         Map<String, Long> starts;
+        List<Template> claimed;
         try {
-            starts = startOffsets(connection);
-            // Claim before any pump runs: a queue another live consumer holds must
-            // leave this broker unattached rather than half-started, the same rule that
-            // keeps a failed offset read from guessing a position.
-            claimLeases(connection);
+            starts = startOffsets(connection, owned);
+            // Positions are settled before any pump runs, and only for this instance's
+            // share: a queue the assignment gave to a peer is not ours to start anywhere.
+            claimed = claimLeases(connection, owned);
         } catch (RuntimeException e) {
             // Half attaching is worse than not attaching: a subscription without a
             // decided position would have to guess one.
@@ -336,19 +451,28 @@ public class StoreConsumer {
             throw e;
         }
         brokers.put(address, connection);
-        for (Template template : templates.values()) {
+        for (Template template : claimed) {
             Subscription subscription = new Subscription(connection, template.topic(), template.queueId(), template.listener());
             subscription.pullOffset = starts.get(template.topic() + "@" + template.queueId());
-            subscriptions.put(brokerName + "@" + template.topic() + "@" + template.queueId(), subscription);
+            subscriptions.put(subscriptionKey(brokerName, template.topic(), template.queueId()), subscription);
             pumpExecutor.execute(() -> pump(subscription));
         }
-        log.info("Broker attached: {} ({}), {} subscription(s)", brokerName, address, templates.size());
+        if (claimed.isEmpty() && !owned.isEmpty()) {
+            // The assignment gave this instance queues here and the broker answered that
+            // every one of them is taken: the two views disagree, and a member that
+            // silently consumes nothing is the failure this path has to make audible.
+            log.warn("Broker {} attached with nothing claimed: all {} assigned queue(s) of group {} are held elsewhere",
+                    brokerName, owned.size(), consumerGroup);
+        } else {
+            log.info("Broker attached: {} ({}), {} of {} assigned queue(s) claimed by this instance",
+                    brokerName, address, claimed.size(), owned.size());
+        }
     }
 
     /**
-     * Decide where every template starts on one broker, before any pump runs. Each
-     * round goes out in full before any answer is awaited, so a broker costs a
-     * round trip per round rather than per queue.
+     * Decide where the queues this instance is about to take on one broker start,
+     * before any pump runs. Each round goes out in full before any answer is awaited,
+     * so a broker costs a round trip per round rather than per queue.
      *
      * <p>A stored offset wins outright — that is where the group stands, whoever
      * wrote it. A queue the group has never committed to is a new group on this
@@ -359,12 +483,12 @@ public class StoreConsumer {
      * @throws IllegalStateException when an answer cannot be read, so the caller
      *         leaves the broker unattached and a later discovery round retries it
      */
-    private Map<String, Long> startOffsets(BrokerConnection connection) {
-        if (templates.isEmpty()) {
+    private Map<String, Long> startOffsets(BrokerConnection connection, List<Template> owned) {
+        if (owned.isEmpty()) {
             return Map.of();
         }
         Map<String, CompletableFuture<OffsetResult>> queries = new HashMap<>();
-        for (Template template : templates.values()) {
+        for (Template template : owned) {
             queries.put(template.topic() + "@" + template.queueId(),
                     connection.storeService().queryOffsetAsync(consumerGroup, template.topic(), template.queueId()));
         }
@@ -418,16 +542,33 @@ public class StoreConsumer {
     }
 
     /**
-     * Take this broker's lease for every subscribed queue, before any pump is armed.
-     * A denial means another live consumer of the same group already holds that queue:
-     * the queues claimed so far on this broker are handed back and the caller leaves
-     * the broker unattached — so a second instance never consumes alongside the first.
-     * Re-claiming a queue this same consumerId already holds is granted (idempotent),
-     * so a registry re-attach of a surviving instance does not fight itself.
+     * Take this broker's lease for the queues the group's assignment names this
+     * instance for, and only those. Re-claiming a queue this same consumerId already
+     * holds is granted (idempotent), so a registry re-attach of a surviving instance
+     * does not fight itself.
+     *
+     * <p>A denial is an ordinary answer where a member list exists to explain it: the
+     * queue is a peer's, either rightly (the assignment made it so) or because that
+     * peer's view of the group is one refresh behind. This instance skips it and keeps
+     * everything it did win, leaving the broker partially attached — the skipped queues
+     * are what a later reconcile revisits. Rolling the whole attach back instead would
+     * let one contested queue cost the group every queue this instance legitimately
+     * holds.
+     *
+     * <p>With no member list (direct mode) there is nothing to explain a denial by: this
+     * instance was assigned every queue, so the holder is an unmanaged second instance,
+     * which is precisely what the lease exists to surface. Everything claimed so far is
+     * handed back and the broker stays unattached, as it did before any of this.
+     *
+     * @return the templates whose lease was granted, in claim order
+     * @throws IllegalStateException in direct mode when a queue is held elsewhere, or in
+     *         either mode when a claim cannot be answered at all — an unreachable broker
+     *         leaves nothing decided, and a pump started on a guessed position is worse
+     *         than one started a round later
      */
-    private void claimLeases(BrokerConnection connection) {
+    private List<Template> claimLeases(BrokerConnection connection, List<Template> candidates) {
         List<Template> claimed = new ArrayList<>();
-        for (Template template : templates.values()) {
+        for (Template template : candidates) {
             LeaseResult result;
             try {
                 result = connection.storeService().claimLeaseAsync(consumerGroup, template.topic(), template.queueId(),
@@ -443,13 +584,25 @@ public class StoreConsumer {
                         + template.queueId() + " on " + connection.brokerName(), e);
             }
             if (!result.isGranted()) {
-                releaseLeases(connection, claimed);
-                throw new IllegalStateException("Queue " + template.topic() + "@" + template.queueId() + " on "
-                        + connection.brokerName() + " is held by another consumer of group " + consumerGroup
-                        + (result.getHolder() == null ? "" : " (" + result.getHolder() + ")"));
+                if (peerDirectory == null) {
+                    releaseLeases(connection, claimed);
+                    throw new IllegalStateException("Queue " + template.topic() + "@" + template.queueId() + " on "
+                            + connection.brokerName() + " is held by another consumer of group " + consumerGroup
+                            + (result.getHolder() == null ? "" : " (" + result.getHolder() + ")"));
+                }
+                // Skipped, not rolled back: whatever this instance already won stays won.
+                // Naming whether the holder is on the roster is what makes the line readable:
+                // a listed member means the two views merely differ, an unlisted one means a
+                // lease nobody in the group is renewing, which the next round cannot take either.
+                log.info("Skipping {}@{} on {}: held by {}{}",
+                        template.topic(), template.queueId(), connection.brokerName(), result.getHolder(),
+                        currentMembers().contains(result.getHolder())
+                                ? ", a member of group " + consumerGroup : " (not a listed member)");
+                continue;
             }
             claimed.add(template);
         }
+        return claimed;
     }
 
     /**
@@ -562,44 +715,57 @@ public class StoreConsumer {
      */
     private void drainDeliveredOffsets() {
         for (Subscription subscription : subscriptions.values()) {
-            if (!subscription.active || subscription.deliveredOffset <= subscription.committedOffset) {
-                continue;
+            if (subscription.active) {
+                drainDeliveredOffsets(subscription);
             }
-            long target = subscription.deliveredOffset;
-            OffsetResult result;
-            try {
-                result = subscription.broker.storeService().commitOffsetAsync(consumerGroup, consumerId,
-                                subscription.topic, subscription.queueId, target, true)
-                        .get(OFFSET_COMMIT_DRAIN_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
-            } catch (Exception e) {
-                // A broker that is simply gone loses the tail either way, and its server-side
-                // state dies with the process — the same quiet skip the lease hand-back uses.
-                // A connection that answered nothing inside the budget is a different thing: the
-                // write may or may not have landed, and swallowing that is what this method exists
-                // to stop.
-                if (e instanceof TimeoutException) {
-                    log.warn("Trailing offset commit for {}@{}@{} = {} got no answer within the budget",
-                            subscription.broker.brokerName(), subscription.topic, subscription.queueId, target);
-                } else if (isBrokerUnreachable(e)) {
-                    log.debug("Skipping the trailing offset commit for {}@{}@{}: broker unreachable",
-                            subscription.broker.brokerName(), subscription.topic, subscription.queueId);
-                } else {
-                    log.warn("Trailing offset commit failed for {}@{}@{} = {}",
-                            subscription.broker.brokerName(), subscription.topic, subscription.queueId, target, e);
-                }
-                continue;
-            }
-            if (result == null || !result.isFound()) {
-                log.warn("Trailing offset commit for {}@{}@{} = {} got no answer",
+        }
+    }
+
+    /**
+     * Land one subscription's delivered progress. Consults no {@code active} flag on
+     * purpose: a queue being handed back on rebalance still owes the broker its tail, and
+     * skipping an inactive subscription there is exactly how that tail would go missing.
+     * The shutdown path keeps its own filter, where inactive means the lease is already
+     * gone to another consumer and a commit would be fenced anyway.
+     */
+    private void drainDeliveredOffsets(Subscription subscription) {
+        if (subscription.deliveredOffset <= subscription.committedOffset) {
+            return;
+        }
+        long target = subscription.deliveredOffset;
+        OffsetResult result;
+        try {
+            result = subscription.broker.storeService().commitOffsetAsync(consumerGroup, consumerId,
+                            subscription.topic, subscription.queueId, target, true)
+                    .get(OFFSET_COMMIT_DRAIN_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
+        } catch (Exception e) {
+            // A broker that is simply gone loses the tail either way, and its server-side
+            // state dies with the process — the same quiet skip the lease hand-back uses.
+            // A connection that answered nothing inside the budget is a different thing: the
+            // write may or may not have landed, and swallowing that is what this method exists
+            // to stop.
+            if (e instanceof TimeoutException) {
+                log.warn("Trailing offset commit for {}@{}@{} = {} got no answer within the budget",
                         subscription.broker.brokerName(), subscription.topic, subscription.queueId, target);
-            } else if (result.getOffset() < target) {
-                log.warn("Trailing offset commit for {}@{}@{} was refused: the group stands at {}, "
-                                + "the listener had reached {} — a replay of that gap follows",
-                        subscription.broker.brokerName(), subscription.topic, subscription.queueId,
-                        result.getOffset(), target);
+            } else if (isBrokerUnreachable(e)) {
+                log.debug("Skipping the trailing offset commit for {}@{}@{}: broker unreachable",
+                        subscription.broker.brokerName(), subscription.topic, subscription.queueId);
             } else {
-                subscription.committedOffset = result.getOffset();
+                log.warn("Trailing offset commit failed for {}@{}@{} = {}",
+                        subscription.broker.brokerName(), subscription.topic, subscription.queueId, target, e);
             }
+            return;
+        }
+        if (result == null || !result.isFound()) {
+            log.warn("Trailing offset commit for {}@{}@{} = {} got no answer",
+                    subscription.broker.brokerName(), subscription.topic, subscription.queueId, target);
+        } else if (result.getOffset() < target) {
+            log.warn("Trailing offset commit for {}@{}@{} was refused: the group stands at {}, "
+                            + "the listener had reached {} — a replay of that gap follows",
+                    subscription.broker.brokerName(), subscription.topic, subscription.queueId,
+                    result.getOffset(), target);
+        } else {
+            subscription.committedOffset = result.getOffset();
         }
     }
 
@@ -651,6 +817,206 @@ public class StoreConsumer {
         } catch (Exception e) {
             log.warn("Broker discovery refresh failed, retry next interval", e);
         }
+    }
+
+    /**
+     * Refresh the group's live member list. Runs on the single-threaded pump executor
+     * next to {@link #refreshBrokers()}, so the two views a rebalance compares are
+     * never updated concurrently. PeerDirectory already tolerates an unreachable leg,
+     * so the only thing to swallow here is an unexpected runtime failure — killing the
+     * schedule would freeze membership for the rest of the process' life.
+     */
+    private void refreshPeers() {
+        if (stopped || peerDirectory == null) {
+            return;
+        }
+        try {
+            List<String> fresh = peerDirectory.members();
+            if (!fresh.equals(cidAll)) {
+                cidAll = fresh;
+                log.info("Group {} members: {}", consumerGroup, fresh);
+                // A member coming or going is the one change that moves queues between
+                // owners: reconcile now instead of waiting out the rest of this tick.
+                pumpExecutor.execute(this::rebalance);
+            }
+        } catch (Exception e) {
+            log.warn("Peer refresh failed, keeping the last known members", e);
+        }
+    }
+
+    /**
+     * This instance's view of the group's live consumer ids, self included. Feeds
+     * {@code StoreAssignor}; in direct mode it is always exactly this consumer.
+     */
+    List<String> currentMembers() {
+        if (cidAll.isEmpty()) {
+            return List.of(consumerId);
+        }
+        return cidAll;
+    }
+
+    /**
+     * Converge on the assignment: take the queues it names for this instance and does not
+     * have yet, give back the ones it no longer names. Runs on the single-threaded pump
+     * executor beside {@link #refreshBrokers()} and {@link #refreshPeers()}, so it never
+     * reads a member list or a broker set mid-update.
+     *
+     * <p>Every pass recomputes the split from what is currently visible rather than
+     * diffing against a remembered intent. That is what makes a refusal self-healing: a
+     * queue assigned here but refused — a peer still holding it, a lease that has not
+     * lapsed — is still missing next pass and gets asked for again, so no retry list,
+     * backoff schedule or pending set is needed, and a pass that failed halfway costs one
+     * interval rather than a repair. It is also what makes the pass idempotent, which
+     * matters because a membership event and the tick can land back to back.
+     *
+     * <p>Nothing pauses the group: only the queues whose ownership actually moved are
+     * touched, and the pumps of every other queue keep running.
+     */
+    private void rebalance() {
+        if (stopped || peerDirectory == null) {
+            // Direct mode has no member list to allocate against, so one instance per group
+            // remains the rule there — enforced by the refusal addBroker still throws on.
+            return;
+        }
+        try {
+            Set<StoreAssignor.QueueRef> owned = allocateOver(brokers.values());
+            Map<String, BrokerConnection> byName = new HashMap<>();
+            for (BrokerConnection broker : brokers.values()) {
+                byName.put(broker.brokerName(), broker);
+            }
+            // Give up first, then take: freeing what the split moved elsewhere inside this
+            // pass means whoever gained it can win it on its very next round instead of one
+            // more interval later.
+            List<String> dropped = new ArrayList<>();
+            for (Map.Entry<String, Subscription> entry : subscriptions.entrySet()) {
+                Subscription subscription = entry.getValue();
+                if (!subscription.active) {
+                    // A pump that already stood down on a lost lease. Dropping the entry is
+                    // what lets a later pass take the queue back: the split can name it
+                    // again, and a dead entry here would read as "held".
+                    dropped.add(entry.getKey());
+                    continue;
+                }
+                StoreAssignor.QueueRef queue = new StoreAssignor.QueueRef(
+                        subscription.broker.brokerName(), subscription.topic, subscription.queueId);
+                if (!owned.contains(queue)) {
+                    handBack(subscription);
+                    dropped.add(entry.getKey());
+                }
+            }
+            for (String key : dropped) {
+                subscriptions.remove(key);
+            }
+            for (StoreAssignor.QueueRef queue : owned) {
+                if (subscriptions.containsKey(subscriptionKey(queue.brokerName(), queue.topic(), queue.queueId()))) {
+                    continue;
+                }
+                BrokerConnection broker = byName.get(queue.brokerName());
+                Template template = templates.get(queue.topic() + "@" + queue.queueId());
+                if (broker != null && template != null) {
+                    adopt(broker, template);
+                }
+            }
+        } catch (Exception e) {
+            log.warn("Rebalance pass failed, retrying next interval", e);
+        }
+    }
+
+    /**
+     * Take one queue the split names for this instance: claim it, decide where it starts,
+     * arm its pump.
+     *
+     * <p>Claiming comes before the position queries {@link #addBroker} also makes, because
+     * a reconcile pass is usually asking for a queue somebody else has not released yet.
+     * Refusing after reading two offsets would pay those round trips every single interval
+     * while waiting out a crashed peer's lease; asked this way, a refusal costs exactly the
+     * one round trip it needs.
+     *
+     * <p>A queue won whose position cannot be read is handed straight back: a pump started
+     * at a guessed offset is worse than one started a round later, the same rule that keeps
+     * a broker from being half attached.
+     */
+    private void adopt(BrokerConnection connection, Template template) {
+        String key = subscriptionKey(connection.brokerName(), template.topic(), template.queueId());
+        LeaseResult result;
+        try {
+            result = connection.storeService().claimLeaseAsync(consumerGroup, template.topic(), template.queueId(),
+                    consumerId, consumerLeaseMillis).get(OFFSET_QUERY_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return;
+        } catch (Exception e) {
+            log.warn("Rebalance could not ask for {}, retrying next pass", key, e);
+            return;
+        }
+        if (!result.isGranted()) {
+            String holder = result.getHolder();
+            if (holder != null && !currentMembers().contains(holder)) {
+                // Nothing in the group is renewing that lease, so the queue will free itself —
+                // but only when it lapses, and no event announces the lapse. Say it at a level
+                // an operator reads, because waiting here is bounded by a lease rather than by
+                // the next peer's graceful hand-back.
+                log.warn("Rebalance cannot take {}: held by {}, which no member of group {} lists, "
+                        + "retrying until that lease lapses", key, holder, consumerGroup);
+            } else {
+                // Still held by a live peer that has not yielded yet. Waiting costs nothing
+                // beyond this question.
+                log.debug("Queue {} is still held by {}, retrying next rebalance pass", key, holder);
+            }
+            return;
+        }
+        Map<String, Long> starts;
+        try {
+            starts = startOffsets(connection, List.of(template));
+        } catch (RuntimeException e) {
+            releaseLeases(connection, List.of(template));
+            log.warn("Rebalance won {} but could not read where it starts, handing it back", key, e);
+            return;
+        }
+        Subscription subscription = new Subscription(connection, template.topic(), template.queueId(), template.listener());
+        subscription.pullOffset = starts.get(template.topic() + "@" + template.queueId());
+        subscriptions.put(key, subscription);
+        pumpExecutor.execute(() -> pump(subscription));
+        log.info("Rebalance adopted {} at offset {}", key, subscription.pullOffset);
+    }
+
+    /**
+     * Hand one queue back to the group because the split no longer names this instance for
+     * it. The order is the one {@link #shutdown()} uses for the same reason, and it cannot
+     * be rearranged: stop the pump, land what the listener has already seen, then release.
+     * Releasing first would have the broker answer the trailing commit from outside the
+     * lease with the offset that currently stands — a loss nobody sees, since the commit
+     * does not fail. Pulling after stopping is the other half: those messages belong to
+     * whoever gains the queue, and the group's position would move under them.
+     *
+     * <p>The caller drops the entry from {@code subscriptions} afterwards, so a queue
+     * cannot be handed back twice, and the broker's own lease fencing stays untouched: an
+     * instance that gives a queue up mid-flight is fenced like any other latecomer.
+     *
+     * <p>Both waits are blocking on the single-threaded pump executor, so a hand-back stalls
+     * every pump of this instance for the budget of at most two round trips. That is accepted
+     * deliberately: the order cannot be inverted and neither step can be fire-and-forget, since
+     * the next owner reads the position this one owes and then asks for the lease.
+     *
+     * <p>{@code handBack} rather than {@code yield}: that has been a restricted identifier
+     * since Java 14, so a method under it cannot even be called plain.
+     */
+    private void handBack(Subscription subscription) {
+        String key = subscriptionKey(subscription.broker.brokerName(), subscription.topic, subscription.queueId);
+        subscription.active = false;
+        drainDeliveredOffsets(subscription);
+        try {
+            subscription.broker.storeService().releaseLeaseAsync(consumerGroup, subscription.topic,
+                            subscription.queueId, consumerId)
+                    .get(OFFSET_COMMIT_DRAIN_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
+        } catch (Exception e) {
+            if (isBrokerUnreachable(e)) {
+                log.debug("Skipping the lease hand-back for {}: broker unreachable", key);
+            } else {
+                log.warn("Lease release on rebalance failed for {}, the queue stays blocked until it lapses", key, e);
+            }
+        }
+        log.info("Rebalance handed {} back to the group", key);
     }
 
     private void pump(Subscription subscription) {
@@ -738,6 +1104,9 @@ public class StoreConsumer {
                     log.error("Lost lease for {}@{}@{}: consumer {} is not the holder{}, pump stopped",
                             brokerName, subscription.topic, subscription.queueId, consumerId,
                             reclaim == null ? " (reclaim unreachable)" : " (held by " + reclaim.getHolder() + ")");
+                    // The queue is known gone, so drop the dead entry now rather than up to a
+                    // tick later: the reconcile pass owns that map, hence the dispatch.
+                    pumpExecutor.execute(this::rebalance);
                 }
                 return;
             }
@@ -753,8 +1122,67 @@ public class StoreConsumer {
         }
     }
 
+    /**
+     * Stop like a killed process rather than a stopped one. Package-private so a test can put one
+     * member of a group through the failure a coordinator-free group has to survive: {@link
+     * #shutdown()} gives every queue back and lands its tail first, so nothing about lease lapse,
+     * takeover delay, or an unaccounted batch is observable on that path.
+     *
+     * <p>What a kill does take with it: the pumps, the renew ticker, the sockets, and this
+     * instance's entry on the roster — the last of those by calling it here, because a real
+     * registry drops a dead member on its own (a ZooKeeper session closes, a Nacos ephemeral
+     * instance times out) while the in-process {@code LocalRegistry} expires nothing. A dead member
+     * left on the roster would keep its share of the split, and the queues in it would have no
+     * owner for as long as the listing stood.
+     *
+     * <p>What it deliberately leaves behind: the delivered-tail drain and the lease hand-back.
+     * Those are the polite half of a stop, and their absence is the whole cost being modelled —
+     * the queues stay granted to a consumer that no longer exists until their deadline passes,
+     * and any batch whose progress was not yet written is replayed to whoever takes the queue.
+     *
+     * <p>Idempotent, so a test can call it from a cleanup block whether or not the kill it came to
+     * observe has already happened.
+     */
+    void crash() {
+        if (stopped) {
+            return;
+        }
+        stopped = true;
+        // Nothing this instance has in flight may report progress after the kill: a batch still
+        // inside a listener callback that a shutdown interrupt releases would otherwise commit
+        // the very offset the new owner is meant to replay.
+        for (Subscription subscription : subscriptions.values()) {
+            subscription.active = false;
+        }
+        if (pumpExecutor != null) {
+            pumpExecutor.shutdownNow();
+        }
+        if (consumeExecutor != null) {
+            consumeExecutor.shutdownNow();
+        }
+        if (peerDirectory != null) {
+            peerDirectory.close();
+        }
+        for (BrokerConnection connection : brokers.values()) {
+            connection.referenceConfig().destroy();
+        }
+        if (discoveryReference != null) {
+            discoveryReference.destroy();
+        }
+        brokers.clear();
+        log.warn("Consumer {} crashed: {} queue(s) left granted until their deadline, no drain, no release",
+                consumerId, subscriptions.size());
+        subscriptions.clear();
+    }
+
     public void shutdown() {
         stopped = true;
+        // Withdraw from the roster before anything else, so peers learn of the
+        // departure while this instance still holds its leases and can plan the
+        // handover; the leases themselves are handed back below.
+        if (peerDirectory != null) {
+            peerDirectory.close();
+        }
         if (pumpExecutor != null) {
             pumpExecutor.shutdownNow();
         }

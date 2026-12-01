@@ -1,6 +1,6 @@
-# jaws-store 消费者 Rebalance 设计（方案记录，未实施）
+# jaws-store 消费者 Rebalance 设计（已实施，本文保留设计推理）
 
-> **状态**：本文是设计方案记录，代码保持现状未改动。现状是 Exclusive 订阅、一个 group 只跑一个消费实例、并行度来自队列数（多 master 分片）、排他由 broker 端租约强制——**明确不做 rebalance**（见 [jaws-store.md §7.1](jaws-store.md)）。本文只描述"若要支持一个 group 多实例并行消费，最小落地形状与取舍"，机制原理不重复，凡涉及一律回链既有章节与 [doc/mq/kafka-消费者rebalance精读.md](mq/kafka-消费者rebalance精读.md)。
+> **状态**：方案 A（客户端自主）已按本文落地，实现形状与实测见 [jaws-store.md §7.4](jaws-store.md)。本文保留的是**设计推理与被否掉的路线**：第 1、2 节写的"现状"是实施前的代码，作为决策上下文保留；与实现不同的两处偏离标在第 6 节末，实测数字补在第 5 节最后一条。机制原理（三代协议演进、客户端自主 vs 服务端分配、stop-the-world 的拆除路径）不在本文重复，凡涉及一律回链既有章节与 [doc/mq/kafka-消费者rebalance精读.md](mq/kafka-消费者rebalance精读.md)。
 >
 > **适用范围**：只动消费侧 [StoreConsumer](../jaws-store/src/main/java/org/hongxi/jaws/store/client/StoreConsumer.java) 的认领/展开/拆停逻辑，外加一处成员发现通道；**不改存储内核、不改写路径、不改 `StoreService` 现有七个方法的语义**（至多加一个只读的队列清单查询）。rebalance 不改变订阅类型：一个队列仍只有一个持有者，位点仍是单一 cumulative 偏移——它是"把队列集合分摊给多个实例"，不是 Pulsar 的 Shared / Key_Shared（那两式需先引入逐条 ack 契约，见 jaws-store.md §7.1 位点形状论证）。
 
@@ -59,13 +59,14 @@ rebalance 的第一块基石是让每个实例拿到 `cidAll`（组内活跃成�
 - **`addBroker` 的 `startOffsets` 按 owner 裁剪**：只为本轮 owned 的队列问起点、起泵，非 owned 队列不建 `Subscription`。
 - **让出（lose ownership）**：`active=false` → 先把 `deliveredOffset` 排水提交（复用 `drainDeliveredOffsets` 的单订阅版本）→ `releaseLeaseAsync`。**顺序不能反**——release 抢在尾部提交前落地会让那段进度被围栏静默吞掉（机理与实测见 jaws-store.md §7.3）。
 - **接管被拒的等待窗口**：新 owner 认领时若旧持有者租约未到期（崩溃/分区场景），`claim` 返回 denied 且带 holder → 本轮拿不到，退避后重试，直到旧租约过期（默认 `consumerLeaseMillis=30s`）被 `claim` 的 CAS 抢下。优雅缩容靠 `release` 即时交接，几乎无空窗；**崩溃扩容的接管空窗 = 剩余租约时长**，这是租约语义自带的代价，与"到期先到先得、无 standby"的既有结论一致（jaws-store.md §7.1），rebalance 不改变它。
+- **实测修正（本文写作时只量了中间那一段）**：空窗实际是**三段**——① 注册中心认定该成员已下线（ZK session timeout / Nacos 健康检查窗口，同进程测试里由主动 unpublish 压缩为 0，**未实测**）；② 旧租约的剩余时间；③ 新 owner 问到答案之前的轮询残余（≤ 1 名单 tick + ≤ 1 对账 tick）。②+③ 在 lease=3s / tick=5s 配置下实测 2.7s + 2.1s = 4.8s（三次连跑稳定），按默认 30s / 5s 外推约**半分钟**。③ 的存在是因为 `LeaseResult` 只带 `granted` / `holder`、**拒绝不带到期时间**，获知"已到期"的唯一办法是下一轮再问——所以缩空窗的唯一杠杆是缩租约，问得更勤不更早得知（除非给拒绝带上 `deadlineMillis`、被拒后按那个时刻挂一次性重试，可吃掉③，代价是一个 wire 字段 + 新 POJO 进序列化预热，尚未做）。
 
 ## 6. 收敛触发
 
 rebalance 需要一个周期性/事件驱动的对账任务，跑在**单线程 `pumpExecutor`** 上（与 `refreshBrokers`、`renewLeases` 同串行点，天然串行化，无需额外锁）：
 
-- **周期 tick**：慢档 20s 收敛一轮，发现 cidAll/mqAll 变化则进 1s 快档直到分配稳定（沿用 RocketMQ `RebalanceService` 的节拍口径，见 [doc/mq/kafka-消费者rebalance精读.md §6 对照表](mq/kafka-消费者rebalance精读.md)）。
-- **事件触发**：`refreshBrokers` 拉到新/失 broker 后、`NOT_LEASED` 命中后、lease renew 被拒后，各触发一次即时重算，缩短收敛延迟。
+- **周期 tick**：慢档 20s 收敛一轮，发现 cidAll/mqAll 变化则进 1s 快档直到分配稳定（沿用 RocketMQ `RebalanceService` 的节拍口径，见 [doc/mq/kafka-消费者rebalance精读.md §6 对照表](mq/kafka-消费者rebalance精读.md)）。**实施偏离（已认可）**：最终只落单一 5s 档，且与 broker 发现、成员发现同频、共用一个常量——稳定组的一轮对账**零 RPC**（owned 且已持有的队列什么都不问），分层省不下任何往返，只会多养一个调度任务。
+- **事件触发**：`refreshBrokers` 拉到新/失 broker 后、`NOT_LEASED` 命中后、lease renew 被拒后，各触发一次即时重算，缩短收敛延迟。**实施偏离（已认可）**：只做了两处——名单变化与 `NOT_LEASED` 让位各触发一轮（后者顺手摘掉已死的订阅条目，不等下一个 tick）；broker 变化不触发（`addBroker` 本就按分配认领、`removeBroker` 只拆自己的），renew 被拒不触发（下一次 pull 必进 `NOT_LEASED`，那里已经触发）。
 - 重算 = 拿当前 cidAll/mqAll → `allocate` → 与现存 `subscriptions` diff → 按第 5 节做认领/让出。**不做 stop-the-world**：只动 ownership 变化的那几路泵，其余继续跑；这正是 Kafka Eager→Cooperative 演进给出的方向（[doc/mq/kafka-消费者rebalance精读.md §3](mq/kafka-消费者rebalance精读.md)）。
 
 ## 7. 一致性红线（照做则不回退任何现有保证）
@@ -78,30 +79,34 @@ rebalance 需要一个周期性/事件驱动的对账任务，跑在**单线程 
 | **优雅停止顺序** | 先 drain 进度、再交资格 | 每条被让出的队列都走同一顺序，不能因 rebalance 批量让出而省排水 |
 | **成员/订阅一致性** | 无（单实例不涉及） | 组内订阅集合必须一致，否则不收敛——升级为协议前提并写入 Javadoc |
 
-## 8. 语义与文档回归清单
+## 8. 语义与文档回归清单（已执行）
 
-一旦实现，以下"明确不做 rebalance"的表述要同步改写（当前**保持原样**，本节仅备查）：
+实现落地后，以下"明确不做 rebalance"的表述已同步改写；行号会随文档增删漂移，故按章节记：
 
-- [StoreConsumer](../jaws-store/src/main/java/org/hongxi/jaws/store/client/StoreConsumer.java) 类 Javadoc "Deliberately absent vs RocketMQ consumer: rebalance" 段、[StoreService](../jaws-store/src/main/java/org/hongxi/jaws/store/StoreService.java) 契约注释的排他口径。
-- [jaws-store.md](jaws-store.md)：§1 消费模型对照行（L13）、§7 broker 发现行"不做队列分配"（L260）、§7.1 "明确不做"清单中的 rebalance 项与"一组一实例"使用口径（L271/L276/L277）、§11 集群组织对照行（L418）。
-- 相关 memory（"jaws-store 范围与消费模型""位点类 Javadoc 需按当前实现给出 RocketMQ 对照"）里"适用边界仍是一组一实例"的口径。
+- [StoreConsumer](../jaws-store/src/main/java/org/hongxi/jaws/store/client/StoreConsumer.java) 类 Javadoc：原 "Deliberately absent vs RocketMQ consumer: rebalance" 段只留下"不做 Eager 那种全停暂停"；排他段改为队列粒度（含 direct 模式为何仍整台拒绝），新增**分配与对账段**（含崩溃空窗的三段量化）与**订阅一致性前提段**。[StoreService](../jaws-store/src/main/java/org/hongxi/jaws/store/StoreService.java) 契约注释从"同组第二个消费者在 attach 被拒"改为**队列粒度排他 + 分配不一致只赔一次拒绝**，`claimLeaseAsync` / `releaseLeaseAsync` 的方法注释同步。
+- [jaws-store.md](jaws-store.md)：§1 消费模型行、§7 的 broker 发现行与契约方法清单（顺带修正为十个方法、`pullAsync` 已带 group/consumerId）、§7.1 首句与"明确不做"清单、Exclusive 那一条（独占的对象从组改为队列）、§7.3 客户端段的认领形状、§7.1 末的"不做单元测试"范围（跨 broker 仍不做，同进程多实例现在做）、§10 用例账（41 → 59，新增四类）、§11 集群组织与订阅类型两行，全部改为指向新增的 **§7.4 客户端自主 rebalance**——实现形状、两处偏离、三段空窗实测均在其中。
+- 相关 memory（"jaws-store 范围与消费模型"）里"适用边界仍是一组一实例"的口径已更新为队列粒度独占 + 客户端自主 rebalance。
+- 全仓库 grep 确认 README 与其他文档无"一组一实例 / 不做 rebalance"残留。
 
 ## 9. 测试与演示
 
-- **单测**：assignor 确定性（同输入同输出）与均衡度；双实例拆分队列不重不漏；扩容/缩容收敛到新平衡；崩溃→租约到期→接管窗口内 at-least-once（可重复、禁丢失）；让出队列的排水先于 release。
-- **回归**：单实例路径（现有 41 用例语义不变），尤其同组第二个实例现在"抛异常"要改成"第二个实例只领空的那部分或什么都不领"——`StoreOffsetRpcTest` 里"同组第二个 `start()` 被拒"这条断言需按新语义重写（不再是异常，而是拿不到队列）。
-- **演示**：`run-sample.sh store-cluster` 增加多 consumer 变体，验证两实例把双 broker 的队列切开分食、总收不重不漏。
+- **单测**：assignor 确定性（同输入同输出）与均衡度；双实例拆分队列不重不漏；扩容/缩容收敛到新平衡；崩溃→租约到期→接管窗口内 at-least-once（可重复、禁丢失）；让出队列的排水先于 release。**已落地**：4 个类 18 例（`StoreAssignorTest` 6 / `PeerDirectoryTest` 6 / `StoreConsumerMembershipTest` 3 / `StoreConsumerAssignmentTest` 3），全部跑在单 broker + LocalRegistry 上。"排水先于 release"没有直接断言顺序（无法观测），而是断言它的可观测后果——换手瞬间组位点等于已交付进度；若 release 抢跑，那里会留下一个缺口。监听器跑在 consumeExecutor 上，所以用例里的监听器**只记录不 assert**（异常会被 `onPullResult` 的 catch 吞成日志），重复投递靠计数器在主线程末尾断言。
+- **回归**：单实例路径（现有 41 用例语义不变），尤其同组第二个实例现在"抛异常"要改成"第二个实例只领空的那部分或什么都不领"——`StoreOffsetRpcTest` 里"同组第二个 `start()` 被拒"这条断言需按新语义重写（不再是异常，而是拿不到队列）。**实况与此处预判不同**：那条断言跑的是 direct 模式，无名单可依，"第二台 `start()` 抛异常"在新语义下仍然正确，因此**保留而未改**（它现在守的是 direct 模式的旧口径）；"只领自己那份"的形状改由 `StoreConsumerAssignmentTest` 从注册中心一侧守。其余 41 例语义未动。
+- **演示**：`run-sample.sh store-cluster` 增加多 consumer 变体，验证两实例把双 broker 的队列切开分食、总收不重不漏。**未做**，留作下一步（单测只覆盖到单 broker + 本地注册中心）。
 
-## 10. 实施落点清单（备查，本次不动代码）
+## 10. 实施落点清单（已落地，方法名以实现为准）
 
-- 新增 `StoreAssignor`（纯函数分配器，range 优先）
-- [StoreConsumer](../jaws-store/src/main/java/org/hongxi/jaws/store/client/StoreConsumer.java)：`claimLeases`/`addBroker`/`startOffsets` 从 broker 全量重组为队列粒度部分认领；新增 `rebalance()` 对账任务挂 `pumpExecutor`；让出路径复用 `drainDeliveredOffsets` 单订阅版
-- 成员发现通道：注册中心模式下把消费者注册为 ephemeral 实例（新服务名，按 group 分），`refreshBrokers` 旁挂一个 `refreshPeers` 填 `cidAll`（direct 模式不参与）
-- （可选）若选 broker 端路线 B：[StoreService](../jaws-store/src/main/java/org/hongxi/jaws/store/StoreService.java) 加只读 `queuesForTopicAsync` 或成员查询、[StoreBroker](../jaws-store/src/main/java/org/hongxi/jaws/store/StoreBroker.java) 加成员表并把新 wire POJO 纳入序列化预热
-- 文档：第 8 节全清单
+- 新增 `StoreAssignor`（纯函数分配器，range 优先）——已落地，包私有，入参 `QueueRef(brokerName, topic, queueId)` 直接就是租约表的键，分配结果落地无需再映射
+- [StoreConsumer](../jaws-store/src/main/java/org/hongxi/jaws/store/client/StoreConsumer.java)：`claimLeases`/`addBroker`/`startOffsets` 从 broker 全量重组为队列粒度部分认领（实际拆分：`allocateOver` 算分配、`templatesOn`/`ownedTemplates`/`expandOnto` 按 owner 裁剪展开、`claimLeases` 只领候选集并回被拒项）；新增 `rebalance()` 对账任务挂 `pumpExecutor`；让出路径复用 `drainDeliveredOffsets` 单订阅版——已落地，接管叫 `adopt`、让出叫 `handBack`（**不叫 `yield`**：它是 Java 14+ 受限标识符，方法能定义但无法裸调用）
+- 成员发现通道：注册中心模式下把消费者注册为 ephemeral 实例（新服务名，按 group 分），`refreshBrokers` 旁挂一个 `refreshPeers` 填 `cidAll`（direct 模式不参与）——已落地为 `PeerDirectory`，且**两处不在清单里**：它得握住一个 loopback 端口当身份（注册中心按 ip:port 区分实例），而 LocalRegistry 不按 group 键、需额外按 URL 参数过滤才隔离得动
+- （可选）若选 broker 端路线 B：[StoreService](../jaws-store/src/main/java/org/hongxi/jaws/store/StoreService.java) 加只读 `queuesForTopicAsync` 或成员查询、[StoreBroker](../jaws-store/src/main/java/org/hongxi/jaws/store/StoreBroker.java) 加成员表并把新 wire POJO 纳入序列化预热——**未做**，路线 A 不需要；崩溃接管用例也不依赖它（靠本地注册中心）
+- 清单外新增：`StoreConsumer` 一个包私有 `crash()` 钩子（幂等），为的是能把"已投未交"与"租约仍挡人"这两个状态保留给崩溃接管用例观测——`shutdown()` 会把它们抹干净
+- 文档：第 8 节全清单——已执行
 
-## 11. 为什么默认仍不做
+## 11. 放开之后仍要守住的边界
 
-1. **位点形状定的口径没变**：单一 cumulative 偏移只对一个读者有意义，rebalance 只是把这个读者在实例间搬移，收益是"不动队列布局也能加消费者"，代价是引入成员协调、分配收敛、接管空窗三件新复杂度——与模块"存储内核 + 薄客户端验证件、非 MQ 产品线"的定位（见 memory 范围钉死）相悖，除非有明确的多消费者吞吐需求，否则维持一组一实例更契合教学价值。
+本文最初的答案是"默认不做"（原标题：为什么默认仍不做）。实施之后，那条判断里仍然成立的部分留下，被实测替掉的部分改口：
+
+1. **多实例不是免费的，也不再是必需的条件**：当初担心的三件复杂度全部落地——成员通道（一个新类 + 一个握在手里的 loopback 端口 + 一份 last-good-list 兜底）、分配收敛（一个 5s tick，让出那一路付两个阻塞往返）、崩溃接管空窗（三段，默认配置约半分钟）。收益只有一条："不动队列布局也能加消费者"。所以**单实例够用的部署没有理由开多实例**，而且加了实例也不会让任何一条队列变快——并行度上限仍是队列数（第 4 节），这是 Exclusive 队列模型的固有形状，不是本轮省略。位点形状也没变：单一 cumulative 偏移仍只对一个读者有意义，rebalance 只是把这个读者在实例间搬移。
 2. **要真正的队列内并行（Shared/Key_Shared），rebalance 不是第一步**：那要先有"一条消息一个 ack"的契约，位点形状本身要重做——属另一档需求，本文不覆盖。
 3. **机制原理已沉淀**：三代协议演进、客户端自主 vs 服务端分配、stop-the-world 的拆除路径，都在 [doc/mq/kafka-消费者rebalance精读.md](mq/kafka-消费者rebalance精读.md)，本文只留"落到 jaws-store 这份代码上具体动哪几处"，不复述通识。
