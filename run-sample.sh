@@ -234,7 +234,7 @@ usage() {
     # Keep PRODUCER_PROCS * PRODUCERS * MAX_INFLIGHT under the broker gate: 4*1*256 = 1024 fits,
     # 4*1*512 = 2048 would cross the 2000 admission line and answer a different question.
     # Measured: one producer JVM tops out near 157k/s alone, the broker plateau is ~170k/s at
-    # 2 processes - see doc/jaws-store-benchmark.md section 13.
+    # 2 processes - see doc/store-benchmark.md section 13.
     ROLE=producer PRODUCER_PROCS=4 PRODUCERS=1 MAX_INFLIGHT=256 STEPS=0 ./run-sample.sh bench-store-rpc
     THREADS=8 DURATION=20 ./run-sample.sh bench-jaws
     SERIALIZATION=hessian2 ./run-sample.sh bench-jaws
@@ -738,7 +738,7 @@ store_produce() {
 # (load-balanced puts waking the suspended pulls, see cmd_store).
 #
 # With CONSUMERS > 1 the same fleet is consumed by several instances of one
-# group, which is the client-side rebalance path (doc/jaws-store.md section
+# group, which is the client-side rebalance path (doc/store.md section
 # 7.4): the queues split across instances, the last instance is then stopped
 # with SIGTERM so its queues are handed back, and the survivor picks them up.
 # Every instance logs the bodies it received, so the run ends with a key-level

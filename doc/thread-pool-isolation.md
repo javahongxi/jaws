@@ -74,7 +74,7 @@ export 阶段:  JawsExporter → server.executorManager().register(interfaceName
 
 ## 6. 价值边界
 
-1. **接口级 ≠ 方法级**：按 interface 分池解决不了同一接口内的读写争抢。jaws-store 的 `StoreService` 中 put/pull 同接口，接口级隔离会把读写落进同一池——正因如此，jaws-store 最终**不做**任何读写分池（曾有私有 `writeExecutor` 做**方法维度**隔离，后按"吞吐墙是全局锁、分池零提速"移除，只在类注释与 [jaws-store.md §11](jaws-store.md) 记录 RocketMQ 的分池做法）。本文的接口级隔离适合"多个互不信任服务挤在同一 provider"的场景，与 store 内读写争抢是两回事。
+1. **接口级 ≠ 方法级**：按 interface 分池解决不了同一接口内的读写争抢。jaws-store 的 `StoreService` 中 put/pull 同接口，接口级隔离会把读写落进同一池——正因如此，jaws-store 最终**不做**任何读写分池（曾有私有 `writeExecutor` 做**方法维度**隔离，后按"吞吐墙是全局锁、分池零提速"移除，只在类注释与 [store.md §11](store.md) 记录 RocketMQ 的分池做法）。本文的接口级隔离适合"多个互不信任服务挤在同一 provider"的场景，与 store 内读写争抢是两回事。
 2. **买的是隔离性与内存卫生，不是吞吐**。若瓶颈是锁或序列化墙（jaws-store 的 ~100–130k/s 写天花板由全局锁 + 序列化决定，与线程数无关），分池不提速，只做故障隔离。上框架级分池前，先确认瓶颈确实从"锁/序列化"转移到了"池争抢"。
 3. **对照 RocketMQ / Dubbo**：RocketMQ 按请求类型拆 `sendMessageExecutor` / `pullMessageExecutor` 等近 14 个专用池，靠 header 里的 request code 单跳选池（等价本文方案 A）；jaws 不破坏协议帧，走方案 C 的身份窥探达到同样的"单跳选池"，是契合自身 I/O 纪律的取舍。三者恰好对上本文 A/B/C：RocketMQ=A（改帧头带 code）、Dubbo 隔离模式=B（IO 线程全解码换 serviceKey，见 §2）、jaws=C（一次 `readUTF` 窥探替代全解码，IO 代价最轻）。
 

@@ -102,7 +102,7 @@ RPC 核心由 **jaws-core → jaws-wire** 两个模块构成；**jaws-harbor** �
 ./run-sample.sh store              # 一键演示：broker → consumer（长轮询挂起）→ producer（发送唤醒），直连，默认端口 10911
 ./run-sample.sh store-cluster      # 多 master 分片：harbor 注册中心 + 双 broker + 同样的 consumer 先于 producer 时序
 ./run-sample.sh store-rebalance    # 同一集群、同一 group 跑两个消费者：队列切开分食 → SIGTERM 缩容交接 → 不重不漏
-COUNT=5000 MODE=async ./run-sample.sh store          # 两种模式都支持 COUNT / MODE（sync|async|oneway，详见 doc/jaws-store.md）
+COUNT=5000 MODE=async ./run-sample.sh store          # 两种模式都支持 COUNT / MODE（sync|async|oneway，详见 doc/store.md）
 COUNT=5000 MODE=async ./run-sample.sh store-cluster  # 5000 条异步发送，经注册中心负载均衡到两个 broker
 CONSUMERS=3 QUEUES=6 ./run-sample.sh store-cluster   # 消费者实例数与队列数可自己指定（store-rebalance 即 CONSUMERS=2）
 
@@ -235,8 +235,8 @@ public class MyRunner implements CommandLineRunner {
 | [服务鉴权](doc/token-auth.md)                       | 基于 Token 的服务认证                                 |
 | [连接预热](doc/warm-up.md)                          | Provider 冷启动权重渐增                               |
 | [可观测性](doc/observability.md)                    | Micrometer 指标 + OpenTelemetry 链路追踪              |
-| [jaws-store 存储引擎](doc/jaws-store.md)            | RocketMQ 风格存储内核设计与 jaws 协议高吞吐验证       |
-| [存储内核压测](doc/jaws-store-benchmark.md)         | jaws-store 内核极限吞吐约 1.9M msg/s：方法与瓶颈归因  |
+| [jaws-store 存储引擎](doc/store.md)            | RocketMQ 风格存储内核设计与 jaws 协议高吞吐验证       |
+| [存储内核压测](doc/store-benchmark.md)         | jaws-store 内核极限吞吐约 1.9M msg/s：方法与瓶颈归因  |
 
 
 &copy; [hongxi.org](http://hongxi.org)

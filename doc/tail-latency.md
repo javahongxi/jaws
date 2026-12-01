@@ -1,6 +1,6 @@
 # 尾延迟归因（P99.9 毛刺）
 
-本文是尾延迟的**归因方法论 + jaws 实测案例复盘**。压测数字的口径事实源是 [benchmark.md](benchmark.md) 与 [jaws-store-benchmark.md](jaws-store-benchmark.md)，本文只引用其结论与章节，不另立数字台账；凡涉及具体 QPS / 分位值，均以彼处标注的采集日期与配置为准。
+本文是尾延迟的**归因方法论 + jaws 实测案例复盘**。压测数字的口径事实源是 [benchmark.md](benchmark.md) 与 [store-benchmark.md](store-benchmark.md)，本文只引用其结论与章节，不另立数字台账；凡涉及具体 QPS / 分位值，均以彼处标注的采集日期与配置为准。
 
 ## 一、为什么看 P99.9，而不是平均值
 
@@ -87,7 +87,7 @@ grpc-java 服务端每 RPC 的回调链穿越三层 executor 包装才落到用�
 
 线程池队列堆积是最"算术必然"的尾延迟源：**排队延迟 ≈ 在途数 ÷ 服务速率**（Little 定律 \(L=\lambda W\)），排在队尾的请求要付前面所有任务的服务时间之和。它的特殊性在于根因（Σ 在途超过服务容量）跑不掉，能选的只是呈现形态——**拒答**（失败可见）还是**排队**（只剩延迟可见），而形态由池的准入配置决定。
 
-jaws-store 有一组现成的 A/B 把这个开关钉死（数据出处：[jaws-store-benchmark.md](jaws-store-benchmark.md) §12，三进程 RPC 闭环、每引用 inflight 512）：
+jaws-store 有一组现成的 A/B 把这个开关钉死（数据出处：[store-benchmark.md](store-benchmark.md) §12，三进程 RPC 闭环、每引用 inflight 512）：
 
 | 准入线 | producers（Σ 在途） | accepted/s | failed | send avg | verdict |
 |--------|--------------------|-----------|--------|----------|---------|
@@ -100,7 +100,7 @@ jaws-store 有一组现成的 A/B 把这个开关钉死（数据出处：[jaws-s
 
 - **天花板纹丝不动，变的只是失败形状**：八档配置 accepted 全落在 120–130k/s。把 40002 拒答的 8,192 个在途放进队后，它们按 Little 定律兑成 8,192 ÷ 120.5k ≈ 68ms 排队——实测 send avg 67.8ms，**1:1 精确对账**。客户端从看见失败改为看见延迟，这正是拒答式限流与排队式限流的唯一实质差别。
 - **开关是在途数而不是线程数**：[EagerThreadPoolExecutor](../jaws-core/src/main/java/org/hongxi/jaws/common/threadpool/EagerThreadPoolExecutor.java) 的准入线 = `maxWorkerThreads + workerQueueSize`，拐点 = 准入线 ÷ 每引用 inflight（1200/512 = 2.34 个引用，3 就触线；2000/512 = 3.9，3 不再触线且 avg 分毫未动）。触线点严格随公式搬家，与队列"深浅"的直觉无关。
-- **处置上不能顺手把队列挖深**：RocketMQ 深队列背后挂着 send/pull 分池与 `BrokerFastFailure` 200ms 队头清理，是"排不进就拒、排太久也拒"；jaws 共享池只有"排不进才拒"——没有清理兜底时把额度放到万级，等于允许一次写突发把同池的 pull/query 饿在队里干等 25s 看门狗。所以落地取 2000（≈ 4 个引用）而非照抄 10000，派发池也设计成"优先扩线程、尽量不排队"。完整取舍见 [jaws-store.md](jaws-store.md) §8.1。
+- **处置上不能顺手把队列挖深**：RocketMQ 深队列背后挂着 send/pull 分池与 `BrokerFastFailure` 200ms 队头清理，是"排不进就拒、排太久也拒"；jaws 共享池只有"排不进才拒"——没有清理兜底时把额度放到万级，等于允许一次写突发把同池的 pull/query 饿在队里干等 25s 看门狗。所以落地取 2000（≈ 4 个引用）而非照抄 10000，派发池也设计成"优先扩线程、尽量不排队"。完整取舍见 [store.md](store.md) §8.1。
 
 归因动线上这类毛刺有两个形态指纹：**持续堆积**整条分布右移、Avg 与 P99.9 同涨，容量问题一眼可见；**偶发堆积**（突发瞬间占满 worker）Avg 不动、只炸尾部，才是难抓的那撮。定位手段最直白的是入队时刻埋点量"队上时间"，没有埋点就用队长 ÷ 服务速率对 Little 定律账、jstack 看有多少线程 WAITING 在取任务上。另需警惕闭环压测的放大效应：线程卡在队列里期间根本没发新请求，堆积的真实伤害被 coordinated omission 系统性低估（第 0 步提过，两者叠加时杀伤最大）。
 
@@ -121,12 +121,12 @@ JFR 曾显示 `HashedWheelTimeout.remove()` 占 ~10%（wheel 桶为链表，取�
 5. **统计克制**：P99.9 有数千样本支撑可下结论；Max 是单点，不轻归因。
 6. **热点 ≠ 关键路径**：CPU 热点须验证是否在瓶颈线程上，再谈因果。
 
-一句话：**P99.9 毛刺归因的本质，是用对照实验把相关性变成因果。** [benchmark.md](benchmark.md) 与 [jaws-store-benchmark.md](jaws-store-benchmark.md) 已是一份现成的归因案例集——GC 耦合、日志阻塞、协议税、线程穿越、队列堆积，每一个都有数据、有实验、有处置结论。
+一句话：**P99.9 毛刺归因的本质，是用对照实验把相关性变成因果。** [benchmark.md](benchmark.md) 与 [store-benchmark.md](store-benchmark.md) 已是一份现成的归因案例集——GC 耦合、日志阻塞、协议税、线程穿越、队列堆积，每一个都有数据、有实验、有处置结论。
 
 ## 相关文档
 
 - [benchmark.md](benchmark.md) — QPS 与分位值的口径事实源，本文传输层数据的出处
-- [jaws-store-benchmark.md](jaws-store-benchmark.md) — jaws-store 压测事实源，案例 5 准入线 A/B 的出处
-- [jaws-store.md](jaws-store.md) — §8.1 派发池准入线与队头清理取舍的完整口径
+- [store-benchmark.md](store-benchmark.md) — jaws-store 压测事实源，案例 5 准入线 A/B 的出处
+- [store.md](store.md) — §8.1 派发池准入线与队头清理取舍的完整口径
 - [netty-performance.md](netty-performance.md) — Netty 线程模型 / 内存 / 零拷贝的高性能设计
 - [http2-vs-tcp.md](http2-vs-tcp.md) — HTTP/2 帧结构与裸 TCP 的协议层对比
