@@ -170,7 +170,7 @@ usage() {
     STEP_SECONDS       bench-store seconds per paced stage (default 30)
     RETENTION_MILLIS   bench-store commitlog file retention, keep short to bound disk (default 60000)
     CLEANUP_MILLIS     bench-store cleanup sweep interval (default 3000)
-    GROUP              bench-store-rpc single Exclusive consumer group (pumps = queues; no instance sharding)
+    GROUP              bench-store-rpc single Exclusive consumer group (pumps = queues; direct mode, so no instance sharding)
     ROLE               bench-store-rpc run role (default all in one JVM; broker/producer/consumer for split processes)
     HOST               bench-store-rpc broker host for producer/consumer roles (default 127.0.0.1)
     SEND_MODE          bench-store-rpc send semantics: async (default) or oneway

@@ -74,9 +74,11 @@ import java.util.stream.Stream;
  * processes. The consumer side is a SINGLE {@link StoreConsumer} in one Exclusive group
  * subscribing every queue, so the queue count IS the read parallelism: the consumer runs one
  * pump per queue, giving {@code queues} concurrent in-flight pulls on its one broker
- * connection. Scaling read parallelism past that means raising {@code -Dqueues}, not running
- * a second same-group instance — the broker's lease fence rejects that. {@code -Dqueues}
- * defaults to 8, matching {@link StoreBenchmark}.
+ * connection. Scaling read parallelism past that means raising {@code -Dqueues}, not starting
+ * another instance: this one already holds every queue's lease, so a peer after those same
+ * queues is refused at claim — while one after a queue left unclaimed would be granted, since
+ * the lease is per queue and never counts instances per group. {@code -Dqueues} defaults to 8,
+ * matching {@link StoreBenchmark}.
  *
  * <p>Disk safety mirrors {@link StoreBenchmark}: the broker is configured with a short
  * retention + fast cleanup + a {@code diskMaxUsedSpaceRatio} write refusal, and in the
@@ -123,9 +125,10 @@ public final class StorePipelineBenchmark {
         final int msgSize = Integer.getInteger("msgSize", 128);
         final int queues = Integer.getInteger("queues", 8);
         final int producers = Integer.getInteger("producers", 16);
-        // Exclusive model: one reader per queue, so a second same-group instance would
-        // fail its lease claim. Read parallelism comes from the queue count, not instance
-        // count — one StoreConsumer subscribes every queue (pumps = queues).
+        // Exclusive model: one reader per queue. This consumer takes all of them, so a second
+        // direct-mode instance fails its lease claim on the same queues — the key is
+        // group@topic@queueId, never a count of instances per group. Read parallelism comes
+        // from the queue count, not instance count (pumps = queues).
         final String group = System.getProperty("group", "bench-group");
         final String sendMode = System.getProperty("sendMode", "async");
         final int maxInflight = Integer.getInteger("maxInflight", StoreProducer.DEFAULT_MAX_INFLIGHT);
@@ -411,9 +414,10 @@ public final class StorePipelineBenchmark {
     }
 
     /**
-     * Start ONE {@link StoreConsumer} (one group) and subscribe every queue. Exclusive
-     * permits a single reader per queue, so a second same-group instance would fail its
-     * lease claim; read parallelism instead comes from the queue count — the consumer runs
+     * Start ONE {@link StoreConsumer} (one group) and subscribe every queue. Exclusivity is
+     * per queue: this instance holds all of them, so a second one after the same queues fails
+     * its lease claim, whereas one after a queue left unclaimed would be granted. Read
+     * parallelism instead comes from the queue count — the consumer runs
      * one pump per subscription, giving queues concurrent in-flight pulls multiplexed on its
      * single broker connection (the pump/consume thread pools inside StoreConsumer are
      * fixed). The listener only counts messages; the keep-up rate is measured from the
