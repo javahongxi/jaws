@@ -539,3 +539,5 @@ CPU 访问某地址时由 MMU 查页表翻译。若目标页当前没有有效�
 | 重复/乱序  | 接管窗口内可重复、不乱序（单一偏移推进保证）               | 天生乱序，掉线还叠按条重投          |
 
 Key_Shared 是两式之间的折中：同 key 有序 + 多实例分摊，同样要逐条 ack。jaws-store 的取舍已写在 §1 边界表里：取 Exclusive 并把排他做成服务端不变量（租约，§7.1），再靠 §7.4 的客户端自主 rebalance 把"分摊"补上——所以行为对照下来它"像集群消费"（§7.4 开头），消费模型上仍是"一队列一读者 + cumulative 偏移"不变；要跨到 Shared 那半边，先付的不是派发逻辑，是位点账本形状这笔账。
+
+最后给 RocketMQ Pop 模式一个坐标，它约等于 **RocketMQ 版的 Shared**：5.0 起支持消息级分摊——无 rebalance、无 assignment，一次 pop 带 `invisibleTime` 从队列**借出** N 条，同一队列可被多个消费者并发消费，未 ack 的到期自动重派（broker 端 checkpoint 滑动窗口 + revive topic 裁决，全部 ack 才推进累积位点），并行度就此与队列数解耦——恰是上表第一行 Exclusive 那一列救不了的热点场景。顺序的补救也同构：Pop 的 ORDERLY 模式在 broker 端给队列加锁、一次只放一批可见，等于退回队列级排他；Pulsar 则用 Key_Shared 按 key 哈希保住部分顺序。两条路线证明的是同一件事：分摊粒度与顺序/ack 账本是绑定的，动一边就得动另一边。这也是 §1 边界表里"不做 Pop"与"不做 Shared / Key_Shared"其实是同一笔账的缘由——`group@topic@queueId -> long` 这一条偏移，既撑不住并发工人（Shared），也撑不住按条借出（Pop）；RocketMQ 想要消息级分摊时，同样得先把逐条 ack 这套账本补出来。
