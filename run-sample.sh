@@ -140,6 +140,9 @@ usage() {
     raftx              Same, but the registry leg is a real nacos-client (persistent registration + subscription)
     store [port]       One-shot jaws-store demo: broker + consumer + producer (direct-connect, default port 10911)
     store-cluster [port]  One-shot multi-master jaws-store demo: harbor + 2 brokers (port/port+1) + registry-mode clients
+    store-rebalance [port]  Same demo with two consumer instances of one group: fleet split,
+                       scale-down handover, then a key-level check that nothing was
+                       delivered twice or lost (CONSUMERS/QUEUES env, see cmd_store_cluster)
     bench-injvm        Benchmark - injvm protocol
     bench-jaws         Benchmark - jaws protocol (default netty transport)
     bench-wire         Benchmark - wire protocol (gRPC wire format over HTTP/2)
@@ -217,6 +220,8 @@ usage() {
     ./run-sample.sh store              # One-shot jaws-store broker + consumer + producer
     COUNT=5000 MODE=async ./run-sample.sh store   # Store demo with 5000 async sends
     ./run-sample.sh store-cluster      # Multi-master: harbor + 2 brokers + registry-mode clients
+    ./run-sample.sh store-rebalance    # Two consumer instances of one group over the same fleet
+    CONSUMERS=3 QUEUES=6 COUNT=1500 ./run-sample.sh store-cluster  # raise the instance and queue counts
     ./run-sample.sh bench-store        # Storage kernel limit-throughput bench (direct engine drive, no RPC)
     ./run-sample.sh bench-store-rpc    # RPC closed-loop bench, single JVM (does StoreConsumer keep up?)
     QUEUES=16 ./run-sample.sh bench-store-rpc  # raise read-side pumps (one per queue) in the single consumer
@@ -718,14 +723,33 @@ cmd_store() {
     echo "=== Done ==="
 }
 
+# One store-producer run: $1 classpath, $2 registry, $3 count, $4 first index,
+# $5 send mode, $6 queue ids round-robined. Kept separate because the
+# multi-instance run sends twice, once on either side of the scale-down.
+store_produce() {
+    java -cp "$1" -Dregistry="$2" -Dcount="$3" -Dstart="$4" -Dmode="$5" -Dqueues="$6" \
+        "$STORE_PRODUCER_MAIN"
+}
+
 #
 # One-shot multi-master store demo: harbor registry + two brokers (distinct
 # brokerName and data dirs) -> registry-mode consumer (background, one pump
 # per broker, offsets keyed by brokerName) -> registry-mode producer
 # (load-balanced puts waking the suspended pulls, see cmd_store).
-# No rebalance by design: the single consumer instance drains both brokers.
+#
+# With CONSUMERS > 1 the same fleet is consumed by several instances of one
+# group, which is the client-side rebalance path (doc/jaws-store.md section
+# 7.4): the queues split across instances, the last instance is then stopped
+# with SIGTERM so its queues are handed back, and the survivor picks them up.
+# Every instance logs the bodies it received, so the run ends with a key-level
+# check that the union covers what was sent exactly once.
+#
 # Env: COUNT (messages, default 1000), MODE (sync|async|oneway), SYNC_FLUSH,
-#      HARBOR_PORT (registry port, default 19848).
+#      HARBOR_PORT (registry port, default 19848),
+#      CONSUMERS (consumer instances of one group, default 1),
+#      QUEUES (topic queue ids, default 1; with several instances, twice CONSUMERS),
+#      SOAK_SECONDS / ADOPT_WAIT (multi-instance only: instance runtime, and the
+#      window given to the survivor to adopt after the scale-down).
 #
 cmd_store_cluster() {
     local port="${1:-10911}"
@@ -733,6 +757,12 @@ cmd_store_cluster() {
     local harbor_port="${HARBOR_PORT:-19848}"
     local count="${COUNT:-1000}"
     local mode="${MODE:-sync}"
+    local consumers="${CONSUMERS:-1}"
+    local default_queues=1
+    [ "$consumers" -gt 1 ] && default_queues=$((consumers * 2))
+    local queues="${QUEUES:-$default_queues}"
+    local soak="${SOAK_SECONDS:-60}"
+    local adopt_wait="${ADOPT_WAIT:-8}"
 
     ensure_built
     local cp bootstrap_cp
@@ -740,7 +770,7 @@ cmd_store_cluster() {
     bootstrap_cp=$(build_classpath "$HARBOR_BOOTSTRAP_MODULE")
 
     echo "=== One-shot run (store-cluster) ==="
-    echo "count=$count mode=$mode brokers=$port/$port_b registry=127.0.0.1:$harbor_port"
+    echo "count=$count mode=$mode brokers=$port/$port_b registry=127.0.0.1:$harbor_port consumers=$consumers queues=$queues"
     echo ""
 
     # Fresh data dirs per run (see cmd_store): stale offsets against a wiped
@@ -844,61 +874,136 @@ cmd_store_cluster() {
     #    long-poll on the empty queues; the producer below then wakes them
     #    (same ordering rationale as cmd_store). A brief settle keeps the
     #    first pulls suspended when the sends arrive.
-    echo "[4/6] Consuming in background, expecting $count messages from both brokers (long-poll hold) ..."
+    #    One instance waits for the whole count and exits on its own; several
+    #    instances of one group each soak for a bounded time and log the bodies they
+    #    receive, since no single one of them is supposed to see all of them.
+    echo "[4/6] Starting $consumers consumer instance(s), expecting $count messages from both brokers (long-poll hold) ..."
     echo "--------------------------------------------"
-    local consumer_log="consumer-store-cluster.log"
-    local consumer_pid_file=".consumer-store-cluster.pid"
-    java -cp "$cp:$STORE_MODULE/target/classes" \
-        -Dregistry="harbor://127.0.0.1:$harbor_port" -Dexpected="$count" \
-        "$STORE_CONSUMER_MAIN" > "$consumer_log" 2>&1 &
-    local consumer_pid=$!
-    echo "$consumer_pid" > "$consumer_pid_file"
-    cleanup="cleanup_provider $consumer_pid '$consumer_pid_file'; $cleanup"
-    trap "$cleanup" EXIT
-    trap "$cleanup; exit 130" INT TERM
+    local store_cp="$cp:$STORE_MODULE/target/classes"
+    local registry_url="harbor://127.0.0.1:$harbor_port"
+    local consumer_logs=() consumer_pids=()
+    local idx
+    for ((idx = 1; idx <= consumers; idx++)); do
+        local consumer_log="consumer-store-cluster-$idx.log"
+        local consumer_pid_file=".consumer-store-cluster-$idx.pid"
+        local -a consumer_args=(-Dregistry="$registry_url" -Dqueues="$queues" -DconsumerId="c$idx")
+        if [ "$consumers" -eq 1 ]; then
+            consumer_args+=(-Dexpected="$count")
+        else
+            consumer_args+=(-Dexpected=0 -DsoakSeconds="$soak" -DprintKeys=true)
+        fi
+        java -cp "$store_cp" "${consumer_args[@]}" \
+            "$STORE_CONSUMER_MAIN" > "$consumer_log" 2>&1 &
+        local consumer_pid=$!
+        echo "$consumer_pid" > "$consumer_pid_file"
+        consumer_logs+=("$consumer_log")
+        consumer_pids+=("$consumer_pid")
+        cleanup="cleanup_provider $consumer_pid '$consumer_pid_file'; $cleanup"
+        trap "$cleanup" EXIT
+        trap "$cleanup; exit 130" INT TERM
+    done
     sleep 2
 
-    # 5. Produce through the registry (puts spread across both brokers); the
-    #    sends wake the consumer's suspended pulls.
-    echo "[5/6] Sending $count messages ($mode, registry mode) to wake suspended pulls ..."
+    # 5. Produce through the registry (puts spread across both brokers and both
+    #    queues); the sends wake the consumer's suspended pulls. With several
+    #    instances the send splits in two halves around a scale-down, so the
+    #    handed-back queues are read by the survivor instead of waiting for it.
     local producer_exit=0
-    if java -cp "$cp:$STORE_MODULE/target/classes" \
-        -Dregistry="harbor://127.0.0.1:$harbor_port" -Dcount="$count" -Dmode="$mode" \
-        "$STORE_PRODUCER_MAIN"; then
-        producer_exit=0
-    else
+    local first_half=$count
+    [ "$consumers" -gt 1 ] && first_half=$((count / 2))
+    echo "[5/6] Sending $first_half messages ($mode, registry mode, $queues queue(s)) to wake suspended pulls ..."
+    if ! store_produce "$store_cp" "$registry_url" "$first_half" 0 "$mode" "$queues"; then
         producer_exit=$?
     fi
 
-    # Drain the consumer: if the producer failed, the consumer would otherwise
-    # block until its own timeout, so reap it early instead of waiting.
-    local consumer_exit=0
-    if [ $producer_exit -ne 0 ]; then
-        consumer_exit=$producer_exit
-        kill "$consumer_pid" 2>/dev/null || true
-        wait "$consumer_pid" 2>/dev/null || true
-        echo "Skipped: producer failed with exit code $producer_exit" >&2
-    elif wait "$consumer_pid"; then
-        consumer_exit=0
-    else
-        consumer_exit=$?
+    if [ $producer_exit -eq 0 ] && [ "$consumers" -gt 1 ]; then
+        # 5b. Scale down: SIGTERM the last instance. Its shutdown hook drains the
+        #       delivered offsets and then releases its leases, so the survivor should
+        #       adopt on the next reconcile tick rather than wait out the lease.
+        echo "[5/6] Scaling down: stopping consumer c$consumers (clean lease release) ..."
+        local victim="${consumer_pids[$((consumers - 1))]}"
+        kill "$victim" 2>/dev/null || true
+        wait "$victim" 2>/dev/null || true
+        echo "        letting the survivor adopt for ${adopt_wait}s ..."
+        sleep "$adopt_wait"
+        echo "[5/6] Sending the remaining $((count - first_half)) messages ..."
+        if ! store_produce "$store_cp" "$registry_url" "$((count - first_half))" "$first_half" "$mode" "$queues"; then
+            producer_exit=$?
+        fi
+        # Give the pumps a moment to deliver the tail before the logs are read.
+        sleep 3
     fi
-    cat "$consumer_log"
-    echo "--------------------------------------------"
 
-    # 6. Stop everything and clean up
+    # 6. Drain the clients and read their logs, then stop everything. A count-mode
+    #    instance exits by itself once the number arrives; a soak instance is
+    #    stopped here with SIGTERM so every release goes through the graceful path.
+    local consumer_exit=0
+    if [ "$consumers" -eq 1 ]; then
+        local cpid="${consumer_pids[0]}"
+        if [ $producer_exit -ne 0 ]; then
+            consumer_exit=$producer_exit
+            kill "$cpid" 2>/dev/null || true
+            wait "$cpid" 2>/dev/null || true
+            echo "Skipped: producer failed with exit code $producer_exit" >&2
+        elif wait "$cpid"; then
+            consumer_exit=0
+        else
+            consumer_exit=$?
+        fi
+        cat "${consumer_logs[0]}"
+        echo "--------------------------------------------"
+    else
+        for ((idx = 1; idx <= consumers; idx++)); do
+            local cpid="${consumer_pids[$((idx - 1))]}"
+            kill "$cpid" 2>/dev/null || true
+            wait "$cpid" 2>/dev/null || true
+            cat "${consumer_logs[$((idx - 1))]}"
+            echo "--------------------------------------------"
+        done
+    fi
+
+    # The claim of the multi-instance run: the fleet's queues were split rather than
+    # duplicated, so the union of the bodies every instance logged has to be exactly
+    # the indices that were sent — total == distinct == count rules out both a
+    # double delivery and a stranded queue, across the split and the scale-down.
+    local check_fail=0
+    if [ "$consumers" -gt 1 ]; then
+        local keyfile="$run_dir/received-keys.txt"
+        : > "$keyfile"
+        local ckeys
+        for ((idx = 1; idx <= consumers; idx++)); do
+            ckeys=$(grep -c '^KEY ' "${consumer_logs[$((idx - 1))]}" || true)
+            grep '^KEY ' "${consumer_logs[$((idx - 1))]}" | sed 's/^KEY //' >> "$keyfile" || true
+            echo "[check] consumer c$idx received $ckeys message(s)"
+        done
+        local total distinct adopted
+        total=$(wc -l < "$keyfile" | tr -d '[:space:]')
+        distinct=$(sort -u "$keyfile" | wc -l | tr -d '[:space:]')
+        adopted=$(grep -c 'Rebalance adopted' "${consumer_logs[0]}" || true)
+        echo "[check] keys total=$total distinct=$distinct expected=$count, survivor adopted=$adopted queue(s)"
+        [ "$total" -eq "$count" ] || check_fail=1
+        [ "$distinct" -eq "$count" ] || check_fail=1
+        [ "$adopted" -ge 1 ] || check_fail=1
+        if [ $check_fail -ne 0 ]; then
+            echo "[check] FAILED: the split or the handover lost, duplicated or never made a queue."
+        else
+            echo "[check] PASSED: queues split across instances, handed back on scale-down, no loss and no duplicate."
+        fi
+    fi
+
     echo "[6/6] Stopping StoreBrokers and HarborServer ..."
     eval "$cleanup"
     trap - EXIT INT TERM
 
     local exit_code=$consumer_exit
     [ $producer_exit -ne 0 ] && exit_code=$producer_exit
+    [ $check_fail -ne 0 ] && exit_code=1
     if [ $exit_code -ne 0 ]; then
         echo "Exit code: $exit_code"
-        echo "Logs kept for inspection: provider-store-cluster-*.log, $consumer_log"
+        echo "Logs kept for inspection: provider-store-cluster-*.log, consumer-store-cluster-*.log"
         exit $exit_code
     fi
-    rm -f provider-store-cluster-*.log "$consumer_log"
+    rm -f provider-store-cluster-*.log consumer-store-cluster-*.log
     echo "=== Done ==="
 }
 
@@ -1841,6 +1946,7 @@ case "${1:-}" in
     raftx)           shift; cmd_raftx "$@" ;;
     store)           cmd_store "${2:-}" ;;
     store-cluster)   cmd_store_cluster "${2:-}" ;;
+    store-rebalance) CONSUMERS="${CONSUMERS:-2}" cmd_store_cluster "${2:-}" ;;
     bench-store) cmd_bench_store ;;
     bench-store-rpc) cmd_bench_store_rpc ;;
     bench-injvm) cmd_bench_injvm ;;

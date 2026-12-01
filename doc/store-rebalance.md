@@ -86,13 +86,13 @@ rebalance 需要一个周期性/事件驱动的对账任务，跑在**单线程 
 - [StoreConsumer](../jaws-store/src/main/java/org/hongxi/jaws/store/client/StoreConsumer.java) 类 Javadoc：原 "Deliberately absent vs RocketMQ consumer: rebalance" 段只留下"不做 Eager 那种全停暂停"；排他段改为队列粒度（含 direct 模式为何仍整台拒绝），新增**分配与对账段**（含崩溃空窗的三段量化）与**订阅一致性前提段**。[StoreService](../jaws-store/src/main/java/org/hongxi/jaws/store/StoreService.java) 契约注释从"同组第二个消费者在 attach 被拒"改为**队列粒度排他 + 分配不一致只赔一次拒绝**，`claimLeaseAsync` / `releaseLeaseAsync` 的方法注释同步。
 - [jaws-store.md](jaws-store.md)：§1 消费模型行、§7 的 broker 发现行与契约方法清单（顺带修正为十个方法、`pullAsync` 已带 group/consumerId）、§7.1 首句与"明确不做"清单、Exclusive 那一条（独占的对象从组改为队列）、§7.3 客户端段的认领形状、§7.1 末的"不做单元测试"范围（跨 broker 仍不做，同进程多实例现在做）、§10 用例账（41 → 59，新增四类）、§11 集群组织与订阅类型两行，全部改为指向新增的 **§7.4 客户端自主 rebalance**——实现形状、两处偏离、三段空窗实测均在其中。
 - 相关 memory（"jaws-store 范围与消费模型"）里"适用边界仍是一组一实例"的口径已更新为队列粒度独占 + 客户端自主 rebalance。
-- 全仓库 grep 确认 README 与其他文档无"一组一实例 / 不做 rebalance"残留。
+- 全仓库 grep 确认 README 与其他文档无"一组一实例 / 不做 rebalance"残留。补一条当时漏记的：中文口径查干净了，`run-sample.sh` 里那句英文注释 `No rebalance by design: the single consumer instance drains both brokers` 靠 Step 7 改脚本时才暴露出来——只 grep 中文词表会漏掉英文残留。
 
 ## 9. 测试与演示
 
 - **单测**：assignor 确定性（同输入同输出）与均衡度；双实例拆分队列不重不漏；扩容/缩容收敛到新平衡；崩溃→租约到期→接管窗口内 at-least-once（可重复、禁丢失）；让出队列的排水先于 release。**已落地**：4 个类 18 例（`StoreAssignorTest` 6 / `PeerDirectoryTest` 6 / `StoreConsumerMembershipTest` 3 / `StoreConsumerAssignmentTest` 3），全部跑在单 broker + LocalRegistry 上。"排水先于 release"没有直接断言顺序（无法观测），而是断言它的可观测后果——换手瞬间组位点等于已交付进度；若 release 抢跑，那里会留下一个缺口。监听器跑在 consumeExecutor 上，所以用例里的监听器**只记录不 assert**（异常会被 `onPullResult` 的 catch 吞成日志），重复投递靠计数器在主线程末尾断言。
 - **回归**：单实例路径（现有 41 用例语义不变），尤其同组第二个实例现在"抛异常"要改成"第二个实例只领空的那部分或什么都不领"——`StoreOffsetRpcTest` 里"同组第二个 `start()` 被拒"这条断言需按新语义重写（不再是异常，而是拿不到队列）。**实况与此处预判不同**：那条断言跑的是 direct 模式，无名单可依，"第二台 `start()` 抛异常"在新语义下仍然正确，因此**保留而未改**（它现在守的是 direct 模式的旧口径）；"只领自己那份"的形状改由 `StoreConsumerAssignmentTest` 从注册中心一侧守。其余 41 例语义未动。
-- **演示**：`run-sample.sh store-cluster` 增加多 consumer 变体，验证两实例把双 broker 的队列切开分食、总收不重不漏。**未做**，留作下一步（单测只覆盖到单 broker + 本地注册中心）。
+- **演示**：`run-sample.sh store-cluster` 增加多 consumer 变体，验证两实例把双 broker 的队列切开分食、总收不重不漏。**已做**（Step 7）：`CONSUMERS` / `QUEUES` 两个环境变量把同一条命令参数化，`./run-sample.sh store-rebalance` 就是 `CONSUMERS=2` 的别名。实测（双 broker × 每台 4 队列，COUNT=1000 分两批，中间 SIGTERM 掉第二台）：两台各自报"2 of 2 assigned queue(s) claimed"、名单从 `[c1, c2]` 变成 `[c1]` 后幸存台连打四条 `Rebalance adopted`（其中两条从同伴位点 125 续读），两台键集合合并 `total=1000 distinct=1000`，实例终值 750 / 250，脚本以此三条断言打 PASSED / 失败退出。细节见 [jaws-store.md §9](jaws-store.md)。
 
 ## 10. 实施落点清单（已落地，方法名以实现为准）
 
@@ -101,6 +101,7 @@ rebalance 需要一个周期性/事件驱动的对账任务，跑在**单线程 
 - 成员发现通道：注册中心模式下把消费者注册为 ephemeral 实例（新服务名，按 group 分），`refreshBrokers` 旁挂一个 `refreshPeers` 填 `cidAll`（direct 模式不参与）——已落地为 `PeerDirectory`，且**两处不在清单里**：它得握住一个 loopback 端口当身份（注册中心按 ip:port 区分实例），而 LocalRegistry 不按 group 键、需额外按 URL 参数过滤才隔离得动
 - （可选）若选 broker 端路线 B：[StoreService](../jaws-store/src/main/java/org/hongxi/jaws/store/StoreService.java) 加只读 `queuesForTopicAsync` 或成员查询、[StoreBroker](../jaws-store/src/main/java/org/hongxi/jaws/store/StoreBroker.java) 加成员表并把新 wire POJO 纳入序列化预热——**未做**，路线 A 不需要；崩溃接管用例也不依赖它（靠本地注册中心）
 - 清单外新增：`StoreConsumer` 一个包私有 `crash()` 钩子（幂等），为的是能把"已投未交"与"租约仍挡人"这两个状态保留给崩溃接管用例观测——`shutdown()` 会把它们抹干净
+- 演示侧（Step 7）：`cmd_store_cluster` 按 `CONSUMERS` / `QUEUES` 参数化，多实例时走 soak 变体（`-Dexpected=0 -DprintKeys -DconsumerId`）、发送分两批并在中间 SIGTERM 一台，末尾用键集合做三条断言；`store-rebalance` 只是 `CONSUMERS=2` 的别名入口。sample 侧相应补：消费者 `-Dqueues` / `-DsoakSeconds` / `-DprintKeys` / `-DconsumerId` 与一个 SIGTERM shutdown hook（演示要走的正是 graceful release 那一条路径），生产者 `-Dstart` / `-Dqueues`
 - 文档：第 8 节全清单——已执行
 
 ## 11. 放开之后仍要守住的边界

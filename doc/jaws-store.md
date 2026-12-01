@@ -278,7 +278,7 @@ RPC 契约 [StoreService](../jaws-store/src/main/java/org/hongxi/jaws/store/Stor
 - **排他做成服务端不变量：消费者身份 + 租约**：Pulsar 的 Exclusive 由 broker 强制（订阅本身是"一组消费者对一个 topic 的租约"，第二个消费者并发 attach 直接报错）——jaws-store 现已照此实现。每个 [StoreConsumer](../jaws-store/src/main/java/org/hongxi/jaws/store/client/StoreConsumer.java) 带一个 `consumerId`，`addBroker` 在起泵前对**本轮分配给自己的**每个订阅队列向 broker 认领租约（[ConsumerLeaseStore](../jaws-store/src/main/java/org/hongxi/jaws/store/ConsumerLeaseStore.java)，键 `group@topic@queueId`，与位点表同键但是另一张表）：队列已被别的活跃消费者持有就被拒——注册中心模式下跳过它、其余照领（§7.4 的部分认领），direct 模式没有名单可依据、任一被拒就说明场上有个没被托管的第二个实例，整个 broker 保持未 attach 并抛 `IllegalStateException`，宁可启动失败也不两台各收全量。认领由续约节拍（每 lease/3）保活、`shutdown` 主动归还；持租者宕机就停止续约，租约到期即可被下一个接管（`claim` 幂等，同 `consumerId` 重连不会自己打自己）。**围栏不止 attach**：`pullAsync` 与 `commitOffsetAsync` 都带上 `group`+`consumerId`，broker 在非持有者时把 pull 打成 `NOT_LEASED`、把 commit 原样回退不写位点——于是一个网络分区的僵尸消费者，即便手里还压着未提交的批次，也无法在新 holder 接管后把组位点推到自己读到、对方没读过的地方。测试见 §10 的 ConsumerLeaseStoreTest 与 StoreOffsetRpcTest（同组第二个 `start()` 抛错、租约丢失后 pull/commit 被围栏）。
 - **升级注意**：本地位点文件（`{group}/offsets.properties`）与 `-Djaws.store.client.path` 一并删除，`setRemoteOffsets(false)` 退路随之消失。老部署升级后若 broker 端表里还没有这个组，就按新组从队列尾部起（§7.3），本地那份尚未消费完的旧位点不再被采纳——要保留进度只能先把旧文件的值用一次 `commitOffsetAsync` 写上去（契约公开，几行代码），否则就接受跳过。
 
-**跨 broker 这一层不做单元测试**（同进程多实例那层现在有，见 §7.4 末）：一条断言要横跨两个 broker 的建连、发现节拍与租约交接，代价与它能守住的东西不成比例（位点提交本身是 fire-and-forget，同进程内的时序断言只能在调度抖动下偶发误报）。端到端验证由 §9 的一键演示 `./run-sample.sh store-cluster` 负责：harbor + 双 broker + 注册中心客户端收发，含跨 broker 位点不串与重连续读的实际观察；单 broker 才是 jaws-store 的主使用形状（[jaws-store-benchmark.md](jaws-store-benchmark.md) 的压测全部跑在单 broker 上）。
+**跨 broker 这一层不做单元测试**（同进程多实例那层现在有，见 §7.4 末）：一条断言要横跨两个 broker 的建连、发现节拍与租约交接，代价与它能守住的东西不成比例（位点提交本身是 fire-and-forget，同进程内的时序断言只能在调度抖动下偶发误报）。端到端验证由 §9 的两条一键演示负责：`./run-sample.sh store-cluster` 跑单实例跨 broker 收发（含位点不串与重连续读的实际观察），`./run-sample.sh store-rebalance` 跑同一集群上两个实例的分食与缩容交接（§9 末，含键级不重不漏断言）；单 broker 才是 jaws-store 的主使用形状（[jaws-store-benchmark.md](jaws-store-benchmark.md) 的压测全部跑在单 broker 上）。
 
 ### 7.2 显式批量发送：一次 RPC、一次 fsync 屏障
 
@@ -336,7 +336,7 @@ RPC 契约 [StoreService](../jaws-store/src/main/java/org/hongxi/jaws/store/Stor
 
 **direct 模式不参与**：`directUrls` 没有注册中心，成员名单无从发现，于是 `currentMembers()` 只答自己、`rebalance()` 直接短路返回，旧口径原样保留——第二台在 attach 处抛 `IllegalStateException` 而不是静默饿死（该断言在 `StoreOffsetRpcTest` 里仍在）。
 
-**测试**（§10 四个类，单 broker + LocalRegistry 即可成立）：`StoreAssignorTest` 6 例守纯函数（确定性、不重不漏、尾部空转、重复 id 折叠、空入参）；`PeerDirectoryTest` 6 例守名单通道（发布形状、group 隔离、last-good-list 兜底）；`StoreConsumerMembershipTest` 3 例守接线；`StoreConsumerAssignmentTest` 3 例守端到端（被拒队列在持有者放手后被重试、加入/离开收敛到新平衡、崩溃后到期接管并量化空窗）。
+**测试**（§10 四个类，单 broker + LocalRegistry 即可成立）：`StoreAssignorTest` 6 例守纯函数（确定性、不重不漏、尾部空转、重复 id 折叠、空入参）；`PeerDirectoryTest` 6 例守名单通道（发布形状、group 隔离、last-good-list 兜底）；`StoreConsumerMembershipTest` 3 例守接线；`StoreConsumerAssignmentTest` 3 例守端到端（被拒队列在持有者放手后被重试、加入/离开收敛到新平衡、崩溃后到期接管并量化空窗）。双 broker + 真注册中心 + 两个进程的那一层由 §9 的 `store-rebalance` 演示覆盖（实测见同节末）。
 
 ## 8. 协议验证发现：冷启动突发框架熔断案例
 
@@ -386,6 +386,8 @@ COUNT=20000 MODE=async ./run-sample.sh store             # 大流量
 COUNT=2000 MODE=oneway ./run-sample.sh store             # fire-and-forget
 ./run-sample.sh store-cluster                            # 多 master：harbor + 双 broker + 注册中心客户端
 COUNT=5000 MODE=async ./run-sample.sh store-cluster      # 多 master 异步发送
+./run-sample.sh store-rebalance                          # 同一集群 + 同一 group 两个消费者：分食 → 缩容交接 → 键级不重不漏
+CONSUMERS=3 QUEUES=6 COUNT=1500 ./run-sample.sh store-cluster  # 自己指定实例数与队列数（store-rebalance 就是 CONSUMERS=2 的别名）
 ```
 
 分步运行（`jaws-samples/jaws-sample-store`）：
@@ -393,15 +395,26 @@ COUNT=5000 MODE=async ./run-sample.sh store-cluster      # 多 master 异步发�
 ```bash
 # 终端 1：broker（-Dport / -DstorePath / -DsyncFlush / -DbrokerName / -Dregistry 可覆盖）
 java ... org.hongxi.jaws.sample.store.StoreBrokerMain
-# 终端 2：consumer（-DdirectUrl 或 -Dregistry / -Dexpected / -Dgroup / -Dtopic）——先于 producer 启动才能走挂起路径
+# 终端 2：consumer（-DdirectUrl 或 -Dregistry / -Dexpected / -Dgroup / -Dtopic / -Dqueues；
+#                  -Dexpected<=0 转为 soak 模式：-DsoakSeconds / -DreportSeconds / -DprintKeys / -DconsumerId）
+#          ——先于 producer 启动才能走挂起路径
 java ... org.hongxi.jaws.sample.store.StoreConsumerMain
-# 终端 3：producer（-DdirectUrl 或 -Dregistry / -Dcount / -Dmode / -Dtopic / -DloadBalance）——发送后唤醒挂起的 pull
+# 终端 3：producer（-DdirectUrl 或 -Dregistry / -Dcount / -Dstart / -Dmode / -Dtopic / -Dqueues / -DloadBalance）
+#          ——发送后唤醒挂起的 pull
 java ... org.hongxi.jaws.sample.store.StoreProducerMain
 ```
 
 多实例手动部署：每个 broker 用不同 `-DbrokerName` + `-DstorePath` + `-Dport`，共同 `-Dregistry=harbor://127.0.0.1:19848`；producer/consumer 也用 `-Dregistry` 替代 `-DdirectUrl`。
 
 数据目录默认值：StoreConfig `~/jaws-store`；StoreBrokerMain `~/jaws-store-sample`；一键脚本用 mktemp 临时目录。位点快照在 `{storePath}/config/consumerOffsets.properties`（§7.3）——这是全链路上唯一的一份组进度，客户端不再有任何本地位点文件，重跑或重建 consumer 实例都从 broker 续读。
+
+**rebalance 演示实测**（`store-rebalance` 就是 `CONSUMERS=2` 的 store-cluster：harbor + 双 broker + 同一 group 两个消费者，该 topic 每台铺 4 条队列；发送分两批，中间 SIGTERM 停掉第二台）。消费者在 soak 模式下把收到的每一条消息体打成 `KEY msg-<n>`，脚本末尾拿两台日志的键集合做三条判定（COUNT=1000，默认节拍 5s / 租约 30s）：
+
+- **分食**：两台都打印 `Broker attached: broker-a (...), 2 of 2 assigned queue(s) claimed by this instance`（broker-b 同形）——每台 4 条队列按名单切成两半，各分配 2 条、各全部领到手，没有一个队列被两台同时持有。
+- **缩容交接**：第二台在 19:45:27.286 走完 graceful stop（先 drain 位点、再 release），幸存那台在 27.411 的下一次名单 tick 上看到 `[c1]`、27.43~27.46 连打四条 `Rebalance adopted broker-x@store-demo@<2|3> at offset <0|125>`——接手的正是同伴刚让出的那 4 条，距交还只有 ~150ms，而默认租约 30s，所以这次接管走的是 release 路径而不是等它到期——它只付了 §7.4 空窗表的第三段（一个名单 tick + 一轮对账），前两段被 graceful stop 免掉了。两条从同伴提交的位点 125 续读、另两条同伴没留下进度故从 0 起，既不重放已消费的也不跳过未读的。
+- **不重不漏**：两台打印的键合并后 `total=1000 distinct=1000 expected=1000`，实例终值 750 / 250（第二批 500 条全归幸存台，因为它已接手全部队列）。任一断言不过脚本即失败并保留全部日志。
+
+队列数默认取实例数的两倍（`QUEUES` 可覆盖）：每台分到两条才看得出"把队列切开"而不是一人一条；反过来队列数少于实例数时尾部实例天然空转（§7.4），演示不取那个形状。
 
 ## 10. 验证数据
 

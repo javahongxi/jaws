@@ -101,8 +101,10 @@ RPC 核心由 **jaws-core → jaws-wire** 两个模块构成；**jaws-harbor** �
 # 存储引擎示例（jaws-store，RocketMQ 风格，内置无需外部依赖）
 ./run-sample.sh store              # 一键演示：broker → consumer（长轮询挂起）→ producer（发送唤醒），直连，默认端口 10911
 ./run-sample.sh store-cluster      # 多 master 分片：harbor 注册中心 + 双 broker + 同样的 consumer 先于 producer 时序
+./run-sample.sh store-rebalance    # 同一集群、同一 group 跑两个消费者：队列切开分食 → SIGTERM 缩容交接 → 不重不漏
 COUNT=5000 MODE=async ./run-sample.sh store          # 两种模式都支持 COUNT / MODE（sync|async|oneway，详见 doc/jaws-store.md）
 COUNT=5000 MODE=async ./run-sample.sh store-cluster  # 5000 条异步发送，经注册中心负载均衡到两个 broker
+CONSUMERS=3 QUEUES=6 ./run-sample.sh store-cluster   # 消费者实例数与队列数可自己指定（store-rebalance 即 CONSUMERS=2）
 
 # 性能测试（8 核实测约 14 万 QPS，详见 doc/benchmark.md）
 ROLE=provider THREADS=20 WARMUP=10 DURATION=40 ./run-sample.sh bench-jaws  # 启动服务端
