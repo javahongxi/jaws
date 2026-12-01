@@ -40,7 +40,7 @@ rebalance 的第一块基石是让每个实例拿到 `cidAll`（组内活跃成�
 
 **选 A**：分配是纯函数、位点与排他已在 broker 侧兜底，客户端自主不需要新的服务端协调状态，改动面最小。**代价与边界**必须写清：
 
-- **direct 模式（`directUrls`）没有注册中心**，成员发现无从谈起 → 直连模式维持"一组一实例"旧口径，rebalance 只在注册中心模式生效；或退化为一层静态成员列表配置（`setStaticPeers(...)`），但静态列表不能容忍实例进出，意义有限，第一版不做。
+- **direct 模式（`directUrls`）没有注册中心**，成员发现无从谈起 → 直连模式保持**整台独占**（一台实例把这台 broker 上自己订阅的全部队列都算下来，第二台在同一条队列上被拒），rebalance 只在注册中心模式生效；或退化为一层静态成员列表配置（`setStaticPeers(...)`），但静态列表不能容忍实例进出，意义有限，第一版不做。
 - 订阅一致性成为硬前提：同组所有实例**必须声明完全相同的模板集合**，否则 `mqAll` 在不同实例眼里不一致，分配不收敛。这与 RocketMQ 4.x 要求组内订阅关系一致同规则，需写进类 Javadoc（可选加一层 group 级订阅指纹校验，非必需）。
 
 ## 4. 分配算法：纯函数，排序即协议
@@ -85,8 +85,10 @@ rebalance 需要一个周期性/事件驱动的对账任务，跑在**单线程 
 
 - [StoreConsumer](../jaws-store/src/main/java/org/hongxi/jaws/store/client/StoreConsumer.java) 类 Javadoc：原 "Deliberately absent vs RocketMQ consumer: rebalance" 段只留下"不做 Eager 那种全停暂停"；排他段改为队列粒度（含 direct 模式为何仍整台拒绝），新增**分配与对账段**（含崩溃空窗的三段量化）与**订阅一致性前提段**。[StoreService](../jaws-store/src/main/java/org/hongxi/jaws/store/StoreService.java) 契约注释从"同组第二个消费者在 attach 被拒"改为**队列粒度排他 + 分配不一致只赔一次拒绝**，`claimLeaseAsync` / `releaseLeaseAsync` 的方法注释同步。
 - [jaws-store.md](jaws-store.md)：§1 消费模型行、§7 的 broker 发现行与契约方法清单（顺带修正为十个方法、`pullAsync` 已带 group/consumerId）、§7.1 首句与"明确不做"清单、Exclusive 那一条（独占的对象从组改为队列）、§7.3 客户端段的认领形状、§7.1 末的"不做单元测试"范围（跨 broker 仍不做，同进程多实例现在做）、§10 用例账（41 → 59，新增四类）、§11 集群组织与订阅类型两行，全部改为指向新增的 **§7.4 客户端自主 rebalance**——实现形状、两处偏离、三段空窗实测均在其中。
-- 相关 memory（"jaws-store 范围与消费模型"）里"适用边界仍是一组一实例"的口径已更新为队列粒度独占 + 客户端自主 rebalance。
-- 全仓库 grep 确认 README 与其他文档无"一组一实例 / 不做 rebalance"残留。补一条当时漏记的：中文口径查干净了，`run-sample.sh` 里那句英文注释 `No rebalance by design: the single consumer instance drains both brokers` 靠 Step 7 改脚本时才暴露出来——只 grep 中文词表会漏掉英文残留。
+- 相关 memory（"jaws-store 范围与消费模型"）里"适用边界仍是一组一实例"的口径已更新为队列粒度独占 + 客户端自主 rebalance；该 memory 现在的边界句写成 direct = 整台独占、注册中心 = 队列分片，两者同属 Exclusive。
+- 全仓库 grep 确认 README 与其他文档无"一组一实例 / 不做 rebalance"残留。补两条当时漏记的：
+  - 中文口径查干净了，`run-sample.sh` 里那句英文注释 `No rebalance by design: the single consumer instance drains both brokers` 靠 Step 7 改脚本时才暴露出来——只 grep 中文词表会漏掉英文残留；
+  - "一组一实例"这个说法本身就带偏：它把 direct 的现象说成了订阅语义，读起来像 group 维度排他。文档与代码注释已统一改写成**整台独占 vs 队列分片**（口径见 [jaws-store.md](jaws-store.md) §7.1：租约键 `group@topic@queueId` 里从来没有"组内实例数"这一项）。
 
 ## 9. 测试与演示
 

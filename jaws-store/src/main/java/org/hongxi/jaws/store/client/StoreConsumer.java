@@ -874,8 +874,9 @@ public class StoreConsumer {
      */
     private void rebalance() {
         if (stopped || peerDirectory == null) {
-            // Direct mode has no member list to allocate against, so one instance per group
-            // remains the rule there — enforced by the refusal addBroker still throws on.
+            // Direct mode has no member list to allocate against, so one instance takes the
+            // whole broker. Exclusivity is still measured per queue — the lease key is
+            // group@topic@queueId, never a count of how many instances a group runs.
             return;
         }
         try {

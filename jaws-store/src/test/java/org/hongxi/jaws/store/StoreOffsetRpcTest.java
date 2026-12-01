@@ -26,7 +26,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * what it consumed, the two rules a consumer's position rests on — a group with a
  * stored offset resumes there, a group the broker has never seen starts at the queue
  * tail instead of replaying the backlog — and the exclusive lease that fences them:
- * a second same-group consumer refused at attach, and a superseded holder whose pulls
+ * a second consumer of the same queue refused at attach, and a superseded holder whose pulls
  * and commits the broker turns away after handover.
  */
 class StoreOffsetRpcTest {
@@ -351,13 +351,18 @@ class StoreOffsetRpcTest {
     }
 
     /**
-     * The user-facing consequence of the lease: a second StoreConsumer of the same
-     * group cannot attach while the first is live, so exclusivity is enforced rather
-     * than advised. A clean shutdown hands the queue back and the next instance takes
-     * it, resuming at the committed offset instead of replaying.
+     * The user-facing consequence of the lease: while the first StoreConsumer holds a
+     * queue, a second one pointed at that same queue cannot attach, so exclusivity is
+     * enforced rather than advised. A clean shutdown hands the queue back and the next
+     * instance takes it, resuming at the committed offset instead of replaying.
+     *
+     * <p>The unit being enforced is the queue, not the group. Direct mode claims every
+     * queue this instance subscribes, and both consumers here want the same one, which is
+     * why the second aborts; nothing anywhere counts consumers per group, so two
+     * same-group instances on different queues are each granted even without a registry.
      */
     @Test
-    void concurrentConsumerOfSameGroupIsRejectedAtAttach() throws Exception {
+    void concurrentConsumerOfTheSameQueueIsRejectedAtAttach() throws Exception {
         StoreBroker broker = new StoreBroker(config("excl", "excl-broker"), freePort());
         broker.start();
         String url = "127.0.0.1:" + broker.getPort();
@@ -374,12 +379,13 @@ class StoreOffsetRpcTest {
             assertTrue(latch.await(10, TimeUnit.SECONDS), "the holder should consume all three");
             assertEquals(3L, awaitBrokerOffset(broker, "excl-group", "excl", 0, 3L));
 
-            // A second live consumer of the same group is refused at attach: the queue's
-            // lease is held, and claimLeases throws rather than arming a duplicate pump.
+            // The queue's lease is held, and direct mode has no roster to explain the denial
+            // by, so claimLeases hands back what it claimed and throws rather than arming a
+            // duplicate pump.
             AtomicInteger interloperGot = new AtomicInteger();
             interloper.subscribe("excl", 0, messages -> interloperGot.addAndGet(messages.size()));
             assertThrows(IllegalStateException.class, interloper::start,
-                    "a concurrent same-group consumer must be rejected, not served a duplicate stream");
+                    "a concurrent consumer of the same queue must be rejected, not served a duplicate stream");
             Thread.sleep(800);
             assertEquals(0, interloperGot.get(), "the rejected consumer never pulls");
 
