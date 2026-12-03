@@ -77,7 +77,7 @@ final class PeerDirectory implements Closeable {
     /** Application name reported for consumer members, distinct from any provider's. */
     private static final String APPLICATION = "jaws-store-consumer";
 
-    private final RegistryConfig registry;
+    private final RegistryConfig registryConfig;
     private final String group;
     private final String consumerId;
 
@@ -91,8 +91,8 @@ final class PeerDirectory implements Closeable {
     /** Last good member list, self included; the fallback while the leg fails to answer. */
     private volatile List<String> members = List.of();
 
-    PeerDirectory(RegistryConfig registry, String group, String consumerId) {
-        this.registry = registry;
+    PeerDirectory(RegistryConfig registryConfig, String group, String consumerId) {
+        this.registryConfig = registryConfig;
         this.group = group;
         this.consumerId = consumerId;
     }
@@ -112,13 +112,13 @@ final class PeerDirectory implements Closeable {
             return;
         }
         memberUrl = buildMemberUrl(port);
-        if (registry != null) {
-            URL registryUrl = registryUrl(registry);
+        if (registryConfig != null) {
+            URL registryUrl = registryUrl(registryConfig);
             if (registryUrl != null) {
                 try {
-                    Registry candidate = getRegistry(registryUrl);
-                    candidate.register(memberUrl);
-                    leg = candidate;
+                    Registry registry = getRegistry(registryUrl);
+                    registry.register(memberUrl);
+                    leg = registry;
                 } catch (Throwable e) {
                     log.warn("Failed to publish member of group {} to {}, peers will not see this instance",
                             group, registryUrl, e);
@@ -213,16 +213,16 @@ final class PeerDirectory implements Closeable {
      * multi-URL address (semicolon-separated, which {@code parseURLs} would split)
      * is not a shape this channel adopts; its first URL is what gets used.
      */
-    private URL registryUrl(RegistryConfig config) {
-        String address = config.getAddress();
+    private URL registryUrl(RegistryConfig registryConfig) {
+        String address = registryConfig.getAddress();
         if (address == null || address.isEmpty()) {
             address = NetUtils.LOCALHOST + ":0";
         }
         String protocol;
         if (address.contains(JawsConstants.PROTOCOL_SEPARATOR)) {
             protocol = address.substring(0, address.indexOf(JawsConstants.PROTOCOL_SEPARATOR));
-        } else if (config.getProtocol() != null && !config.getProtocol().isEmpty()) {
-            protocol = config.getProtocol();
+        } else if (registryConfig.getProtocol() != null && !registryConfig.getProtocol().isEmpty()) {
+            protocol = registryConfig.getProtocol();
         } else {
             protocol = JawsConstants.REGISTRY_PROTOCOL_LOCAL;
         }

@@ -20,11 +20,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class StoreConsumerMembershipTest {
 
     private static RegistryConfig localRegistry() {
-        RegistryConfig config = new RegistryConfig();
-        config.setId("storePeers");
-        config.setProtocol(JawsConstants.REGISTRY_PROTOCOL_LOCAL);
-        config.setAddress("127.0.0.1:0");
-        return config;
+        RegistryConfig registryConfig = new RegistryConfig();
+        registryConfig.setId("storePeers");
+        registryConfig.setProtocol(JawsConstants.REGISTRY_PROTOCOL_LOCAL);
+        registryConfig.setAddress("127.0.0.1:0");
+        return registryConfig;
     }
 
     @Test

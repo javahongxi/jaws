@@ -16,11 +16,11 @@ final class StoreSampleRegistry {
 
     static RegistryConfig parse(String spec) {
         URI uri = URI.create(spec);
-        RegistryConfig registry = new RegistryConfig();
-        registry.setProtocol(uri.getScheme());
-        registry.setId("storeRegistry");
-        registry.setAddress(uri.getHost() + ":" + uri.getPort());
-        registry.setPort(uri.getPort());
-        return registry;
+        RegistryConfig registryConfig = new RegistryConfig();
+        registryConfig.setProtocol(uri.getScheme());
+        registryConfig.setId("storeRegistry");
+        registryConfig.setAddress(uri.getHost() + ":" + uri.getPort());
+        registryConfig.setPort(uri.getPort());
+        return registryConfig;
     }
 }

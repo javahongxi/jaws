@@ -74,8 +74,8 @@ public class StoreProducer {
         storeService = referenceConfig.getRef();
     }
 
-    public StoreProducer(RegistryConfig registry) {
-        this(registry, "fastjson2", 3000, DEFAULT_MAX_INFLIGHT, null);
+    public StoreProducer(RegistryConfig registryConfig) {
+        this(registryConfig, "fastjson2", 3000, DEFAULT_MAX_INFLIGHT, null);
     }
 
     /**
@@ -83,12 +83,12 @@ public class StoreProducer {
      * registers; loadBalance may be null (framework default) or e.g.
      * "consistentHash" for ordered sends.
      */
-    public StoreProducer(RegistryConfig registry, String serialization,
+    public StoreProducer(RegistryConfig registryConfig, String serialization,
                          int requestTimeout, int maxInflight, String loadBalance) {
         this.requestTimeout = requestTimeout;
         this.inflight = new Semaphore(maxInflight);
         referenceConfig = baseReference(serialization, requestTimeout);
-        referenceConfig.setRegistries(List.of(registry));
+        referenceConfig.setRegistries(List.of(registryConfig));
         referenceConfig.setCheck(false);
         if (loadBalance != null) {
             referenceConfig.setLoadBalance(loadBalance);

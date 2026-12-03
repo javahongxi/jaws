@@ -181,7 +181,7 @@ public class StoreConsumer {
     private static final long OFFSET_COMMIT_DRAIN_TIMEOUT_MILLIS = 2_000;
 
     private final String directUrls;
-    private final RegistryConfig registry;
+    private final RegistryConfig registryConfig;
     private final String serialization;
     private final String consumerGroup;
     private final Map<String, Template> templates = new ConcurrentHashMap<>();
@@ -262,19 +262,19 @@ public class StoreConsumer {
     /** Direct mode; directUrl may list several brokers comma-separated. */
     public StoreConsumer(String directUrl, String consumerGroup, String serialization) {
         this.directUrls = directUrl;
-        this.registry = null;
+        this.registryConfig = null;
         this.serialization = serialization;
         this.consumerGroup = consumerGroup;
     }
 
-    public StoreConsumer(RegistryConfig registry, String consumerGroup) {
-        this(registry, consumerGroup, "fastjson2");
+    public StoreConsumer(RegistryConfig registryConfig, String consumerGroup) {
+        this(registryConfig, consumerGroup, "fastjson2");
     }
 
     /** Registry mode: one registry center; brokers are discovered and tracked dynamically. */
-    public StoreConsumer(RegistryConfig registry, String consumerGroup, String serialization) {
+    public StoreConsumer(RegistryConfig registryConfig, String consumerGroup, String serialization) {
         this.directUrls = null;
-        this.registry = registry;
+        this.registryConfig = registryConfig;
         this.serialization = serialization;
         this.consumerGroup = consumerGroup;
     }
@@ -298,13 +298,13 @@ public class StoreConsumer {
         pumpExecutor = Executors.newScheduledThreadPool(1, pumpFactory);
         int consumeThreads = orderly ? 1 : Math.max(1, consumeThreadCount);
         consumeExecutor = Executors.newFixedThreadPool(consumeThreads, consumeFactory);
-        if (registry == null) {
+        if (registryConfig == null) {
             for (String address : directUrls.split(",")) {
                 addBroker(address.trim());
             }
         } else {
             discoveryReference = baseReference();
-            discoveryReference.setRegistries(List.of(registry));
+            discoveryReference.setRegistries(List.of(registryConfig));
             discoveryReference.setCheck(false);
             // init the directory; the proxy itself is never called — pulls go
             // through the per-broker direct references
@@ -312,7 +312,7 @@ public class StoreConsumer {
             // Publish this instance and keep its view of the group current on the same
             // tick as broker discovery; both feed the rebalance decision, which runs on
             // this single-threaded executor and therefore needs no locking against pumps.
-            peerDirectory = new PeerDirectory(registry, consumerGroup, consumerId);
+            peerDirectory = new PeerDirectory(registryConfig, consumerGroup, consumerId);
             peerDirectory.start();
             refreshPeers();
             pumpExecutor.scheduleAtFixedRate(this::refreshBrokers, 0,
@@ -332,7 +332,7 @@ public class StoreConsumer {
         long renewInterval = Math.max(1000, consumerLeaseMillis / 3);
         pumpExecutor.scheduleAtFixedRate(this::renewLeases, renewInterval, renewInterval, TimeUnit.MILLISECONDS);
         log.info("StoreConsumer started (consumerId={}, consumeThreads={}), {} template(s), mode={}",
-                consumerId, consumeThreads, templates.size(), registry == null ? "direct" : "registry");
+                consumerId, consumeThreads, templates.size(), registryConfig == null ? "direct" : "registry");
     }
 
     private ReferenceConfig<StoreService> baseReference() {

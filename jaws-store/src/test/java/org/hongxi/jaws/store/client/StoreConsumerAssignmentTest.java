@@ -80,11 +80,11 @@ class StoreConsumerAssignmentTest {
     }
 
     private static RegistryConfig localRegistry() {
-        RegistryConfig config = new RegistryConfig();
-        config.setId("storeAssign");
-        config.setProtocol(JawsConstants.REGISTRY_PROTOCOL_LOCAL);
-        config.setAddress("127.0.0.1:0");
-        return config;
+        RegistryConfig registryConfig = new RegistryConfig();
+        registryConfig.setId("storeAssign");
+        registryConfig.setProtocol(JawsConstants.REGISTRY_PROTOCOL_LOCAL);
+        registryConfig.setAddress("127.0.0.1:0");
+        return registryConfig;
     }
 
     private StoreConfig config(String name) {
