@@ -24,19 +24,22 @@ import java.util.TreeMap;
  * consumer ids are collapsed — a registry glitch that lists one instance twice
  * must not steal a second slice.
  *
- * <p>The algorithm is range-style: queues are grouped by (brokerName, topic),
- * each group is cut into ceil(count/peers) contiguous slices, and the first
- * {@code count} slices go to the peers in sorted order, so counts within a group
- * never differ by more than one. Grouping per (broker, topic) rather than over
- * the flat list mirrors RocketMQ's allocateNextBroker and keeps a topic's queues
- * spread evenly even when several brokers or topics share one subscription.
+ * <p>The algorithm is RocketMQ's {@code AllocateMessageQueueAveragely} over a
+ * broker-flat list: per topic the queues of every broker form one sorted list,
+ * cut into contiguous ranges — the first {@code count % peers} peers take one
+ * extra — so per-topic counts never differ by more than one. Slicing per
+ * (broker, topic) instead would let a broker holding fewer queues than the group
+ * has instances starve the trailing peers in every such group at once, since
+ * each group's head is the same sorted-order leader. RocketMQ rebalances one
+ * topic at a time; grouping only by topic reproduces that exactly.
  * Sticky/consistent-hash variants would only change this slicing step.
  *
  * <p>Known boundaries, stated rather than compensated:
  * <ul>
- *   <li>fewer queues than live consumers leaves trailing instances idle — the
- *       queue model's parallelism ceiling, same as Kafka partitions or Pulsar
- *       bundles; there is no over-subscription fallback;</li>
+ *   <li>fewer queues than live consumers within a topic leaves trailing
+ *       instances idle for that topic — the queue model's parallelism ceiling,
+ *       same as Kafka partitions or Pulsar bundles; there is no over-subscription
+ *       fallback;</li>
  *   <li>a consumer id absent from {@code cidAll} owns nothing, which is the
  *       correct answer while the registry has not surfaced the instance yet;</li>
  *   <li>an empty {@code cidAll} or {@code mqAll} yields an empty set, so an
@@ -91,16 +94,17 @@ final class StoreAssignor {
         int selfIndex = peers.indexOf(self);
 
         Set<QueueRef> owned = new LinkedHashSet<>();
-        // Canonical order first, then group by (brokerName, topic) in that same order,
-        // so both the grouping and the slicing inside each group are deterministic.
+        // Canonical order first, then flatten per topic: within a topic's segment the
+        // brokers sit adjacent in sorted order, which is exactly the list RocketMQ's
+        // averaging strategy balances when it rebalances that topic.
         List<QueueRef> sorted = new ArrayList<>(new LinkedHashSet<>(mqAll));
         sorted.sort(QueueRef.CANONICAL);
-        Map<String, List<QueueRef>> byGroup = new TreeMap<>();
+        Map<String, List<QueueRef>> byTopic = new TreeMap<>();
         for (QueueRef queue : sorted) {
-            byGroup.computeIfAbsent(queue.brokerName() + "@" + queue.topic(), k -> new ArrayList<>()).add(queue);
+            byTopic.computeIfAbsent(queue.topic(), k -> new ArrayList<>()).add(queue);
         }
-        for (List<QueueRef> group : byGroup.values()) {
-            int count = group.size();
+        for (List<QueueRef> topicQueues : byTopic.values()) {
+            int count = topicQueues.size();
             // Range split: everyone gets floor, the first (count % peers) get one extra.
             int perPeer = count / peers.size();
             int remainder = count % peers.size();
@@ -112,7 +116,7 @@ final class StoreAssignor {
             for (int i = 0; i < selfIndex; i++) {
                 from += perPeer + (i < remainder ? 1 : 0);
             }
-            owned.addAll(group.subList(from, from + slice));
+            owned.addAll(topicQueues.subList(from, from + slice));
         }
         return Collections.unmodifiableSet(owned);
     }

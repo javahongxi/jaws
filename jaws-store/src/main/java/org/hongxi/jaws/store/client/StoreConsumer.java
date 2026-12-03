@@ -391,8 +391,9 @@ public class StoreConsumer {
      * The queues to take on a broker that is attaching. The split is computed with that
      * broker already among the visible ones, so an attach never hands a peer a queue this
      * instance cannot see, and it never depends on which broker happened to attach first:
-     * {@code StoreAssignor} slices per (broker, topic), so adding another broker to the
-     * list cannot move this one's queues.
+     * {@code StoreAssignor}'s answer depends only on the queue and member sets. Joining a
+     * broker does extend its topics' flat lists and can move range boundaries; every
+     * instance sees the same set and the next reconcile tick settles the reshuffle.
      */
     private List<Template> ownedTemplates(BrokerConnection attaching) {
         List<BrokerConnection> visible = new ArrayList<>(brokers.values());

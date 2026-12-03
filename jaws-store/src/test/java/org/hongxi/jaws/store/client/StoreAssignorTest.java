@@ -12,6 +12,7 @@ import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -21,8 +22,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * Unit tests for the stateless rebalance allocator: the disjoint cover invariant
  * (every queue lands with exactly one live instance), input-order irrelevance
  * (sorting is the protocol, so any arrival sequence must produce the same
- * ownership), within-group balance (queue counts per (broker, topic) differ by at
- * most one), and the declared empty/idle boundaries (no peers, unknown self,
+ * ownership), per-topic balance (queue counts within one topic, brokers flattened,
+ * differ by at most one), and the declared empty/idle boundaries (no peers, unknown self,
  * more instances than queues) plus idempotency of repeated calls.
  */
 class StoreAssignorTest {
@@ -54,27 +55,27 @@ class StoreAssignorTest {
                 assertEquals(1, count, () -> queue + " owned by " + count + " instances, expected exactly one"));
     }
 
-    /** Per (broker, topic) group the owned counts may differ by at most one. */
-    private static void assertGroupBalance(List<QueueRef> mqAll, List<String> cidAll) {
-        Map<String, Integer> groupSizes = new TreeMap<>();
+    /** Within one topic — brokers flattened, RocketMQ's shape — owned counts differ by at most one. */
+    private static void assertTopicBalance(List<QueueRef> mqAll, List<String> cidAll) {
+        Set<String> topics = new TreeSet<>();
         for (QueueRef queue : mqAll) {
-            groupSizes.merge(queue.brokerName() + "@" + queue.topic(), 1, Integer::sum);
+            topics.add(queue.topic());
         }
         Map<String, int[]> minMax = new HashMap<>();
         for (String cid : cidAll) {
             Map<String, Integer> perInstance = new HashMap<>();
             for (QueueRef owned : StoreAssignor.allocate(cid, mqAll, cidAll)) {
-                perInstance.merge(owned.brokerName() + "@" + owned.topic(), 1, Integer::sum);
+                perInstance.merge(owned.topic(), 1, Integer::sum);
             }
-            for (String group : groupSizes.keySet()) {
-                int count = perInstance.getOrDefault(group, 0);
-                int[] mm = minMax.computeIfAbsent(group, k -> new int[]{Integer.MAX_VALUE, 0});
+            for (String topic : topics) {
+                int count = perInstance.getOrDefault(topic, 0);
+                int[] mm = minMax.computeIfAbsent(topic, k -> new int[]{Integer.MAX_VALUE, 0});
                 mm[0] = Math.min(mm[0], count);
                 mm[1] = Math.max(mm[1], count);
             }
         }
-        minMax.forEach((group, mm) -> assertTrue(mm[1] - mm[0] <= 1,
-                () -> group + " split unevenly: min=" + mm[0] + " max=" + mm[1]));
+        minMax.forEach((topic, mm) -> assertTrue(mm[1] - mm[0] <= 1,
+                () -> topic + " split unevenly: min=" + mm[0] + " max=" + mm[1]));
     }
 
     @Test
@@ -87,8 +88,23 @@ class StoreAssignorTest {
         mixed.addAll(queues("broker-b", "T", 3));
         mixed.addAll(queues("broker-b", "U", 5));
         assertDisjointCover(mixed, List.of("c1", "c2"));
-        assertGroupBalance(mixed, List.of("c1", "c2"));
-        assertGroupBalance(queues("broker-a", "T", 8), List.of("c1", "c2", "c3"));
+        assertTopicBalance(mixed, List.of("c1", "c2"));
+        assertTopicBalance(queues("broker-a", "T", 8), List.of("c1", "c2", "c3"));
+    }
+
+    @Test
+    void brokerFlatRangesKeepSmallGroupsFromStarvingTrailingPeers() {
+        // One queue per broker on one topic, two instances: a per-(broker, topic) cut
+        // would hand both queues to the sorted-order leader because every group's head
+        // is the same peer; the flat per-topic range gives one each.
+        List<QueueRef> mqAll = new ArrayList<>();
+        mqAll.addAll(queues("broker-a", "T", 1));
+        mqAll.addAll(queues("broker-b", "T", 1));
+        List<String> cidAll = List.of("c1", "c2");
+        assertEquals(Set.of(q("broker-a", "T", 0)), StoreAssignor.allocate("c1", mqAll, cidAll));
+        assertEquals(Set.of(q("broker-b", "T", 0)), StoreAssignor.allocate("c2", mqAll, cidAll));
+        assertDisjointCover(mqAll, cidAll);
+        assertTopicBalance(mqAll, cidAll);
     }
 
     @Test

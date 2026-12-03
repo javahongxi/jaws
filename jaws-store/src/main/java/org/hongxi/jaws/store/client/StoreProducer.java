@@ -35,7 +35,9 @@ import java.util.concurrent.TimeoutException;
  * article-level knowledge, not code here.
  *
  * <p>Multi-master mode: construct with a registry center instead of a directUrl;
- * the jaws cluster load-balances puts across all registered brokers. Plain
+ * the jaws cluster load-balances puts across all registered brokers, on a
+ * failfast policy — a put is not idempotent, so the default failover would
+ * duplicate a timed-out message on a second broker. Plain
  * sends promise no cross-broker order; for ordered sends pass
  * loadBalance=consistentHash, which pins one (topic, queueId) to one broker
  * via StoreMessage.toString().
@@ -90,6 +92,9 @@ public class StoreProducer {
         referenceConfig = baseReference(serialization, requestTimeout);
         referenceConfig.setRegistries(List.of(registryConfig));
         referenceConfig.setCheck(false);
+        // Failfast rather than the default failover: a put is not idempotent,
+        // so retrying a timeout would duplicate the message on another broker.
+        referenceConfig.setRetryPolicy("failfast");
         if (loadBalance != null) {
             referenceConfig.setLoadBalance(loadBalance);
         }
