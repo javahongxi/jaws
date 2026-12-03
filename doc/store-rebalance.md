@@ -1,6 +1,6 @@
 # jaws-store 消费者 Rebalance 设计（已实施，本文保留设计推理）
 
-> **状态**：方案 A（客户端自主）已按本文落地，实现形状与实测见 [store.md §7.4](store.md)。本文保留的是**设计推理与被否掉的路线**：第 1、2 节写的"现状"是实施前的代码，作为决策上下文保留；与实现不同的两处偏离标在第 6 节末，实测数字补在第 5 节最后一条。机制原理（三代协议演进、客户端自主 vs 服务端分配、stop-the-world 的拆除路径）不在本文重复，凡涉及一律回链既有章节与 [doc/mq/kafka-消费者rebalance精读.md](mq/kafka-消费者rebalance精读.md)。
+> **状态**：方案 A（客户端自主）已按本文落地，实现形状与实测见 [store.md §7.4](store.md)。本文保留的是**设计推理与被否掉的路线**：第 1、2 节写的"现状"是实施前的代码，作为决策上下文保留；与实现不同的两处偏离标在第 6 节末，实测数字补在第 5 节最后一条。机制原理（三代协议演进、客户端自主 vs 服务端分配、stop-the-world 的拆除路径）不在本文重复，凡涉及一律回链既有章节与 [doc/mq/kafka-消费者rebalance精读.md](mq/kafka-消费者rebalance精读.md)。**第 12 节是落地之后与 RocketMQ 客户端自主 rebalance 的剩余差别清单**（两侧结论分别以本仓库代码与该 checkout 源码为准），本文其余部分不重复它。
 >
 > **适用范围**：只动消费侧 [StoreConsumer](../jaws-store/src/main/java/org/hongxi/jaws/store/client/StoreConsumer.java) 的认领/展开/拆停逻辑，外加一处成员发现通道；**不改存储内核、不改写路径、不改 `StoreService` 现有七个方法的语义**（至多加一个只读的队列清单查询）。rebalance 不改变订阅类型：一个队列仍只有一个持有者，位点仍是单一 cumulative 偏移——它是"把队列集合分摊给多个实例"，不是 Pulsar 的 Shared / Key_Shared（那两式需先引入逐条 ack 契约，见 store.md §7.1 位点形状论证）。
 
@@ -114,3 +114,45 @@ rebalance 需要一个周期性/事件驱动的对账任务，跑在**单线程 
 1. **多实例不是免费的，也不再是必需的条件**：当初担心的三件复杂度全部落地——成员通道（一个新类 + 一个握在手里的 loopback 端口 + 一份 last-good-list 兜底）、分配收敛（一个 5s tick，让出那一路付两个阻塞往返）、崩溃接管空窗（三段，默认配置约半分钟）。收益只有一条："不动队列布局也能加消费者"。所以**单实例够用的部署没有理由开多实例**，而且加了实例也不会让任何一条队列变快——并行度上限仍是队列数（第 4 节），这是 Exclusive 队列模型的固有形状，不是本轮省略。位点形状也没变：单一 cumulative 偏移仍只对一个读者有意义，rebalance 只是把这个读者在实例间搬移。
 2. **要真正的队列内并行（Shared/Key_Shared），rebalance 不是第一步**：那要先有"一条消息一个 ack"的契约，位点形状本身要重做——属另一档需求，本文不覆盖。
 3. **机制原理已沉淀**：三代协议演进、客户端自主 vs 服务端分配、stop-the-world 的拆除路径，都在 [doc/mq/kafka-消费者rebalance精读.md](mq/kafka-消费者rebalance精读.md)，本文只留"落到 jaws-store 这份代码上具体动哪几处"，不复述通识。
+
+## 12. 落地后与 RocketMQ 客户端自主 rebalance 的剩余差别
+
+第 11 节回答的是"值不值得开多实例"，本节回答的是"开起来之后与 RocketMQ 还差在哪"。对照基准是 RocketMQ push 消费者的**客户端分配路线**（`RebalanceImpl.rebalanceByTopic`，即 `clientRebalance(topic)` 为真的那一条），不是 5.x 的 broker 端分配，也不是 pop。两侧结论分别以本仓库代码与本地 RocketMQ checkout 的源码为准，行号会漂，故只记类名与方法名。
+
+### 12.1 已经等价的部分（先钉住基线，后面只写差别）
+
+- **分配结果逐队列等价**：RocketMQ 侧 `rebalanceByTopic` 对 `mqAll`/`cidAll` 各 `Collections.sort` 一次再调 `AllocateMessageQueueAveragely.allocate`；`MessageQueue.compareTo` 是 `(topic, brokerName, queueId)`，而策略本就是**按 topic 逐个调用**，所以传进策略的列表在 topic 段内就是 `(brokerName, queueId)` 序——与 [StoreAssignor](../jaws-store/src/main/java/org/hongxi/jaws/store/client/StoreAssignor.java) 的全局 `(brokerName, topic, queueId)` 规范序 + 只按 topic 分组平铺所得的那一条同序。切分公式（`mod = mqAll.size() % cidAll.size()`、前 mod 个成员多拿一条、段连续）与它的 `averageSize/startIndex` 算术同解，连两式边界都一致："实例数 ≥ 队列数时每员一条、尾部空转"（RocketMQ 的 `averageSize = 1` 分支）与"self 不在 cidAll 则领空"（`AbstractAllocateMessageQueueStrategy.check` 返回 false）。这就是 [store.md §7.4](store.md) 那句"平铺 + 只按 topic 分组与它完全同形"的核实依据，也是第 4 节把两次排序定为协议而非风格的理由——两边的排序结果本就一致。
+- **换手次序等价**：`updateProcessQueueTableInRebalance` 同样是**先 drop 掉不在本次结果里的队列、再 add 新增的**；drop 走 `RebalancePushImpl.removeUnnecessaryMessageQueue`，先 `offsetStore.persist(mq)` 落位点再摘表（顺序消费还要 `consumeLock.writeLock().tryLock(500ms)` 抢到才敢摘，抢不到就本轮不摘、下一轮再来）。与第 5 节"让出前先排水、排水先于 release"同形，第 6 节的"不做 stop-the-world"也与它一致——RocketMQ 本来就没有 Kafka Eager 那种全组屏障。
+
+### 12.2 jaws 更硬的一边（RocketMQ 没有的保证）
+
+1. **排他强度**：RocketMQ 并发消费（CLUSTERING + `MessageListenerConcurrently`）**全程无服务端排他**——各实例输入快照不原子，同一队列被两台各拉一份是设计代价，靠位点单调与业务幂等吸收（[kafka 精读 §6 其一](mq/kafka-消费者rebalance精读.md)），只有顺序消费才申请 broker 队列锁（`lockBatchMQ`，broker 侧 `RebalanceLockManager` 锁存活 60s，客户端 `ProcessQueue.REBALANCE_LOCK_MAX_LIVE_TIME` 30s 即视自己那份锁已过期）；jaws 的队列租约对**所有**消费模式成立，且 `pullAsync`/`commitOffsetAsync` 都带 `group + consumerId`，非持有者被围栏（`NOT_LEASED` / commit 原样回退）。视图分裂时 jaws 只赔一次拒绝，不会两路同拉；实测 `total=1000 distinct=1000`（[store.md §9](store.md) 末）。
+2. **僵尸不能推位点**：RocketMQ 并发模式无围栏，被分区的旧消费者仍可继续 pull 与 commit，没人拦得住；jaws 的换手由租约权威裁决，旧 owner 的在途 pull/commit 一律被拒（第 2 节"换手安全"行）。这是 jaws 独有的一条，不是省了什么。
+3. **名单来源与成本**：RocketMQ 的 `MQClientInstance.findConsumerIdList(topic, group)` 按 topic 从路由里挑**一台 broker** 问 `GET_CONSUMER_LIST_BY_GROUP`，答案是那台 broker 心跳表里的成员——实例间路由视图不一致就会算出两份名单，且每轮每 topic 一次 RPC；jaws 的 [PeerDirectory](../jaws-store/src/main/java/org/hongxi/jaws/store/client/PeerDirectory.java) 走注册中心，一份组级 roster 覆盖全部 broker，与 broker 完全解耦，稳定组一轮对账**零 RPC**（第 6 节末）。一致性的押注对象不同：心跳表 vs 注册中心。
+4. **名单查不到时的形状**：RocketMQ 只 warn（`get consumer id list failed`）并跳过本轮该 topic 的分配，`processQueueTable` 原样留着；jaws 沿用 last-good list 且自身恒在名单内（`members()` 里必加 `consumerId`）——一份略旧的名单仍全员一致，一份突然缩小的名单才会让每台以为独苗。
+5. **成员身份可钉住**：RocketMQ clientId = `ip@instanceName@unitName@时间戳`，进程重启即换身份 → 全员切分重排；jaws 的 `setConsumerId` 允许运维给定（相当于 Kafka 静态成员 `group.instance.id` 那一档），滚动重启的迁移量可控。
+6. **名单去重**：RocketMQ `Collections.sort(cidAll)` **不折叠**，一台被列两次会同时带偏索引与 `cidAll.size()`；jaws 先 `LinkedHashSet` 折叠再排序（`StoreAssignorTest` 守着）。第 4 节说"两次排序是协议"，jaws 比它多守一步。
+
+### 12.3 jaws 更弱的一边
+
+1. **mqAll 是声明出来的，不是发现来的**：RocketMQ 从 NameServer 路由拿 `readQueueNums`（队列数是 broker 侧 `TopicConfig` 的元数据），路由刷新后由 `MQClientInstance` 回填 `DefaultMQPushConsumerImpl.updateTopicSubscribeInfo` 进 `topicSubscribeInfoTable`——加队列、加 broker 都会自动进名单；jaws 的 `expandOnto` 拿 `subscribe(topic, queueId)` 模板 × 可见 broker 做笛卡尔积，broker 侧既无 per-topic 队列数元数据、也无队列清单查询（第 10 节路线 B 整条未做）。代价：**加队列要改组内每一台的配置**，而且一台 broker 上"比声明更多的队列"永远看不见——这正是第 3 节把订阅一致性升级为硬前提的根因。
+2. **没有推送，只有轮询**：RocketMQ 除 20s 慢档 / 未收敛退 1s 快档（`RebalanceService`，两个值都可 sys prop 覆盖）之外，还有 **broker 主动推送**——成员注册/摘除触发 `ConsumerGroupEvent.CHANGE` → `Broker2Client.notifyConsumerIdsChanged` → 客户端 `ClientRemotingProcessor.notifyConsumerIdsChanged` 收到即 `rebalanceImmediately()`，另有心跳通道激活成功后的一次触发；jaws 单一 5s 常量管三件事，事件触发只有两处（名单变化、`NOT_LEASED` 让位），**没有任何服务端→客户端通道**。第 6 节"只落单一 5s 档"那条偏离在此显形：零 RPC 换来的是成员变化最坏晚一个 tick 才被看见。
+3. **崩溃接管赔的是空窗而不是重叠**：RocketMQ 靠连接生命周期摘成员（`ConsumerManager.onChannelDestroy` / `scanNotActiveChannel`）并推送同伴，队列下一轮就被接手；jaws 必须等租约到期，空窗 = 剩余租约 + ≤1 名单 tick + ≤1 对账 tick，默认 30s/5s 外推约半分钟（第 5 节末三段实测）。两种账各付各的：它买的是第 12.2 节第 1、2 条。
+4. **拒绝不带到期时间**：RocketMQ 新增队列抢不到锁会直接 `rebalanceLater(500)` 挂一次延迟重排（`RebalanceImpl` 的 `!allMQLocked` 分支），且客户端能自行判锁是否已失效（`ProcessQueue.isLocked` + `REBALANCE_LOCK_MAX_LIVE_TIME` 30s）；jaws 的 `LeaseResult` 只带 `granted`/`holder`，获知"已到期"的唯一办法是下一轮再问，所以问得更勤也不会更早得知——缩空窗只能缩 `consumerLeaseMillis`（第 5 节末记的 `deadlineMillis` 方案仍未做）。
+5. **无人校验订阅一致性**：RocketMQ 的订阅关系本身注册在 broker 的 group 信息里，pull 携带 `subVersion` 与表达式，落后就回错（`PullMessageProcessor` 的 `SUBSCRIPTION_NOT_EXIST` / `SUBSCRIPTION_NOT_LATEST` 分支）；jaws 没有协调者故无人能发现不一致（第 3 节末），只表现为 WARN 与"某些队列永远没人领"，视图长期分裂时在"被拒—重试"里空转且不熔断。
+6. **只有一刀切的分配策略**：RocketMQ 有 6 个内置实现可构造注入（`AllocateMessageQueueAveragely` / `AveragelyByCircle` / `ConsistentHash` / `ByMachineRoom` / `MachineRoomNearby` / `ByConfig`）；jaws 只有一个包私有 range-AVG，不可插拔、不可配，于是没有粘性档（成员数一变就重排整个 topic 的段边界）也没有就近档（同机房优先连概念都没有）。
+7. **失败批次没有承接面**：RocketMQ 的 `RECONSUME_LATER` 走 `%RETRY%group` topic 重投（次数上限默认由服务端定，客户端 `maxReconsumeTimes = -1` 即不覆盖），超限进 DLQ，顺序消费还能 `SUSPEND_CURRENT_QUEUE_A_MOMENT` 原地挂起，且 `doRebalance` 把这些重试 topic 一起纳入分摊；jaws 的 `MessageListener` 无返回枚举，抛异常只 WARN、`deliveredOffset` 不动，但下一批成功提交会把它盖过去（无 retry/DLQ，队列换手以外的"没做成"无人接）。
+8. **对账与泵共用一个串行点**：RocketMQ 的 rebalance 在独立线程，drop 只置 `pq.setDropped()` 标记，不等在途批次；jaws 的 `rebalance()` 挂在唯一的 `pumpExecutor` 上（这正是"无需额外加锁"的前提），让出那一路要付两次阻塞往返（各 2s 上限）——最坏卡住本实例全部泵两个往返，[store.md §7.4](store.md) 已记这笔账。
+9. **没有持有关系查询面**：RocketMQ 的 admin 能看组内连接与逐队列进度（`fetchConsumeStats`、consumer connection list）；jaws 无 metrics（store.md §11「可观测」行），谁持有一条队列只能从日志与 `NOT_LEASED` 反推，被拒原因也只落在日志分级上（holder 在不在名单 → WARN/DEBUG）。视图分裂这类异常只能捞日志。
+10. **direct 模式不参与**：无 roster → `rebalance()` 直接短路，退回整台独占 + attach 抛 `IllegalStateException`。RocketMQ 没有这个降级形状（push 消费者必须有路由），所以这一条是第 3 节首条边界的延续，不是回归。
+
+### 12.4 整档未做（另一档需求，不是本轮省略）
+
+1. **广播消费**——`messageModel` 轴的另一半（RocketMQ 广播模式下 `rebalanceByTopic` 只把全部队列直接铺进 `processQueueTable`，不进分配函数，位点落在客户端 `LocalFileOffsetStore`）。jaws 只取 Exclusive 一值，见 store.md §7.1 的位点形状论证与 §1「明确不做」。
+2. **服务端分配**——RocketMQ 5.x 的 `clientRebalance(topic)` 返回 false 即走 `getRebalanceResultFromBroker` → `queryAssignment` RPC，由 broker 统一算并把每队列 mode（PUSH/POP）带回来；本文第 3 节选了路线 A，路线 B 连只读的队列清单查询都没加。
+3. **Pop / 共享消费**——RocketMQ 的 pop 模式不追求独占，队列不再"归属"某台，rebalance 这个概念被消解掉一半（[kafka 精读 §6 其二](mq/kafka-消费者rebalance精读.md)）；jaws 要到那一步先得有"一条消息一个 ack"的契约，位点形状本身要重做（第 11 节第 2 条）。
+4. **队列内并行度**——一队列一持有者 + 一持有者一在途 pull，并行度上限恒等于队列数，加实例不会让任何一条队列变快（第 11 节首条；形状出自位点而非漏配参数，见 store.md §7.5）。
+5. **粘性 / 迁移量 / 就近**——第 4 节点名的 sticky、consistentHash 两档均未做，机房就近同理；换这些只动 `StoreAssignor` 的切那一步，成员通道与租约都不用改。
+6. **重试与死信 topic 参与分配、位点过期清理、消费暂停恢复**——属 store.md §1 与 §11 已记的整档缺口，rebalance 不改变它们的缺失状态。
+
+要再缩差距，最便宜的是两条：① broker 加一个只读队列清单查询，把 `mqAll` 从"声明"改成"发现"，顺带拆掉订阅一致性前提的根因（即本文适用范围里那句"至多加一个只读的队列清单查询"、第 10 节路线 B 里的 `queuesForTopicAsync`）；② `LeaseResult` 的拒绝带上 `deadlineMillis`，被拒后按那个时刻挂一次性重试，吃掉崩溃空窗的第三段。两条都在前文记过，都未做。
