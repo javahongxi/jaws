@@ -18,7 +18,6 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -35,12 +34,12 @@ import java.util.TreeSet;
  * <p>Members list themselves under a service name of their own
  * ({@link #PEER_SERVICE}) with the consumer group as the registry group, so no
  * member of another group, and no broker, ever appears in the same listing. The
- * remote legs key a service by (group, path) and carry URL parameters through,
- * so the {@code consumerId} the listing is built from survives the round trip.
- * The in-process {@code LocalRegistry} is the exception: its service key is
- * (path, endpointType) and ignores the group, so {@link #members()} additionally
- * filters entries on the {@code group} parameter — every leg preserves that
- * parameter — to restore the same isolation there.
+ * remote registry keys a service by (group, path) and carries URL parameters
+ * through, so the {@code consumerId} the listing is built from survives the
+ * round trip. The in-process {@code LocalRegistry} is the exception: its service
+ * key is (path, endpointType) and ignores the group, so {@link #members()}
+ * additionally filters entries on the {@code group} parameter — which every
+ * registry preserves — to restore the same isolation there.
  *
  * <p>The identity port is a held loopback socket, not an invented number:
  * registries key instances by ip:port, so two consumers on one host that
@@ -50,11 +49,11 @@ import java.util.TreeSet;
  * it. A host that cannot even bind a loopback socket degrades to sole-membership
  * rather than failing the consumer.
  *
- * <p>Publication and unpublishing are best-effort per registry leg: a leg that
- * cannot be reached is logged and skipped, because a consumer that only ever
- * sees itself keeps working exactly as it did before membership existed, and the
- * broker's lease table — not this listing — remains the authority on who may
- * pull a queue. {@link #members()} answers with the last good list when every
+ * <p>Publication and unpublishing are best-effort against the one leg: a center
+ * that cannot be reached is logged and skipped, because a consumer that only
+ * ever sees itself keeps working exactly as it did before membership existed,
+ * and the broker's lease table — not this listing — remains the authority on who
+ * may pull a queue. {@link #members()} answers with the last good list when the
  * leg fails, since a stale list still agrees across instances while a shrunken
  * one would make each believe it is alone; {@code consumerId} is always included,
  * so a registry that momentarily drops our own entry cannot talk this instance
@@ -82,14 +81,14 @@ final class PeerDirectory implements Closeable {
     private final String group;
     private final String consumerId;
 
-    /** Legs this instance actually published to; a leg that threw is simply absent. */
-    private final List<Registry> legs = new ArrayList<>();
+    /** The one leg this instance published to; absent when none was configured or publishing threw. */
+    private Registry leg;
 
     /** Held open so the advertised ip:port stays unique to this member. */
     private ServerSocket identitySocket;
     private URL memberUrl;
 
-    /** Last good member list, self included; the fallback while no leg answers. */
+    /** Last good member list, self included; the fallback while the leg fails to answer. */
     private volatile List<String> members = List.of();
 
     PeerDirectory(RegistryConfig registry, String group, String consumerId) {
@@ -114,55 +113,50 @@ final class PeerDirectory implements Closeable {
         }
         memberUrl = buildMemberUrl(port);
         if (registry != null) {
-            for (URL registryUrl : registryUrls(registry)) {
+            URL registryUrl = registryUrl(registry);
+            if (registryUrl != null) {
                 try {
-                    Registry leg = getRegistry(registryUrl);
-                    leg.register(memberUrl);
-                    legs.add(leg);
+                    Registry candidate = getRegistry(registryUrl);
+                    candidate.register(memberUrl);
+                    leg = candidate;
                 } catch (Throwable e) {
                     log.warn("Failed to publish member of group {} to {}, peers will not see this instance",
                             group, registryUrl, e);
                 }
             }
         }
-        log.info("PeerDirectory published {} to {} registry leg(s) of group {}",
-                memberUrl.getIdentity(), legs.size(), group);
+        log.info("PeerDirectory published {} to the registry of group {}",
+                memberUrl.getIdentity(), group);
     }
 
     /**
      * The group's live member ids, sorted and always containing {@code consumerId}.
      *
-     * <p>Any leg answering is enough to refresh: one center's address may name
-     * several URLs (a clustered registry), and a peer seen on one of them is real
-     * even while another is down. When no leg answers, the last good list
-     * stands (see class doc), and with no legs at all the answer is just this
-     * instance.
+     * <p>A clustered center is still one leg: {@code UrlUtils.parseURL} folds the
+     * comma-separated nodes into the first URL's {@code backup} parameter, and the
+     * registry factory connects to all of them. When the leg fails to answer, the
+     * last good list stands (see class doc), and with no leg at all the answer is
+     * just this instance.
      */
     List<String> members() {
-        if (legs.isEmpty()) {
+        if (leg == null) {
             return List.of(consumerId);
         }
         Set<String> found = new TreeSet<>();
-        boolean anyLegAnswered = false;
-        for (Registry leg : legs) {
-            try {
-                for (URL url : leg.discover(memberUrl)) {
-                    // Only this group's entries belong on this roster, even on a leg
-                    // whose service key does not carry the group; see class doc.
-                    if (!group.equals(url.getGroup())) {
-                        continue;
-                    }
-                    String id = url.getParameter(PARAM_CONSUMER_ID);
-                    if (id != null && !id.isEmpty()) {
-                        found.add(id);
-                    }
+        try {
+            for (URL url : leg.discover(memberUrl)) {
+                // Only this group's entries belong on this roster, even on a leg
+                // whose service key does not carry the group; see class doc.
+                if (!group.equals(url.getGroup())) {
+                    continue;
                 }
-                anyLegAnswered = true;
-            } catch (Throwable e) {
-                log.warn("Member refresh failed against {}, keeping the last known list", leg.getUrl(), e);
+                String id = url.getParameter(PARAM_CONSUMER_ID);
+                if (id != null && !id.isEmpty()) {
+                    found.add(id);
+                }
             }
-        }
-        if (!anyLegAnswered) {
+        } catch (Throwable e) {
+            log.warn("Member refresh failed against {}, keeping the last known list", leg.getUrl(), e);
             return members.isEmpty() ? List.of(consumerId) : members;
         }
         // Self is a member by definition: a listing that lost our own entry (a
@@ -175,17 +169,15 @@ final class PeerDirectory implements Closeable {
 
     @Override
     public void close() {
-        if (memberUrl != null) {
-            for (Registry leg : legs) {
-                try {
-                    leg.unregister(memberUrl);
-                } catch (Throwable e) {
-                    // A leg that is gone has already forgotten the member (ephemeral
-                    // entries die with the session); only a reachable one would answer.
-                    log.debug("Skipping member unpublish on {}: unreachable", leg.getUrl(), e);
-                }
+        if (leg != null && memberUrl != null) {
+            try {
+                leg.unregister(memberUrl);
+            } catch (Throwable e) {
+                // A center that is gone has already forgotten the member (ephemeral
+                // entries die with the session); only a reachable one would answer.
+                log.debug("Skipping member unpublish on {}: unreachable", leg.getUrl(), e);
             }
-            legs.clear();
+            leg = null;
         }
         if (identitySocket != null) {
             try {
@@ -213,13 +205,15 @@ final class PeerDirectory implements Closeable {
     }
 
     /**
-     * Registry URL for one {@link RegistryConfig}, mirroring
+     * The single registry URL for one {@link RegistryConfig}, mirroring
      * {@code InterfaceConfig#loadRegistryUrls} so the resulting URI matches the one
      * a {@code ReferenceConfig} already holds for the same address — the registry
      * factory caches per URI, so this reuses that connection instead of opening a
-     * second one to the same center.
+     * second one to the same center. The store binds to exactly one center, so a
+     * multi-URL address (semicolon-separated, which {@code parseURLs} would split)
+     * is not a shape this channel adopts; its first URL is what gets used.
      */
-    private List<URL> registryUrls(RegistryConfig config) {
+    private URL registryUrl(RegistryConfig config) {
         String address = config.getAddress();
         if (address == null || address.isEmpty()) {
             address = NetUtils.LOCALHOST + ":0";
@@ -238,15 +232,13 @@ final class PeerDirectory implements Closeable {
         defaults.put(UrlParam.Transport.PROTOCOL.getName(), protocol);
 
         List<URL> urls = UrlUtils.parseURLs(address, defaults);
-        List<URL> result = new ArrayList<>();
-        if (urls != null) {
-            for (URL url : urls) {
-                // Protocol now lives in the URL structure, not in the parameters.
-                url.removeParameter(UrlParam.Transport.PROTOCOL.getName());
-                result.add(url);
-            }
+        if (urls == null || urls.isEmpty() || urls.get(0) == null) {
+            return null;
         }
-        return result;
+        // Protocol now lives in the URL structure, not in the parameters.
+        URL url = urls.get(0);
+        url.removeParameter(UrlParam.Transport.PROTOCOL.getName());
+        return url;
     }
 
     private Registry getRegistry(URL url) {
