@@ -74,20 +74,33 @@ class AdaptiveLoadBalanceTest {
         assertEquals(200, idleHits, "with two candidates, P2C must always pick the less loaded reference");
     }
 
+    /**
+     * The failover retry path: with the busier references excluded, every
+     * attempt must land on the least loaded one still eligible.
+     */
     @Test
-    void selectCandidatesShouldOrderByEstimatedLoad() {
-        List<Reference<String>> refs = new ArrayList<>();
-        refs.add(new TestReference("high", 30));
-        refs.add(new TestReference("low", 10));
-        refs.add(new TestReference("mid", 20));
-        lb.onRefresh(refs);
+    void selectWithExcludedShouldPreferTheLeastLoadedRemainingReference() {
+        TestReference high = new TestReference("high", 30);
+        TestReference mid = new TestReference("mid", 20);
+        TestReference low = new TestReference("low", 10);
+        lb.onRefresh(new ArrayList<>(List.of(high, mid, low)));
 
-        List<Reference<String>> candidates = lb.selectCandidates(request);
-        assertEquals(3, candidates.size());
-        assertEquals("low", ((TestReference) candidates.get(0)).getName(),
-                "candidates should be ordered by estimated load ascending, less loaded first for retry");
-        assertEquals("mid", ((TestReference) candidates.get(1)).getName());
-        assertEquals("high", ((TestReference) candidates.get(2)).getName());
+        assertEquals("high", ((TestReference) lb.select(request, Set.of(low, mid))).getName(),
+                "excluding two of three leaves the only eligible reference");
+        assertEquals("mid", ((TestReference) lb.select(request, Set.of(high, low))).getName());
+        // P2C on the remaining pair still steers to the less loaded one
+        for (int i = 0; i < 50; i++) {
+            assertEquals("low", ((TestReference) lb.select(request, Set.of(high))).getName());
+        }
+        // excluding everything falls back to the full list; P2C never returns
+        // the heaviest reference (it always loses its comparison), so the two
+        // lighter ones are what the fallback should cover
+        Set<String> fallback = new HashSet<>();
+        for (int i = 0; i < 200; i++) {
+            fallback.add(((TestReference) lb.select(request, Set.of(high, mid, low))).getName());
+        }
+        assertEquals(Set.of("mid", "low"), fallback,
+                "a fully excluded list must fall back to the full list");
     }
 
     @Test

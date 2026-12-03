@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -34,18 +35,31 @@ class RouterAwareLoadBalanceTest {
         }
     }
 
+    /**
+     * Exclusion must apply after routing, and its fallback must stay inside
+     * the routed list — a tagged caller never leaks onto non-matching tags,
+     * even when every routed reference has already been tried.
+     */
     @Test
-    void selectCandidatesShouldOnlyContainRoutedReferences() {
+    void selectWithExcludedShouldStayWithinRoutedReferences() {
         RandomLoadBalance<String> lb = new RandomLoadBalance<>();
         lb.addRouter(new TagRouter<>());
-        lb.onRefresh(createTaggedRefs());
+        List<Reference<String>> refs = createTaggedRefs();
+        lb.onRefresh(refs);
+        Reference<String> gray = refs.stream()
+                .filter(r -> "gray".equals(((TestReference) r).getName()))
+                .findFirst().orElseThrow();
 
         Request taggedRequest = mockRequest("gray");
-        List<Reference<String>> candidates = lb.selectCandidates(taggedRequest);
-        assertFalse(candidates.isEmpty());
-        for (Reference<String> candidate : candidates) {
-            assertEquals("gray", ((TestReference) candidate).getName(),
-                    "candidates can only contain references with the matching tag");
+        // excluding the only routed candidate falls back to the routed list
+        for (int i = 0; i < 50; i++) {
+            assertSame(gray, lb.select(taggedRequest, Set.of(gray)));
+        }
+        // excluding it together with the non-matching refs must not widen the pool
+        List<Reference<String>> stableRefs = refs.stream()
+                .filter(r -> r != gray).toList();
+        for (int i = 0; i < 50; i++) {
+            assertSame(gray, lb.select(taggedRequest, Set.of(gray, stableRefs.get(0))));
         }
     }
 

@@ -4,7 +4,6 @@ import org.hongxi.jaws.common.extension.Extension;
 import org.hongxi.jaws.rpc.Reference;
 import org.hongxi.jaws.rpc.Request;
 
-import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.ThreadLocalRandom;
 
@@ -54,21 +53,6 @@ public class AdaptiveLoadBalance<T> extends AbstractLoadBalance<T> {
             pos2++;
         }
         return chooseLessLoaded(available.get(pos1), available.get(pos2));
-    }
-
-    @Override
-    protected void doSelectCandidates(List<Reference<T>> references, Request request,
-                                       List<Reference<T>> candidates) {
-        resetWindowIfNeeded();
-
-        // order by estimated load so that failover tries the least loaded first
-        List<Reference<T>> available = references.stream()
-                .filter(Reference::isAvailable)
-                .sorted(Comparator.comparingLong(ref -> getEstimator(ref).estimateLoad()))
-                .toList();
-        for (int i = 0; i < available.size() && candidates.size() < MAX_REFERENCE_COUNT; i++) {
-            candidates.add(available.get(i));
-        }
     }
 
     private Reference<T> chooseLessLoaded(Reference<T> first, Reference<T> second) {

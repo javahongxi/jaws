@@ -5,7 +5,6 @@ import org.hongxi.jaws.rpc.Reference;
 import org.hongxi.jaws.rpc.Request;
 
 import java.util.Arrays;
-import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -56,30 +55,16 @@ public class ConsistentHashLoadBalance<T> extends AbstractLoadBalance<T> {
 
     @Override
     protected Reference<T> doSelect(List<Reference<T>> references, Request request) {
-        return nextMatch(getHash(request), references, null);
-    }
-
-    @Override
-    protected void doSelectCandidates(List<Reference<T>> references, Request request,
-                                        List<Reference<T>> candidates) {
-        Map<Reference<T>, Boolean> seen = new IdentityHashMap<>();
-        int hash = getHash(request);
-        while (candidates.size() < MAX_REFERENCE_COUNT) {
-            Reference<T> ref = nextMatch(hash, references, seen);
-            if (ref == null) {
-                break;
-            }
-            candidates.add(ref);
-            seen.put(ref, Boolean.TRUE);
-        }
+        return nextMatch(getHash(request), references);
     }
 
     /**
      * Walk the ring clockwise from {@code hash} and return the first reference
-     * that is available, belongs to the router-filtered list, and has not been
-     * excluded; {@code null} when the walk comes full circle without a match.
+     * that is available and belongs to the router-filtered list; {@code null}
+     * when the walk comes full circle without a match. Excluded references
+     * never reach here — the base class already dropped them from the list.
      */
-    private Reference<T> nextMatch(int hash, List<Reference<T>> references, Map<Reference<T>, ?> exclude) {
+    private Reference<T> nextMatch(int hash, List<Reference<T>> references) {
         TreeMap<Integer, Reference<T>> currentRing = this.ring;
         if (currentRing.isEmpty()) {
             return null;
@@ -91,7 +76,7 @@ public class ConsistentHashLoadBalance<T> extends AbstractLoadBalance<T> {
         Integer start = entry.getKey();
         while (true) {
             Reference<T> ref = entry.getValue();
-            if (ref.isAvailable() && references.contains(ref) && (exclude == null || !exclude.containsKey(ref))) {
+            if (ref.isAvailable() && references.contains(ref)) {
                 return ref;
             }
             entry = currentRing.higherEntry(entry.getKey());

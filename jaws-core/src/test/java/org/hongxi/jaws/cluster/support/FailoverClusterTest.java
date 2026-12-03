@@ -13,8 +13,10 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -145,9 +147,20 @@ class FailoverClusterTest {
         }
 
         @Override public void onRefresh(List<Reference<String>> references) {}
-        @Override public Reference<String> select(Request request) { return refs.get(0); }
-        @Override public List<Reference<String>> selectCandidates(Request request) {
-            return new ArrayList<>(refs);
+        @Override public Reference<String> select(Request request, Set<Reference<String>> excluded) {
+            // mirrors AbstractLoadBalance semantics: drop the excluded refs in
+            // list order, fall back to the full list when all are excluded
+            // (the old failover candidate cycling)
+            List<Reference<String>> remaining = new ArrayList<>(refs);
+            remaining.removeAll(excluded);
+            List<Reference<String>> pool = remaining.isEmpty() ? refs : remaining;
+            if (pool.isEmpty()) {
+                throw new JawsServiceException("no references");
+            }
+            return pool.get(0);
+        }
+        @Override public Reference<String> select(Request request) {
+            return select(request, new HashSet<>());
         }
     }
 
@@ -357,6 +370,35 @@ class FailoverClusterTest {
         cluster.call(request);
 
         assertEquals(url, org.hongxi.jaws.rpc.RpcContext.getContext().getServerUrl());
+    }
+
+    /**
+     * The regression this rework exists for: retries must re-run the load
+     * balance with the tried references excluded, not walk a candidate list
+     * snapshotted before the first call.
+     */
+    @Test
+    void eachRetryShouldReSelectWithTriedReferencesExcluded() {
+        URL url = urlWithRetries(2);
+        StubReference ref1 = new StubReference(url).thenThrow(new RuntimeException("fail-1"));
+        StubReference ref2 = new StubReference(url).thenThrow(new RuntimeException("fail-2"));
+        StubReference ref3 = new StubReference(url).thenReturn(new StubResponse("third-time"));
+        List<Set<Reference<String>>> seenExcluded = new ArrayList<>();
+        LoadBalance<String> lb = new StubLoadBalance(ref1, ref2, ref3) {
+            @Override public Reference<String> select(Request request, Set<Reference<String>> excluded) {
+                seenExcluded.add(new HashSet<>(excluded));
+                return super.select(request, excluded);
+            }
+        };
+        FailoverCluster<String> cluster = newCluster(url, lb);
+
+        Response result = cluster.call(new StubRequest());
+
+        assertEquals("third-time", result.getValue());
+        assertEquals(3, seenExcluded.size());
+        assertTrue(seenExcluded.get(0).isEmpty(), "first attempt excludes nothing");
+        assertEquals(Set.of(ref1), seenExcluded.get(1));
+        assertEquals(Set.of(ref1, ref2), seenExcluded.get(2));
     }
 
     /* ==================== callAsync tests ==================== */

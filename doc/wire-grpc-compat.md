@@ -174,7 +174,7 @@ wire 有两副面孔。**管线模式**走 core 的配置与协议链（`Service
 2. **group** — jaws 默认 `default_rpc`，grpc-go 侧默认 `DEFAULT_GROUP`，要 `ref.setGroup("DEFAULT_GROUP")` 显式对上。
 3. **出站 `:path`** — 服务段取 `interfaceClass.getName()`、方法段取 `method.getName()`，全程无转换、也没有任何注解或配置能覆盖。所以样例里那个 Java 接口**必须**叫 `sweet.example.v1.Greeter`，方法必须是大写入头的 `Greet` / `GreetStream` / `GreetAll` / `GreetChat`；把它改成 `org.hongxi...` 那样"顺手"的名字，四个方法会全部变成 `UNIMPLEMENTED`。包名在 Java 侧合法但不合习惯，这是为命中 grpc-go 付的代价。
 
-另外两条实测值得单记，因为它们证明互通不止于"调用返回了"。**优雅下线**：Go 服务端 `SIGTERM` 后先注销再 drain，jaws 消费端在订阅回调里看到 `instanceCount` 从 1 走到 0；等待期后那一发失败在**发出请求之前**——`AbstractLoadBalance#selectCandidates`（`cluster/loadbalance/AbstractLoadBalance.java:88-109`）先按路由过滤出 reference、再按 `isAvailable()` 筛候选，筛完为空就抛，所以错误里的 `references_size=1` 是列表长度不是候选数，这条也不是 gRPC 状态码。**状态码跨语言**：Go 侧 `status.Error(codes.InvalidArgument, "name is required")` 以 gRPC 状态原样回到 Java，但两种形态落点不同——一元经 `FailoverCluster`、状态在 cause 链里；服务端流的顶层异常本身就是 `StatusException`，且 `after 0 frames` 就断了。
+另外两条实测值得单记，因为它们证明互通不止于"调用返回了"。**优雅下线**：Go 服务端 `SIGTERM` 后先注销再 drain，jaws 消费端在订阅回调里看到 `instanceCount` 从 1 走到 0；等待期后那一发失败在**发出请求之前**——当时的 `AbstractLoadBalance#selectCandidates`（现已重构为 `AbstractLoadBalance#select(request, excluded)`，同一位置：先按路由过滤出 reference、再按 `isAvailable()` 筛候选，筛完为空就抛）所以错误里的 `references_size=1` 是列表长度不是候选数，这条也不是 gRPC 状态码。**状态码跨语言**：Go 侧 `status.Error(codes.InvalidArgument, "name is required")` 以 gRPC 状态原样回到 Java，但两种形态落点不同——一元经 `FailoverCluster`、状态在 cause 链里；服务端流的顶层异常本身就是 `StatusException`，且 `after 0 frames` 就断了。
 
 不在这一路里的：反向（grpc-go 调 jaws 注册的服务）要 sweet 侧解释 Java 那套 `protocol`/`path` 哨兵元数据，属另一件事；`run-sample.sh` 也还没接这个样例，跑法是它 README 里那串 `java -cp`。
 

@@ -4,7 +4,6 @@ import org.hongxi.jaws.cluster.LoadBalance;
 import org.hongxi.jaws.cluster.Router;
 import org.hongxi.jaws.cluster.router.RouterChain;
 import org.hongxi.jaws.common.UrlParam;
-import org.hongxi.jaws.common.util.RpcUtils;
 import org.hongxi.jaws.exception.JawsServiceException;
 import org.hongxi.jaws.rpc.Reference;
 import org.hongxi.jaws.rpc.Request;
@@ -14,6 +13,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -22,8 +22,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * Base implementation of {@link LoadBalance} providing common reference
  * management, router-chain filtering, and warm-up weight calculation.
  * <p>
- * {@link #select} and {@link #selectCandidates} first shrink the candidate
- * references through the configured {@link RouterChain}, then delegate to
+ * {@link #select} first shrinks the candidate references through the
+ * configured {@link RouterChain}, then drops the excluded ones (falling back
+ * to the routed list when that empties it), and finally delegates to
  * {@link #doSelect} with the filtered list when more than one reference
  * survives.
  * Subclasses define the concrete strategy (random, round robin,
@@ -63,12 +64,32 @@ public abstract class AbstractLoadBalance<T> implements LoadBalance<T> {
 
     @Override
     public Reference<T> select(Request request) {
+        return select(request, Collections.emptySet());
+    }
+
+    @Override
+    public Reference<T> select(Request request, Set<Reference<T>> excluded) {
         List<Reference<T>> references = applyRouter(this.references, request);
         if (references == null || references.isEmpty()) {
             throw new JawsServiceException(this.getClass().getSimpleName() +
                     " No available references for call request:" + request);
         }
-    
+        // a retry caller passes the references it has already burned; when all
+        // of them are excluded, the full list becomes eligible again instead of
+        // stalling — repeating an attempt is the only option a single-provider
+        // service has left
+        if (!excluded.isEmpty()) {
+            List<Reference<T>> remaining = new ArrayList<>(references.size());
+            for (Reference<T> ref : references) {
+                if (!excluded.contains(ref)) {
+                    remaining.add(ref);
+                }
+            }
+            if (!remaining.isEmpty()) {
+                references = remaining;
+            }
+        }
+
         if (references.size() == 1) {
             Reference<T> ref = references.get(0);
             if (ref.isAvailable()) {
@@ -84,50 +105,15 @@ public abstract class AbstractLoadBalance<T> implements LoadBalance<T> {
                 " No available references for call request:" + request);
     }
 
-    @Override
-    public List<Reference<T>> selectCandidates(Request request) {
-        List<Reference<T>> references = applyRouter(this.references, request);
-        if (references == null || references.isEmpty()) {
-            throw new JawsServiceException(this.getClass().getSimpleName() +
-                    " No available references for call : references_size= 0 "
-                    + RpcUtils.toString(request));
-        }
-
-        List<Reference<T>> candidates = new ArrayList<>();
-        if (references.size() == 1) {
-            Reference<T> ref = references.get(0);
-            if (ref.isAvailable()) {
-                candidates.add(ref);
-            }
-        } else {
-            doSelectCandidates(references, request, candidates);
-        }
-        if (candidates.isEmpty()) {
-            throw new JawsServiceException(this.getClass().getSimpleName() +
-                    " No available references for call : references_size="
-                    + references.size() + " " + RpcUtils.toString(request));
-        }
-        return candidates;
-    }
-
     /**
-     * Select one reference from the router-filtered list.
+     * Select one reference from the router-filtered list, which may still
+     * contain excluded references — the retry fallback path relies on that.
      *
      * @param references references surviving the router chain, never empty
      * @param request    the invocation to be routed
      * @return the selected available reference, or {@code null} if none is available
      */
     protected abstract Reference<T> doSelect(List<Reference<T>> references, Request request);
-
-    /**
-     * Fill candidates from the router-filtered list in priority order.
-     *
-     * @param references references surviving the router chain, size &gt; 1
-     * @param request    the invocation to be routed
-     * @param candidates collector of available candidates, most preferred first
-     */
-    protected abstract void doSelectCandidates(List<Reference<T>> references, Request request,
-                                               List<Reference<T>> candidates);
 
     /**
      * Add a single router to the chain.

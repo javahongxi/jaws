@@ -104,17 +104,4 @@ public class RandomLoadBalance<T> extends AbstractLoadBalance<T> {
         }
         return null;
     }
-
-    @Override
-    protected void doSelectCandidates(List<Reference<T>> references, Request request,
-                                        List<Reference<T>> candidates) {
-        int idx = (int) (ThreadLocalRandom.current().nextDouble() * references.size());
-        for (int i = 0, count = 0; i < references.size() && count < MAX_REFERENCE_COUNT; i++) {
-            Reference<T> reference = references.get((i + idx) % references.size());
-            if (reference.isAvailable()) {
-                candidates.add(reference);
-                count++;
-            }
-        }
-    }
 }

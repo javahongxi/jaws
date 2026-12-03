@@ -71,30 +71,6 @@ public class LeastActiveLoadBalance<T> extends AbstractLoadBalance<T> {
         return reference;
     }
 
-    @Override
-    protected void doSelectCandidates(List<Reference<T>> references, Request request,
-                                        List<Reference<T>> candidates) {
-        int referenceSize = references.size();
-        int startIndex = ThreadLocalRandom.current().nextInt(referenceSize);
-        int currentCursor = 0;
-        int currentAvailableCursor = 0;
-
-        while (currentAvailableCursor < MAX_REFERENCE_COUNT && currentCursor < referenceSize) {
-            Reference<T> temp = references.get((startIndex + currentCursor) % referenceSize);
-            currentCursor++;
-
-            if (!temp.isAvailable()) {
-                continue;
-            }
-
-            currentAvailableCursor++;
-
-            candidates.add(temp);
-        }
-
-        candidates.sort(new LeastActiveComparator<>(this));
-    }
-
     private int compare(Reference<T> ref1, int weight1, Reference<T> ref2, int weight2) {
         // effective load = activeCount * (maxWeight / weight)
         // lower effective load is better

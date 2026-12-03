@@ -20,11 +20,20 @@ import org.hongxi.jaws.rpc.URL;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 
 /**
  * Failover cluster: retries on failure by selecting a different reference.
+ * <p>
+ * Every attempt, first or retry, goes through the load balance with the
+ * already-tried references excluded, so the strategy decides each hop against
+ * the freshest view — rather than picking from a candidate list snapshotted
+ * before the first call. A snapshot would freeze the route (idle providers
+ * tie at the head of a load-sorted list and every call sticks to it) and go
+ * stale exactly when a timeout has proven the snapshot wrong.
  * <p>
  * The number of retries is resolved with dynamic configuration priority:
  * method-level dynamic &gt; service-level dynamic &gt; global dynamic &gt; URL config.
@@ -53,24 +62,19 @@ public class FailoverCluster<T> extends AbstractCluster<T> {
     }
 
     private Response doCall(Request request) {
-        List<Reference<T>> references = selectReferences(request);
-        if (references.isEmpty()) {
-            throw new JawsServiceException(
-                    String.format("FailoverCluster No references for request:%s, loadBalance:%s",
-                            request, loadBalance));
-        }
-        URL refUrl = references.get(0).getUrl();
         // Resolve retries with dynamic configuration priority:
         // method-level dynamic > service-level dynamic > global dynamic > URL config
-        int urlRetries = refUrl.getMethodParameter(request.getMethodName(), request.getParamDesc(),
+        int urlRetries = url.getMethodParameter(request.getMethodName(), request.getParamDesc(),
                 UrlParam.Cluster.RETRIES.getName(), UrlParam.Cluster.RETRIES.intValue());
         int tryCount = resolveRetries(request, urlRetries);
         if (tryCount < 0) {
             tryCount = 0;
         }
 
+        Set<Reference<T>> tried = new HashSet<>();
         for (int i = 0; i <= tryCount; i++) {
-            Reference<T> refer = references.get(i % references.size());
+            Reference<T> refer = loadBalance.select(request, tried);
+            tried.add(refer);
             try {
                 ((DefaultRequest) request).setRetries(i);
                 RpcContext.getContext().setServerUrl(refer.getUrl());
@@ -123,10 +127,6 @@ public class FailoverCluster<T> extends AbstractCluster<T> {
                 DynamicConfigurationKeys.GLOBAL_RETRIES);
     }
 
-    private List<Reference<T>> selectReferences(Request request) {
-        return loadBalance.selectCandidates(request);
-    }
-
     private Response handleException(Request request, Exception e) {
         if (ExceptionUtils.isBizException(e)) {
             throw (RuntimeException) e;
@@ -148,28 +148,29 @@ public class FailoverCluster<T> extends AbstractCluster<T> {
                     JawsErrorCode.SERVICE_NOT_FOUND, false));
         }
 
-        List<Reference<T>> references = selectReferences(request);
-        if (references.isEmpty()) {
-            return CompletableFuture.completedFuture(RpcUtils.buildErrorResponse(request,
-                    new JawsServiceException(String.format(
-                            "FailoverCluster No references for request:%s, loadBalance:%s",
-                            request, loadBalance))));
-        }
-
-        URL refUrl = references.get(0).getUrl();
-        int urlRetries = refUrl.getMethodParameter(request.getMethodName(), request.getParamDesc(),
+        // resolve retries from the consumer URL (the reference urls carry the
+        // same interface-level config; the cluster url is the stable source)
+        int urlRetries = url.getMethodParameter(request.getMethodName(), request.getParamDesc(),
                 UrlParam.Cluster.RETRIES.getName(), UrlParam.Cluster.RETRIES.intValue());
         int tryCount = resolveRetries(request, urlRetries);
         if (tryCount < 0) {
             tryCount = 0;
         }
 
-        return doCallAsync(request, references, tryCount, 0);
+        return doCallAsync(request, new HashSet<>(), tryCount, 0);
     }
 
-    private CompletableFuture<Response> doCallAsync(Request request, List<Reference<T>> references,
+    private CompletableFuture<Response> doCallAsync(Request request, Set<Reference<T>> tried,
                                                      int maxRetries, int attempt) {
-        Reference<T> refer = references.get(attempt % references.size());
+        Reference<T> refer;
+        try {
+            refer = loadBalance.select(request, tried);
+        } catch (Exception e) {
+            // selection failures complete the future with an error response, the
+            // same shape the transport failures below take
+            return CompletableFuture.completedFuture(RpcUtils.buildErrorResponse(request, e));
+        }
+        tried.add(refer);
         ((DefaultRequest) request).setRetries(attempt);
         RpcContext.getContext().setServerUrl(refer.getUrl());
 
@@ -193,7 +194,7 @@ public class FailoverCluster<T> extends AbstractCluster<T> {
                 return CompletableFuture.completedFuture(response);
             }
             log.warn("FailoverCluster callAsync failed, retrying: {}", request, throwable);
-            return doCallAsync(request, references, maxRetries, attempt + 1);
+            return doCallAsync(request, tried, maxRetries, attempt + 1);
         });
     }
 }

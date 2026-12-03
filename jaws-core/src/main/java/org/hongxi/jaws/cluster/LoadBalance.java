@@ -5,15 +5,18 @@ import org.hongxi.jaws.rpc.Reference;
 import org.hongxi.jaws.rpc.Request;
 
 import java.util.List;
+import java.util.Set;
 
 /**
  * Load balance SPI for selecting a provider reference per request.
  * <p>
  * An instance is bound to one consumer service: the registry notify thread
  * pushes the latest address list through {@link #onRefresh}, while business
- * threads call {@link #select} (or {@link #selectCandidates} for retries)
- * on every invocation. Implementations must therefore be thread-safe and
- * treat the refreshed list as a whole replacement rather than mutating it.
+ * threads call {@link #select} on every invocation — a retry-style caller
+ * passes the references it has already tried so that each attempt re-runs
+ * the strategy against the current view. Implementations must therefore be
+ * thread-safe and treat the refreshed list as a whole replacement rather
+ * than mutating it.
  * <p>
  * Created by shenhongxi on 2021/4/23.
  *
@@ -41,12 +44,16 @@ public interface LoadBalance<T> {
     Reference<T> select(Request request);
 
     /**
-     * Select available candidate references in priority order for
-     * retry-style invocation (e.g. failover tries them one by one).
+     * Select a single available reference to serve the request, avoiding the
+     * references already tried by a retry-style caller (e.g. failover picks a
+     * fresh one per attempt). When every candidate is excluded the full list
+     * is eligible again — a retry may repeat a reference rather than stall,
+     * which is the only option left for a single-provider service.
      *
-     * @param request the invocation to be routed
-     * @return non-empty candidate list, most preferred first
+     * @param request  the invocation to be routed
+     * @param excluded references already tried, may be empty
+     * @return the selected reference
      * @throws org.hongxi.jaws.exception.JawsServiceException if no available reference exists
      */
-    List<Reference<T>> selectCandidates(Request request);
+    Reference<T> select(Request request, Set<Reference<T>> excluded);
 }

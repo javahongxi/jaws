@@ -88,22 +88,4 @@ public class LeastLoadLoadBalance<T> extends AbstractLoadBalance<T> {
         }
         return references.get(leastIndexes[ThreadLocalRandom.current().nextInt(leastCount)]);
     }
-
-    @Override
-    protected void doSelectCandidates(List<Reference<T>> references, Request request,
-                                        List<Reference<T>> candidates) {
-        int startIndex = ThreadLocalRandom.current().nextInt(references.size());
-        int currentCursor = 0;
-        int currentAvailableCursor = 0;
-
-        while (currentAvailableCursor < MAX_REFERENCE_COUNT && currentCursor < references.size()) {
-            Reference<T> temp = references.get((startIndex + currentCursor) % references.size());
-            currentCursor++;
-            if (!temp.isAvailable()) {
-                continue;
-            }
-            currentAvailableCursor++;
-            candidates.add(temp);
-        }
-    }
 }

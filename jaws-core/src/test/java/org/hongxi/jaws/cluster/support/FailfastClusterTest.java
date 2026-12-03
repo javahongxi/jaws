@@ -11,6 +11,7 @@ import org.junit.jupiter.api.Test;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -130,10 +131,10 @@ class FailfastClusterTest {
         }
 
         @Override public void onRefresh(List<Reference<String>> references) {}
-        @Override public Reference<String> select(Request request) { return selectedRef; }
-        @Override public List<Reference<String>> selectCandidates(Request request) {
-            return List.of(selectedRef);
+        @Override public Reference<String> select(Request request, Set<Reference<String>> excluded) {
+            return selectedRef;
         }
+        @Override public Reference<String> select(Request request) { return selectedRef; }
     }
 
     /* ==================== test cases ==================== */

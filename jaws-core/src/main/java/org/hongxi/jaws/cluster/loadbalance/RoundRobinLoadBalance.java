@@ -7,7 +7,6 @@ import org.hongxi.jaws.rpc.Request;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * Weighted round-robin load balance using the smooth algorithm
@@ -70,19 +69,6 @@ public class RoundRobinLoadBalance<T> extends AbstractLoadBalance<T> {
             }
             selectedWeight.current -= totalWeight;
             return selected;
-        }
-    }
-
-    @Override
-    protected void doSelectCandidates(List<Reference<T>> references, Request request,
-                                        List<Reference<T>> candidates) {
-        int index = 0x7fffffff & ThreadLocalRandom.current().nextInt();
-        for (int i = 0, count = 0; i < references.size() && count < MAX_REFERENCE_COUNT; i++) {
-            Reference<T> reference = references.get((i + index) % references.size());
-            if (reference.isAvailable()) {
-                candidates.add(reference);
-                count++;
-            }
         }
     }
 
