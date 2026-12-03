@@ -17,7 +17,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * against the in-process registry see each other, another group's members stay
  * out of the listing, an identity never collapses because each member holds a
  * distinct port, withdrawing shrinks the roster, and an instance that published
- * to nothing (or whose leg stopped answering) falls back to sole membership
+ * to nothing (or whose center stopped answering) falls back to sole membership
  * instead of inventing peers. The local registry is used deliberately: it is
  * synchronous, so every assertion is a direct call rather than a wait.
  */
@@ -97,7 +97,7 @@ class PeerDirectoryTest {
     }
 
     @Test
-    void anInstanceWithNoLegReportsOnlyItself() {
+    void anInstanceWithNoRegistryReportsOnlyItself() {
         // No registry configured: membership degrades to the pre-rebalance shape,
         // and the identity socket is never even needed.
         PeerDirectory directory = new PeerDirectory(null, "peer-group-f", "lonely");
@@ -113,7 +113,7 @@ class PeerDirectoryTest {
     void selfStaysOnTheRosterEvenWhenNothingAnswers() {
         PeerDirectory directory = published("peer-group-g", "self-only");
         assertTrue(directory.members().contains("self-only"), "a listing never loses its own reader");
-        // Once the leg is gone the answer stays "just me" rather than empty, so a
+        // Once the published registry is gone the answer stays "just me" rather than empty, so a
         // consumer is never talked out of the queues it is holding.
         directory.close();
         assertEquals(List.of("self-only"), directory.members());

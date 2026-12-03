@@ -49,12 +49,13 @@ import java.util.TreeSet;
  * it. A host that cannot even bind a loopback socket degrades to sole-membership
  * rather than failing the consumer.
  *
- * <p>Publication and unpublishing are best-effort against the one leg: a center
- * that cannot be reached is logged and skipped, because a consumer that only
- * ever sees itself keeps working exactly as it did before membership existed,
- * and the broker's lease table — not this listing — remains the authority on who
- * may pull a queue. {@link #members()} answers with the last good list when the
- * leg fails, since a stale list still agrees across instances while a shrunken
+ * <p>Publication and unpublishing are best-effort against the one center: a
+ * registry that cannot be reached is logged and skipped, because a consumer that
+ * only ever sees itself keeps working exactly as it did before membership
+ * existed, and the broker's lease table — not this listing — remains the
+ * authority on who may pull a queue. {@link #members()} answers with the last
+ * good list when the center fails to answer, since a stale list still agrees
+ * across instances while a shrunken
  * one would make each believe it is alone; {@code consumerId} is always included,
  * so a registry that momentarily drops our own entry cannot talk this instance
  * out of the queues it holds.
@@ -81,14 +82,14 @@ final class PeerDirectory implements Closeable {
     private final String group;
     private final String consumerId;
 
-    /** The one leg this instance published to; absent when none was configured or publishing threw. */
-    private Registry leg;
+    /** The registry this instance published to; absent when none was configured or publishing threw. */
+    private Registry memberRegistry;
 
     /** Held open so the advertised ip:port stays unique to this member. */
     private ServerSocket identitySocket;
     private URL memberUrl;
 
-    /** Last good member list, self included; the fallback while the leg fails to answer. */
+    /** Last good member list, self included; the fallback while the center fails to answer. */
     private volatile List<String> members = List.of();
 
     PeerDirectory(RegistryConfig registryConfig, String group, String consumerId) {
@@ -118,7 +119,7 @@ final class PeerDirectory implements Closeable {
                 try {
                     Registry registry = getRegistry(registryUrl);
                     registry.register(memberUrl);
-                    leg = registry;
+                    memberRegistry = registry;
                 } catch (Throwable e) {
                     log.warn("Failed to publish member of group {} to {}, peers will not see this instance",
                             group, registryUrl, e);
@@ -132,21 +133,21 @@ final class PeerDirectory implements Closeable {
     /**
      * The group's live member ids, sorted and always containing {@code consumerId}.
      *
-     * <p>A clustered center is still one leg: {@code UrlUtils.parseURL} folds the
-     * comma-separated nodes into the first URL's {@code backup} parameter, and the
-     * registry factory connects to all of them. When the leg fails to answer, the
-     * last good list stands (see class doc), and with no leg at all the answer is
-     * just this instance.
+     * <p>A clustered center is still a single registry: {@code UrlUtils.parseURL}
+     * folds the comma-separated nodes into the first URL's {@code backup}
+     * parameter, and the registry factory connects to all of them. When the
+     * center fails to answer, the last good list stands (see class doc), and
+     * with no published registry at all the answer is just this instance.
      */
     List<String> members() {
-        if (leg == null) {
+        if (memberRegistry == null) {
             return List.of(consumerId);
         }
         Set<String> found = new TreeSet<>();
         try {
-            for (URL url : leg.discover(memberUrl)) {
-                // Only this group's entries belong on this roster, even on a leg
-                // whose service key does not carry the group; see class doc.
+            for (URL url : memberRegistry.discover(memberUrl)) {
+                // Only this group's entries belong on this roster, even on a
+                // registry whose service key does not carry the group; see class doc.
                 if (!group.equals(url.getGroup())) {
                     continue;
                 }
@@ -156,7 +157,7 @@ final class PeerDirectory implements Closeable {
                 }
             }
         } catch (Throwable e) {
-            log.warn("Member refresh failed against {}, keeping the last known list", leg.getUrl(), e);
+            log.warn("Member refresh failed against {}, keeping the last known list", memberRegistry.getUrl(), e);
             return members.isEmpty() ? List.of(consumerId) : members;
         }
         // Self is a member by definition: a listing that lost our own entry (a
@@ -169,15 +170,15 @@ final class PeerDirectory implements Closeable {
 
     @Override
     public void close() {
-        if (leg != null && memberUrl != null) {
+        if (memberRegistry != null && memberUrl != null) {
             try {
-                leg.unregister(memberUrl);
+                memberRegistry.unregister(memberUrl);
             } catch (Throwable e) {
                 // A center that is gone has already forgotten the member (ephemeral
                 // entries die with the session); only a reachable one would answer.
-                log.debug("Skipping member unpublish on {}: unreachable", leg.getUrl(), e);
+                log.debug("Skipping member unpublish on {}: unreachable", memberRegistry.getUrl(), e);
             }
-            leg = null;
+            memberRegistry = null;
         }
         if (identitySocket != null) {
             try {
