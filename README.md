@@ -238,6 +238,7 @@ public class MyRunner implements CommandLineRunner {
 | [可观测性](doc/observability.md)                    | Micrometer 指标 + OpenTelemetry 链路追踪              |
 | [jaws-store 存储引擎](doc/store.md)                 | RocketMQ 风格存储内核设计与 jaws 协议高吞吐验证       |
 | [存储内核压测](doc/store-benchmark.md)              | jaws-store 内核极限吞吐约 1.9M msg/s：方法与瓶颈归因  |
+| [消费者 Rebalance](doc/store-rebalance.md)          | 客户端自主 rebalance 设计取舍与 RocketMQ 对照         |
 
 
 &copy; [hongxi.org](http://hongxi.org)
