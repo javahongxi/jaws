@@ -32,7 +32,7 @@ class PeerDirectoryTest {
     }
 
     private static PeerDirectory published(String group, String consumerId) {
-        PeerDirectory directory = new PeerDirectory(List.of(localRegistry()), group, consumerId);
+        PeerDirectory directory = new PeerDirectory(localRegistry(), group, consumerId);
         directory.start();
         return directory;
     }
@@ -100,7 +100,7 @@ class PeerDirectoryTest {
     void anInstanceWithNoLegReportsOnlyItself() {
         // No registry configured: membership degrades to the pre-rebalance shape,
         // and the identity socket is never even needed.
-        PeerDirectory directory = new PeerDirectory(List.of(), "peer-group-f", "lonely");
+        PeerDirectory directory = new PeerDirectory(null, "peer-group-f", "lonely");
         directory.start();
         try {
             assertEquals(List.of("lonely"), directory.members());

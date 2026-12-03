@@ -3,7 +3,6 @@ package org.hongxi.jaws.sample.store;
 import org.hongxi.jaws.store.MessageView;
 import org.hongxi.jaws.store.client.StoreConsumer;
 
-import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -53,7 +52,7 @@ public class StoreConsumerMain {
         String registry = System.getProperty("registry");
         StoreConsumer consumer = registry == null
                 ? new StoreConsumer(directUrl, group)
-                : new StoreConsumer(List.of(StoreSampleRegistry.parse(registry)), group);
+                : new StoreConsumer(StoreSampleRegistry.parse(registry), group);
         String consumerId = System.getProperty("consumerId");
         if (consumerId != null && !consumerId.isEmpty()) {
             consumer.setConsumerId(consumerId);

@@ -40,7 +40,7 @@ public class StoreProducerMain {
         String registry = System.getProperty("registry");
         StoreProducer producer = registry == null
                 ? new StoreProducer(directUrl)
-                : new StoreProducer(List.of(StoreSampleRegistry.parse(registry)), "fastjson2", 3000,
+                : new StoreProducer(StoreSampleRegistry.parse(registry), "fastjson2", 3000,
                         StoreProducer.DEFAULT_MAX_INFLIGHT, System.getProperty("loadBalance"));
         long begin = System.nanoTime();
         switch (mode) {

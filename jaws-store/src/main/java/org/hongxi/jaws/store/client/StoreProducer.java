@@ -34,7 +34,7 @@ import java.util.concurrent.TimeoutException;
  * MQFaultStrategy — cost-amortization knobs discussed in doc/mq stay
  * article-level knowledge, not code here.
  *
- * <p>Multi-master mode: construct with registries instead of a directUrl;
+ * <p>Multi-master mode: construct with a registry center instead of a directUrl;
  * the jaws cluster load-balances puts across all registered brokers. Plain
  * sends promise no cross-broker order; for ordered sends pass
  * loadBalance=consistentHash, which pins one (topic, queueId) to one broker
@@ -74,8 +74,8 @@ public class StoreProducer {
         storeService = referenceConfig.getRef();
     }
 
-    public StoreProducer(List<RegistryConfig> registries) {
-        this(registries, "fastjson2", 3000, DEFAULT_MAX_INFLIGHT, null);
+    public StoreProducer(RegistryConfig registry) {
+        this(registry, "fastjson2", 3000, DEFAULT_MAX_INFLIGHT, null);
     }
 
     /**
@@ -83,12 +83,12 @@ public class StoreProducer {
      * registers; loadBalance may be null (framework default) or e.g.
      * "consistentHash" for ordered sends.
      */
-    public StoreProducer(List<RegistryConfig> registries, String serialization,
+    public StoreProducer(RegistryConfig registry, String serialization,
                          int requestTimeout, int maxInflight, String loadBalance) {
         this.requestTimeout = requestTimeout;
         this.inflight = new Semaphore(maxInflight);
         referenceConfig = baseReference(serialization, requestTimeout);
-        referenceConfig.setRegistries(registries);
+        referenceConfig.setRegistries(List.of(registry));
         referenceConfig.setCheck(false);
         if (loadBalance != null) {
             referenceConfig.setLoadBalance(loadBalance);

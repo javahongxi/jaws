@@ -29,8 +29,8 @@ class StoreConsumerMembershipTest {
 
     @Test
     void aSecondConsumerSeesTheFirstFromItsOwnStart() {
-        StoreConsumer first = new StoreConsumer(List.of(localRegistry()), "roster-group");
-        StoreConsumer second = new StoreConsumer(List.of(localRegistry()), "roster-group");
+        StoreConsumer first = new StoreConsumer(localRegistry(), "roster-group");
+        StoreConsumer second = new StoreConsumer(localRegistry(), "roster-group");
         first.setConsumerId("roster-1");
         second.setConsumerId("roster-2");
         try {
@@ -50,8 +50,8 @@ class StoreConsumerMembershipTest {
 
     @Test
     void twoGroupsKeepSeparateRosters() {
-        StoreConsumer alpha = new StoreConsumer(List.of(localRegistry()), "group-alpha");
-        StoreConsumer beta = new StoreConsumer(List.of(localRegistry()), "group-beta");
+        StoreConsumer alpha = new StoreConsumer(localRegistry(), "group-alpha");
+        StoreConsumer beta = new StoreConsumer(localRegistry(), "group-beta");
         alpha.setConsumerId("alpha-1");
         beta.setConsumerId("beta-1");
         try {

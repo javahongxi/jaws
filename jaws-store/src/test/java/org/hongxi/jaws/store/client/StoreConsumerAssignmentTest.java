@@ -100,7 +100,7 @@ class StoreConsumerAssignmentTest {
 
     /** A broker that registers itself, so registry-mode consumers can find it. */
     private StoreBroker registeredBroker(String name) throws IOException {
-        StoreBroker broker = new StoreBroker(config(name), freePort(), "fastjson2", List.of(localRegistry()));
+        StoreBroker broker = new StoreBroker(config(name), freePort(), "fastjson2", localRegistry());
         broker.start();
         return broker;
     }
@@ -177,7 +177,7 @@ class StoreConsumerAssignmentTest {
         ReferenceConfig<StoreService> ref = storeReference("127.0.0.1:" + broker.getPort());
         StoreService service = ref.getRef();
         StoreProducer producer = new StoreProducer("127.0.0.1:" + broker.getPort());
-        StoreConsumer consumer = new StoreConsumer(List.of(localRegistry()), group);
+        StoreConsumer consumer = new StoreConsumer(localRegistry(), group);
         consumer.setConsumerId("claimer");
         Map<Integer, Set<String>> received = new ConcurrentHashMap<>();
         Set<String> groupSeen = ConcurrentHashMap.newKeySet();
@@ -261,8 +261,8 @@ class StoreConsumerAssignmentTest {
         ReferenceConfig<StoreService> ref = storeReference("127.0.0.1:" + broker.getPort());
         StoreService service = ref.getRef();
         StoreProducer producer = new StoreProducer("127.0.0.1:" + broker.getPort());
-        StoreConsumer holder = new StoreConsumer(List.of(localRegistry()), group);
-        StoreConsumer joiner = new StoreConsumer(List.of(localRegistry()), group);
+        StoreConsumer holder = new StoreConsumer(localRegistry(), group);
+        StoreConsumer joiner = new StoreConsumer(localRegistry(), group);
         holder.setConsumerId("peer-1");
         joiner.setConsumerId("peer-2");
         Map<Integer, Set<String>> holderGot = new ConcurrentHashMap<>();
@@ -459,7 +459,7 @@ class StoreConsumerAssignmentTest {
 
     /** A registry-mode member of the group, named so the split is predictable and leased short. */
     private StoreConsumer member(String consumerId, String group) {
-        StoreConsumer consumer = new StoreConsumer(List.of(localRegistry()), group);
+        StoreConsumer consumer = new StoreConsumer(localRegistry(), group);
         consumer.setConsumerId(consumerId);
         consumer.setConsumerLeaseMillis(CONSUMER_LEASE_MILLIS);
         return consumer;

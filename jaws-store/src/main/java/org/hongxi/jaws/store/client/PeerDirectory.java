@@ -78,7 +78,7 @@ final class PeerDirectory implements Closeable {
     /** Application name reported for consumer members, distinct from any provider's. */
     private static final String APPLICATION = "jaws-store-consumer";
 
-    private final List<RegistryConfig> registries;
+    private final RegistryConfig registry;
     private final String group;
     private final String consumerId;
 
@@ -92,14 +92,14 @@ final class PeerDirectory implements Closeable {
     /** Last good member list, self included; the fallback while no leg answers. */
     private volatile List<String> members = List.of();
 
-    PeerDirectory(List<RegistryConfig> registries, String group, String consumerId) {
-        this.registries = registries;
+    PeerDirectory(RegistryConfig registry, String group, String consumerId) {
+        this.registry = registry;
         this.group = group;
         this.consumerId = consumerId;
     }
 
     /**
-     * Bind the identity port and publish this member to every configured registry.
+     * Bind the identity port and publish this member to the registry center.
      * Never throws: an instance that cannot publish still consumes as the group's
      * only member, which is the pre-rebalance behaviour, not a failure.
      */
@@ -113,12 +113,12 @@ final class PeerDirectory implements Closeable {
             return;
         }
         memberUrl = buildMemberUrl(port);
-        for (RegistryConfig config : registries) {
-            for (URL registryUrl : registryUrls(config)) {
+        if (registry != null) {
+            for (URL registryUrl : registryUrls(registry)) {
                 try {
-                    Registry registry = getRegistry(registryUrl);
-                    registry.register(memberUrl);
-                    legs.add(registry);
+                    Registry leg = getRegistry(registryUrl);
+                    leg.register(memberUrl);
+                    legs.add(leg);
                 } catch (Throwable e) {
                     log.warn("Failed to publish member of group {} to {}, peers will not see this instance",
                             group, registryUrl, e);
@@ -132,9 +132,9 @@ final class PeerDirectory implements Closeable {
     /**
      * The group's live member ids, sorted and always containing {@code consumerId}.
      *
-     * <p>Any leg answering is enough to refresh: with several registries configured
-     * the union is the safest reading, since a peer registered on one of them is
-     * real even while the other is down. When no leg answers, the last good list
+     * <p>Any leg answering is enough to refresh: one center's address may name
+     * several URLs (a clustered registry), and a peer seen on one of them is real
+     * even while another is down. When no leg answers, the last good list
      * stands (see class doc), and with no legs at all the answer is just this
      * instance.
      */
@@ -144,9 +144,9 @@ final class PeerDirectory implements Closeable {
         }
         Set<String> found = new TreeSet<>();
         boolean anyLegAnswered = false;
-        for (Registry registry : legs) {
+        for (Registry leg : legs) {
             try {
-                for (URL url : registry.discover(memberUrl)) {
+                for (URL url : leg.discover(memberUrl)) {
                     // Only this group's entries belong on this roster, even on a leg
                     // whose service key does not carry the group; see class doc.
                     if (!group.equals(url.getGroup())) {
@@ -159,7 +159,7 @@ final class PeerDirectory implements Closeable {
                 }
                 anyLegAnswered = true;
             } catch (Throwable e) {
-                log.warn("Member refresh failed against {}, keeping the last known list", registry.getUrl(), e);
+                log.warn("Member refresh failed against {}, keeping the last known list", leg.getUrl(), e);
             }
         }
         if (!anyLegAnswered) {
@@ -176,13 +176,13 @@ final class PeerDirectory implements Closeable {
     @Override
     public void close() {
         if (memberUrl != null) {
-            for (Registry registry : legs) {
+            for (Registry leg : legs) {
                 try {
-                    registry.unregister(memberUrl);
+                    leg.unregister(memberUrl);
                 } catch (Throwable e) {
                     // A leg that is gone has already forgotten the member (ephemeral
                     // entries die with the session); only a reachable one would answer.
-                    log.debug("Skipping member unpublish on {}: unreachable", registry.getUrl(), e);
+                    log.debug("Skipping member unpublish on {}: unreachable", leg.getUrl(), e);
                 }
             }
             legs.clear();

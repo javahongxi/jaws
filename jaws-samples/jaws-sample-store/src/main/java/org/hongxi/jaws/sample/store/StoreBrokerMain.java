@@ -3,8 +3,6 @@ package org.hongxi.jaws.sample.store;
 import org.hongxi.jaws.store.StoreBroker;
 import org.hongxi.jaws.store.StoreConfig;
 
-import java.util.List;
-
 /**
  * Store broker demo: the RocketMQ-style storage engine exposed over the
  * jaws protocol. Direct-connect by default; set -Dregistry to join a
@@ -36,7 +34,7 @@ public class StoreBrokerMain {
         String registry = System.getProperty("registry");
         StoreBroker broker = registry == null
                 ? new StoreBroker(config, port)
-                : new StoreBroker(config, port, "fastjson2", List.of(StoreSampleRegistry.parse(registry)));
+                : new StoreBroker(config, port, "fastjson2", StoreSampleRegistry.parse(registry));
         broker.start();
         Runtime.getRuntime().addShutdownHook(new Thread(broker::shutdown, "StoreBrokerShutdown"));
         System.out.println("StoreBroker '" + config.getBrokerName() + "' listening on port " + port

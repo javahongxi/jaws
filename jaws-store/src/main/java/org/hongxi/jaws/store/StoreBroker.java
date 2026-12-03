@@ -64,8 +64,8 @@ public class StoreBroker {
         this(storeConfig, port, serialization, null);
     }
 
-    /** Registry mode: export and register to every given registry. */
-    public StoreBroker(StoreConfig storeConfig, int port, String serialization, List<RegistryConfig> registries) {
+    /** Registry mode: export and register to the given registry center. */
+    public StoreBroker(StoreConfig storeConfig, int port, String serialization, RegistryConfig registry) {
         this.messageStore = new MessageStore(storeConfig);
         this.offsetStore = new ConsumerOffsetStore(storeConfig);
         this.leaseStore = new ConsumerLeaseStore(storeConfig);
@@ -111,8 +111,8 @@ public class StoreBroker {
         serviceConfig.setGroup(GROUP);
         serviceConfig.setVersion(VERSION);
         serviceConfig.setProtocol(protocolConfig);
-        if (registries != null && !registries.isEmpty()) {
-            serviceConfig.setRegistries(registries);
+        if (registry != null) {
+            serviceConfig.setRegistries(List.of(registry));
         }
     }
 
