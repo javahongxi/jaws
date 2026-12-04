@@ -13,17 +13,17 @@ import java.util.concurrent.CompletableFuture;
  * group's consumption progress, one reports a queue's tail. Each is a map lookup
  * or an atomic read, answered inline without parking a worker.
  *
- * <p>The three lease methods make Exclusive consumption a server-side invariant:
- * a consumer claims the queue's lease before it can act on it, renews it on a
- * cadence to keep it alive, and releases it on a clean shutdown or when a
- * reconcile pass moves the queue to another instance. A pull and an offset commit
- * both carry the caller's identity and are refused unless it holds that queue's
- * live lease, so exclusivity is per queue rather than per group: a second consumer
- * of the group is refused the queues its peers were assigned and may still take the
- * rest, which is what lets a group split its queues across instances with no
- * coordinator behind it. Whatever two instances believe about who should own a
- * queue, at most one of them can win the claim, and a disconnected former holder
- * can never advance the group from an in-flight batch after a handover.
+ * <p>The three lease methods back ordered consumption only. A queue's exclusivity
+ * is not a blanket server-side invariant: concurrent consumption runs the way
+ * RocketMQ's CLUSTERING model does — clients divide queues by a coordinator-free
+ * rebalance, and a diverging view during a convergence window costs a duplicate
+ * read rather than a refusal. An ordered consumer instead claims the queue's lease
+ * before it acts, renews it on a cadence, and releases it on a clean handover, and
+ * passes {@code exclusive=true} on its pulls and commits so the broker refuses
+ * anyone but the live holder; that fence is what keeps one ordered reader per
+ * queue and stops a partitioned former holder from advancing the group after a
+ * handover. Exclusivity is therefore per queue and per mode, never a count of
+ * instances per group.
  *
  * <p>Client-side send semantics (sync/async/oneway) are layered on top by
  * StoreProducer; the wire contract stays uniformly async.
@@ -46,12 +46,16 @@ public interface StoreService {
      * request is held for up to suspendTimeoutMillis (long polling);
      * 0 disables suspension and returns immediately.
      *
-     * <p>Fenced by the lease: {@code group}+{@code consumerId} must hold this
-     * queue's live lease or the answer is {@link PullStatus#NOT_LEASED} — the
-     * caller either never attached or has been superseded.
+     * <p>When {@code exclusive} is set the call is fenced by the lease:
+     * {@code group}+{@code consumerId} must hold this queue's live lease or the
+     * answer is {@link PullStatus#NOT_LEASED} — the caller either never attached or
+     * has been superseded. When {@code exclusive} is clear the fence is skipped
+     * entirely, so a concurrent consumer of the same queue is served regardless of
+     * who (if anyone) holds the lease — at-least-once, the way RocketMQ's
+     * concurrent consumption is served.
      */
     CompletableFuture<PullResult> pullAsync(String group, String consumerId, String topic, int queueId,
-                                           long offset, int maxCount, long suspendTimeoutMillis);
+                                           long offset, int maxCount, long suspendTimeoutMillis, boolean exclusive);
 
     /**
      * Take the queue's exclusive lease for this consumer. Granted when the queue
@@ -90,12 +94,15 @@ public interface StoreService {
      * after an offset the log rejected. The response holds the authoritative
      * offset after the update, which is the caller's value only when it won.
      *
-     * <p>Fenced by the lease like {@link #pullAsync}: a consumer that no longer
-     * holds the queue (superseded after a partition) cannot commit progress the
-     * new holder has not made, which is what keeps the shared offset trustworthy.
+     * <p>Fenced by the lease like {@link #pullAsync} when {@code exclusive} is set:
+     * a consumer that no longer holds the queue (superseded after a partition)
+     * cannot commit progress the new holder has not made, which is what keeps the
+     * shared offset trustworthy under ordered consumption. Clear {@code exclusive}
+     * and the commit is applied for any group member, since concurrent
+     * consumption has no server-side owner to protect the position from.
      */
     CompletableFuture<OffsetResult> commitOffsetAsync(String group, String consumerId, String topic, int queueId,
-                                                     long offset, boolean increaseOnly);
+                                                     long offset, boolean increaseOnly, boolean exclusive);
 
     /**
      * The queue's tail on this broker — the offset one past the last written

@@ -40,13 +40,14 @@ import static org.junit.jupiter.api.Assertions.fail;
  * this instance are taken, and the ones it was refused or has not asked for yet are revisited
  * until the group reaches the split {@code StoreAssignor} describes.
  *
- * <p>Both cases are built so a refusal arrives for a reason the instance can see — a lease the
- * broker still reports as held elsewhere — and then for a reason it can act on: the holder
- * letting go. What is pinned down is that a refusal costs only the queue it names (the rest of
- * the slice is claimed, the refused queue is never pulled, the live holder is untouched), that
- * a refused queue is taken once its holder releases it, and that a member joining or leaving
- * moves exactly the queues the new split reassigns, with no message reaching two consumers and
- * none going missing across the handover.
+ * <p>Every case but the last runs an {@code orderly} member: exclusivity is a server-side lease
+ * only on the ordered path, so these are the tests that watch a queue move holder by holder — a
+ * refusal arrives for a reason the instance can see (a lease the broker still reports held
+ * elsewhere) and then for a reason it can act on (the holder letting go). What is pinned down is
+ * that a refusal costs only the queue it names (the rest of the slice is claimed, the refused
+ * queue is never pulled, the live holder is untouched), that a refused queue is taken once its
+ * holder releases it, and that a member joining or leaving moves exactly the queues the new split
+ * reassigns, with no message reaching two consumers and none going missing across the handover.
  *
  * <p>Brokers are discovered rather than addressed directly, so an attach runs on the discovery
  * tick and a reconcile on the five-second cadence the consumer keeps for the group. The waits
@@ -54,8 +55,10 @@ import static org.junit.jupiter.api.Assertions.fail;
  * passing run is not a race against the timer. The two fixed sleeps each name what they exclude:
  * a batch still in flight, and one reconcile pass against a lease that must survive it.
  *
- * <p>The last case kills a member instead of stopping it, and reports what that costs: the wait is
- * measured in two named parts rather than asserted away behind one generous bound.
+ * <p>The third case kills an ordered member instead of stopping it, and reports what that costs:
+ * the wait is measured in two named parts rather than asserted away behind one generous bound.
+ * The fourth case kills the same shape of member on the concurrent path, where there is no lease
+ * to lapse, and shows the takeover collapses to a single reconcile tick.
  */
 class StoreConsumerAssignmentTest {
 
@@ -179,6 +182,7 @@ class StoreConsumerAssignmentTest {
         StoreProducer producer = new StoreProducer("127.0.0.1:" + broker.getPort());
         StoreConsumer consumer = new StoreConsumer(localRegistry(), group);
         consumer.setConsumerId("claimer");
+        consumer.setOrderly(true);
         Map<Integer, Set<String>> received = new ConcurrentHashMap<>();
         Set<String> groupSeen = ConcurrentHashMap.newKeySet();
         AtomicInteger duplicates = new AtomicInteger();
@@ -265,6 +269,8 @@ class StoreConsumerAssignmentTest {
         StoreConsumer joiner = new StoreConsumer(localRegistry(), group);
         holder.setConsumerId("peer-1");
         joiner.setConsumerId("peer-2");
+        holder.setOrderly(true);
+        joiner.setOrderly(true);
         Map<Integer, Set<String>> holderGot = new ConcurrentHashMap<>();
         Map<Integer, Set<String>> joinerGot = new ConcurrentHashMap<>();
         Set<String> groupSeen = ConcurrentHashMap.newKeySet();
@@ -436,6 +442,82 @@ class StoreConsumerAssignmentTest {
     }
 
     /**
+     * The same crash on the concurrent path, where no lease stands between a dead member's
+     * queue and its new owner. Two members split two queues and claim nothing — the broker's
+     * lease table stays empty the whole time — then the owner of queue 1 is killed. The only
+     * thing the survivor waits for is the roster to drop the dead member and one reconcile
+     * pass to run; there is no deadline to lapse. The gap is therefore bounded by the two
+     * ticks, not by the lease the ordered path would have had to wait out, which is the
+     * shortened crash-takeover window this change is about. Messages the departed member had
+     * already delivered stay consumed (the group's position is server-side), and the survivor
+     * resumes queue 1 from where the group stands.
+     */
+    @Test
+    void aDeadMembersQueueIsTakenOverWithoutWaitingOnALeaseWhenConcurrent() throws Exception {
+        StoreBroker broker = registeredBroker("ccrash");
+        String group = "assign-ccrash";
+        ReferenceConfig<StoreService> ref = storeReference("127.0.0.1:" + broker.getPort());
+        StoreService service = ref.getRef();
+        StoreProducer producer = new StoreProducer("127.0.0.1:" + broker.getPort());
+        StoreConsumer survivor = concurrentMember("csurvivor", group);
+        StoreConsumer victim = concurrentMember("cvictim", group);
+        Map<Integer, Set<String>> survivorGot = new ConcurrentHashMap<>();
+        Map<Integer, Set<String>> victimGot = new ConcurrentHashMap<>();
+        Set<String> groupSeen = ConcurrentHashMap.newKeySet();
+        AtomicInteger duplicates = new AtomicInteger();
+        try {
+            survivor.subscribe("ccrash", 0, messages -> record(survivorGot, messages, groupSeen, duplicates));
+            survivor.subscribe("ccrash", 1, messages -> record(survivorGot, messages, groupSeen, duplicates));
+            victim.subscribe("ccrash", 0, messages -> record(victimGot, messages, groupSeen, duplicates));
+            victim.subscribe("ccrash", 1, messages -> record(victimGot, messages, groupSeen, duplicates));
+            survivor.start();
+            victim.start();
+
+            send(producer, "ccrash", 0, "solo-0");
+            send(producer, "ccrash", 1, "solo-1");
+            awaitUntil(() -> has(survivorGot, 0, "solo-0") && has(victimGot, 1, "solo-1"),
+                    "two concurrent members must still split the two queues between them");
+            assertEquals(0, broker.getLeaseStore().size(),
+                    "consumption claims no lease, so the broker's lease table stays empty");
+
+            // Give queue 1 an acknowledged position so the resume below is a claim about offsets.
+            awaitUntil(() -> storedAt(service, group, "ccrash", 1, 1L),
+                    "the victim's delivered progress must reach the broker before the kill");
+
+            long crashAt = System.currentTimeMillis();
+            victim.crash();
+            send(producer, "ccrash", 0, "live-0");
+            send(producer, "ccrash", 1, "after-1");
+            awaitUntil(() -> has(survivorGot, 0, "live-0"),
+                    "losing a peer must not stall the queues this instance already runs");
+            awaitUntil(() -> has(survivorGot, 1, "after-1"),
+                    "the survivor must take the orphaned queue and consume from where the group stands");
+            // The takeover lands the queue's progress back on the broker. No assertion is made
+            // that the survivor never saw queue 1 before the handover: on the concurrent path the
+            // two members may overlap on a queue during the initial convergence window, and that
+            // duplicate is exactly the trade for not waiting out a lease — at-least-once, by design.
+            awaitUntil(() -> storedAt(service, group, "ccrash", 1, 2L),
+                    "the surviving owner advances the group to the queue tail after the takeover");
+            assertEquals(0, broker.getLeaseStore().size(),
+                    "the takeover wins the queue without ever claiming a lease");
+
+            long gap = System.currentTimeMillis() - crashAt;
+            log.info("Concurrent crash takeover of {}@{}@1 measured: {}ms against a {}ms tick, with no "
+                            + "{}ms lease to wait out", group, "ccrash", gap, REBALANCE_TICK_MILLIS, CONSUMER_LEASE_MILLIS);
+            // Roster-drop plus at most one reconcile pass, with slack — never the lease the
+            // ordered path would have imposed on the same crash.
+            assertTrue(gap <= 2 * REBALANCE_TICK_MILLIS + 2_000,
+                    "the gap is a roster tick plus at most one reconcile tick — measured " + gap + "ms");
+        } finally {
+            survivor.shutdown();
+            victim.crash();
+            producer.shutdown();
+            ref.destroy();
+            broker.shutdown();
+        }
+    }
+
+    /**
      * Record what an instance delivered, under the queue it came from, and flag any body the
      * group has already seen — the duplicate stream the lease exists to prevent. Flagged rather
      * than asserted because this runs on the listener pool, where a thrown error only reaches the
@@ -462,6 +544,15 @@ class StoreConsumerAssignmentTest {
         StoreConsumer consumer = new StoreConsumer(localRegistry(), group);
         consumer.setConsumerId(consumerId);
         consumer.setConsumerLeaseMillis(CONSUMER_LEASE_MILLIS);
+        consumer.setOrderly(true);
+        return consumer;
+    }
+
+    /** A registry-mode concurrent member: same split, but it claims no lease and renews nothing. */
+    private StoreConsumer concurrentMember(String consumerId, String group) {
+        StoreConsumer consumer = new StoreConsumer(localRegistry(), group);
+        consumer.setConsumerId(consumerId);
+        consumer.setOrderly(false);
         return consumer;
     }
 

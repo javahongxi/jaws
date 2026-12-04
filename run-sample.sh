@@ -170,7 +170,7 @@ usage() {
     STEP_SECONDS       bench-store seconds per paced stage (default 30)
     RETENTION_MILLIS   bench-store commitlog file retention, keep short to bound disk (default 60000)
     CLEANUP_MILLIS     bench-store cleanup sweep interval (default 3000)
-    GROUP              bench-store-rpc single Exclusive consumer group (pumps = queues; direct mode, so no instance sharding)
+    GROUP              bench-store-rpc single consumer group (orderly by default, so it holds each queue's lease; pumps = queues; direct mode, so no instance sharding)
     ROLE               bench-store-rpc run role (default all in one JVM; broker/producer/consumer for split processes)
     HOST               bench-store-rpc broker host for producer/consumer roles (default 127.0.0.1)
     SEND_MODE          bench-store-rpc send semantics: async (default) or oneway
@@ -920,7 +920,7 @@ cmd_store_cluster() {
         # 5b. Scale down: SIGTERM the last instance. Its shutdown hook drains the
         #       delivered offsets and then releases its leases, so the survivor should
         #       adopt on the next reconcile tick rather than wait out the lease.
-        echo "[5/6] Scaling down: stopping consumer c$consumers (clean lease release) ..."
+        echo "[5/6] Scaling down: stopping consumer c$consumers (orderly: clean lease release) ..."
         local victim="${consumer_pids[$((consumers - 1))]}"
         kill "$victim" 2>/dev/null || true
         wait "$victim" 2>/dev/null || true

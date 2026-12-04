@@ -3,6 +3,8 @@
 > **状态**：方案 A（客户端自主）已按本文落地，实现形状与实测见 [store.md §7.4](store.md)。本文保留的是**设计推理与被否掉的路线**：第 1、2 节写的"现状"是实施前的代码，作为决策上下文保留；与实现不同的两处偏离标在第 6 节末，实测数字补在第 5 节最后一条。机制原理（三代协议演进、客户端自主 vs 服务端分配、stop-the-world 的拆除路径）不在本文重复，凡涉及一律回链既有章节与 [doc/mq/kafka-消费者rebalance精读.md](mq/kafka-消费者rebalance精读.md)。**第 12 节是落地之后与 RocketMQ 客户端自主 rebalance 的剩余差别清单**（两侧结论分别以本仓库代码与该 checkout 源码为准），本文其余部分不重复它。
 >
 > **适用范围**：只动消费侧 [StoreConsumer](../jaws-store/src/main/java/org/hongxi/jaws/store/client/StoreConsumer.java) 的认领/展开/拆停逻辑，外加一处成员发现通道；**不改存储内核、不改写路径、不改 `StoreService` 现有七个方法的语义**（至多加一个只读的队列清单查询）。rebalance 不改变订阅类型：一个队列仍只有一个持有者，位点仍是单一 cumulative 偏移——它是"把队列集合分摊给多个实例"，不是 Pulsar 的 Shared / Key_Shared（那两式需先引入逐条 ack 契约，见 store.md §7.1 位点形状论证）。
+>
+> **后续修订（租约收窄到仅有序消费）**：本文写作时队列租约对**所有**消费模式无条件启用，把"一队列一持有者"普遍做成服务端不变量。该前提已被后续决策推翻——**默认并发消费不再走租约**（整体跳过 claim/renew/release，`pullAsync`/`commitOffsetAsync` 传 `exclusive=false`），退化为 RocketMQ 集群消费式的 at-least-once（收敛窗口允许重复、崩溃接管不等租约）；**只有 `setOrderly(true)` 有序消费保留这套窄租约**（照 RocketMQ 仅在 `RebalanceLockManager` 为有序锁队列的做法）。因此本文凡把"队列排他/租约围栏/僵尸不能推位点"当作**普遍现状**的段落——尤其第 12.2 节把它列为"jaws 比 RocketMQ 更硬"的第 1、2 条——只在有序模式下仍成立，并发模式下 jaws 与 RocketMQ 同形（无服务端排他）。以 [store.md §7.1](store.md) 为准。本文其余设计推理（成员发现通道、分配纯函数、收敛触发、部分认领）不受此修订影响，两模式共用。
 
 ## 1. 动机与卡点
 
@@ -58,7 +60,7 @@ rebalance 的第一块基石是让每个实例拿到 `cidAll`（组内活跃成�
 - **`claimLeases` 拆到队列粒度**：不再"整台 broker 全量认领、任一被拒整台回滚抛异常"，改为按 `allocate` 得到的 owned 子集逐队列认领；被拒（别的实例是 owner）就**跳过该队列、不回滚已认领的、不抛异常**——这台 broker 进入"部分 attach"状态。
 - **`addBroker` 的 `startOffsets` 按 owner 裁剪**：只为本轮 owned 的队列问起点、起泵，非 owned 队列不建 `Subscription`。
 - **让出（lose ownership）**：`active=false` → 先把 `deliveredOffset` 排水提交（复用 `drainDeliveredOffsets` 的单订阅版本）→ `releaseLeaseAsync`。**顺序不能反**——release 抢在尾部提交前落地会让那段进度被围栏静默吞掉（机理与实测见 store.md §7.3）。
-- **接管被拒的等待窗口**：新 owner 认领时若旧持有者租约未到期（崩溃/分区场景），`claim` 返回 denied 且带 holder → 本轮拿不到，退避后重试，直到旧租约过期（默认 `consumerLeaseMillis=30s`）被 `claim` 的 CAS 抢下。优雅缩容靠 `release` 即时交接，几乎无空窗；**崩溃扩容的接管空窗 = 剩余租约时长**，这是租约语义自带的代价，与"到期先到先得、无 standby"的既有结论一致（store.md §7.1），rebalance 不改变它。
+- **接管被拒的等待窗口（仅 orderly）**：新 owner 认领时若旧持有者租约未到期（崩溃/分区场景），`claim` 返回 denied 且带 holder → 本轮拿不到，退避后重试，直到旧租约过期（默认 `consumerLeaseMillis=30s`）被 `claim` 的 CAS 抢下。优雅缩容靠 `release` 即时交接，几乎无空窗；**崩溃扩容的接管空窗 = 剩余租约时长**，这是租约语义自带的代价，与"到期先到先得、无 standby"的既有结论一致（store.md §7.1），rebalance 不改变它。**并发消费无此空窗**：不认领租约也就无需等它到期，崩溃接管只受"成员发现（注册中心认定下线）+ ≤ 1 个对账 tick"封顶——这正是本次租约收窄买到的主要收益（代价是收敛窗口内可能一次重复读）。
 - **实测修正（本文写作时只量了中间那一段）**：空窗实际是**三段**——① 注册中心认定该成员已下线（ZK session timeout / Nacos 健康检查窗口，同进程测试里由主动 unpublish 压缩为 0，**未实测**）；② 旧租约的剩余时间；③ 新 owner 问到答案之前的轮询残余（≤ 1 名单 tick + ≤ 1 对账 tick）。②+③ 在 lease=3s / tick=5s 配置下实测 2.7s + 2.1s = 4.8s（三次连跑稳定），按默认 30s / 5s 外推约**半分钟**。③ 的存在是因为 `LeaseResult` 只带 `granted` / `holder`、**拒绝不带到期时间**，获知"已到期"的唯一办法是下一轮再问——所以缩空窗的唯一杠杆是缩租约，问得更勤不更早得知（除非给拒绝带上 `deadlineMillis`、被拒后按那个时刻挂一次性重试，可吃掉③，代价是一个 wire 字段 + 新 POJO 进序列化预热，尚未做）。
 
 ## 6. 收敛触发
@@ -73,11 +75,11 @@ rebalance 需要一个周期性/事件驱动的对账任务，跑在**单线程 
 
 | 关注点               | 现状保证                                       | rebalance 后的要求                                                          |
 |----------------------|------------------------------------------------|-----------------------------------------------------------------------------|
-| **Exclusive 不变量** | 一组一队列一个活持有者，第二个 attach 被拒     | 保持——一队列仍只有一个 owner，只是 owner 在不同实例间迁移；租约围栏一字不改 |
-| **位点形状**         | 单一 `group@topic@queueId -> long`，cumulative | 不变——rebalance 是队列在实例间搬移，不是多读者共享一个队列                  |
-| **僵尸推进**         | 非持有者 pull 回 `NOT_LEASED`、commit 被回退   | 不变——换手由租约权威裁决，旧 owner 被围栏                                   |
-| **优雅停止顺序**     | 先 drain 进度、再交资格                        | 每条被让出的队列都走同一顺序，不能因 rebalance 批量让出而省排水             |
-| **成员/订阅一致性**  | 无（单实例不涉及）                             | 组内订阅集合必须一致，否则不收敛——升级为协议前提并写入 Javadoc              |
+| **Exclusive 不变量（仅 orderly）** | 一组一队列一个活持有者，第二个 attach 被拒     | 只在 `setOrderly(true)` 下保持——一队列仍只有一个 owner，只是 owner 在不同实例间迁移，租约围栏一字不改；**并发模式（默认）不再做此不变量**，收敛期允许同队列被两台各读（at-least-once） |
+| **位点形状**         | 单一 `group@topic@queueId -> long`，cumulative | 不变——rebalance 是队列在实例间搬移，不是多读者共享一个队列（两式都仍靠单一偏移）                  |
+| **僵尸推进（仅 orderly）**   | 非持有者 pull 回 `NOT_LEASED`、commit 被回退   | 只在有序模式下不变——换手由租约权威裁决，旧 owner 被围栏；并发模式 `exclusive=false` 无此围栏                                   |
+| **优雅停止顺序**     | 先 drain 进度、再交资格                        | 仅在有序模式下适用（有租约需交还）：每条被让出的队列都先排水再 release，不能因 rebalance 批量让出而省排水；并发模式无 release，停机只排尾提交（drain 仍执行）             |
+| **成员/订阅一致性**  | 无（单实例不涉及）                             | 组内订阅集合必须一致，否则不收敛——升级为协议前提并写入 Javadoc；**同一红线：一个 consumer group 内 `orderly` 必须全员一致**，混用时并发实例（不认领、`exclusive=false`）会绕过有序实例的租约，独占与全局序同时塌陷              |
 
 ## 8. 语义与文档回归清单（已执行）
 
@@ -93,8 +95,8 @@ rebalance 需要一个周期性/事件驱动的对账任务，跑在**单线程 
 
 ## 9. 测试与演示
 
-- **单测**：assignor 确定性（同输入同输出）与均衡度；双实例拆分队列不重不漏；扩容/缩容收敛到新平衡；崩溃→租约到期→接管窗口内 at-least-once（可重复、禁丢失）；让出队列的排水先于 release。**已落地**：4 个类 18 例（`StoreAssignorTest` 6 / `PeerDirectoryTest` 6 / `StoreConsumerMembershipTest` 3 / `StoreConsumerAssignmentTest` 3），全部跑在单 broker + LocalRegistry 上。"排水先于 release"没有直接断言顺序（无法观测），而是断言它的可观测后果——换手瞬间组位点等于已交付进度；若 release 抢跑，那里会留下一个缺口。监听器跑在 consumeExecutor 上，所以用例里的监听器**只记录不 assert**（异常会被 `onPullResult` 的 catch 吞成日志），重复投递靠计数器在主线程末尾断言。
-- **回归**：单实例路径（现有 41 用例语义不变），尤其同组第二个实例现在"抛异常"要改成"第二个实例只领空的那部分或什么都不领"——`StoreOffsetRpcTest` 里"同组第二个 `start()` 被拒"这条断言需按新语义重写（不再是异常，而是拿不到队列）。**实况与此处预判不同**：那条断言跑的是 direct 模式，无名单可依，"第二台 `start()` 抛异常"在新语义下仍然正确，因此**保留而未改**（它现在守的是 direct 模式的旧口径）；"只领自己那份"的形状改由 `StoreConsumerAssignmentTest` 从注册中心一侧守。其余 41 例语义未动。**口径改写那轮的补充**：这条断言语义确实留到今天，但名字与注释都已按队列维度改写——`concurrentConsumerOfSameGroupIsRejectedAtAttach` → `concurrentConsumerOfTheSameQueueIsRejectedAtAttach`，javadoc 亦写明被守的单位是队列、同组不同队列各自 Granted。
+- **单测**：assignor 确定性（同输入同输出）与均衡度；双实例拆分队列不重不漏；扩容/缩容收敛到新平衡；崩溃→租约到期→接管窗口内 at-least-once（可重复、禁丢失）；让出队列的排水先于 release。**已落地**：4 个类 18 例（`StoreAssignorTest` 6 / `PeerDirectoryTest` 6 / `StoreConsumerMembershipTest` 3 / `StoreConsumerAssignmentTest` 3），全部跑在单 broker + LocalRegistry 上。"排水先于 release"没有直接断言顺序（无法观测），而是断言它的可观测后果——换手瞬间组位点等于已交付进度；若 release 抢跑，那里会留下一个缺口。监听器跑在 consumeExecutor 上，所以用例里的监听器**只记录不 assert**（异常会被 `onPullResult` 的 catch 吞成日志），重复投递靠计数器在主线程末尾断言。**租约收窄后补：**`StoreConsumerAssignmentTest` 新增一例 `aDeadMembersQueueIsTakenOverWithoutWaitingOnALeaseWhenConcurrent`（`setOrderly(false)`，断言全程租约表恒空、崩溃成员离开后幸存实例在一个对账 tick 内 adopt），既证并发接管不等租约，又锁定收敛窗口的 at-least-once 重复；旧有 3 例改为 `setOrderly(true)` 以保留它们本就在测的租约接管语义。当前用例总数以 [store.md §10](store.md) 为准。
+- **回归**：单实例路径（现有 41 用例语义不变），尤其同组第二个实例现在"抛异常"要改成"第二个实例只领空的那部分或什么都不领"——`StoreOffsetRpcTest` 里"同组第二个 `start()` 被拒"这条断言需按新语义重写（不再是异常，而是拿不到队列）。**实况与此处预判不同**：那条断言跑的是 direct 模式，无名单可依，"第二台 `start()` 抛异常"在新语义下仍然正确，因此**保留而未改**（它现在守的是 direct 模式的旧口径）；"只领自己那份"的形状改由 `StoreConsumerAssignmentTest` 从注册中心一侧守。其余 41 例语义未动。**口径改写那轮的补充**：这条断言语义确实留到今天，但名字与注释都已按队列维度改写——`concurrentConsumerOfSameGroupIsRejectedAtAttach` → `concurrentConsumerOfTheSameQueueIsRejectedAtAttach`，javadoc 亦写明被守的单位是队列、同组不同队列各自 Granted。**租约收窄再轮**：该例因只守有序排他，已重命名为 `secondOrderlyConsumerOfTheSameQueueIsRejectedAtAttach`，并给消费者 `setOrderly(true)`；另新增 `twoConcurrentConsumersOfTheSameQueueAreBothServed`（`setOrderly(false)`）锁定并发同队列两台都被服务的新语义。
 - **演示**：`run-sample.sh store-cluster` 增加多 consumer 变体，验证两实例把双 broker 的队列切开分食、总收不重不漏。**已做**（Step 7）：`CONSUMERS` / `QUEUES` 两个环境变量把同一条命令参数化，`./run-sample.sh store-rebalance` 就是 `CONSUMERS=2` 的别名。实测（双 broker × 每台 4 队列，COUNT=1000 分两批，中间 SIGTERM 掉第二台）：两台各自报"2 of 2 assigned queue(s) claimed"、名单从 `[c1, c2]` 变成 `[c1]` 后幸存台连打四条 `Rebalance adopted`（其中两条从同伴位点 125 续读），两台键集合合并 `total=1000 distinct=1000`，实例终值 750 / 250，脚本以此三条断言打 PASSED / 失败退出。细节见 [store.md §9](store.md)。
 
 ## 10. 实施落点清单（已落地，方法名以实现为准）
@@ -126,8 +128,8 @@ rebalance 需要一个周期性/事件驱动的对账任务，跑在**单线程 
 
 ### 12.2 jaws 更硬的一边（RocketMQ 没有的保证）
 
-1. **排他强度**：RocketMQ 并发消费（CLUSTERING + `MessageListenerConcurrently`）**全程无服务端排他**——各实例输入快照不原子，同一队列被两台各拉一份是设计代价，靠位点单调与业务幂等吸收（[kafka 精读 §6 其一](mq/kafka-消费者rebalance精读.md)），只有顺序消费才申请 broker 队列锁（`lockBatchMQ`，broker 侧 `RebalanceLockManager` 锁存活 60s，客户端 `ProcessQueue.REBALANCE_LOCK_MAX_LIVE_TIME` 30s 即视自己那份锁已过期）；jaws 的队列租约对**所有**消费模式成立，且 `pullAsync`/`commitOffsetAsync` 都带 `group + consumerId`，非持有者被围栏（`NOT_LEASED` / commit 原样回退）。视图分裂时 jaws 只赔一次拒绝，不会两路同拉；实测 `total=1000 distinct=1000`（[store.md §9](store.md) 末）。
-2. **僵尸不能推位点**：RocketMQ 并发模式无围栏，被分区的旧消费者仍可继续 pull 与 commit，没人拦得住；jaws 的换手由租约权威裁决，旧 owner 的在途 pull/commit 一律被拒（第 2 节"换手安全"行）。这是 jaws 独有的一条，不是省了什么。
+1. **排他强度（仅有序模式）**：租约收窄后这条不再普遍成立——**只有 `setOrderly(true)` 时** jaws 的队列租约把所有消费都框住一组一队列一持有者（`pullAsync`/`commitOffsetAsync` 带 `group + consumerId` 且 `exclusive=true`，非持有者被围栏：`NOT_LEASED` / commit 原样回退），视图分裂时只赔一次拒绝、不会两路同拉（实测 `total=1000 distinct=1000`，[store.md §9](store.md) 末）。**并发消费（默认）与 RocketMQ 同形**：无服务端排他，各实例输入快照不原子，同一队列被两台各拉一份是设计代价，靠位点单调与业务幂等吸收（[kafka 精读 §6 其一](mq/kafka-消费者rebalance精读.md)）——即 RocketMQ 也只有顺序消费才申请 broker 队列锁（`lockBatchMQ`，broker 侧 `RebalanceLockManager`）。所以这一条从"jaws 普遍更强"降为"orderly 下更强、并发下持平"。
+2. **僵尸不能推位点（仅有序模式）**：RocketMQ 并发模式无围栏，被分区的旧消费者仍可继续 pull 与 commit；jaws **有序模式**的换手由租约权威裁决，旧 owner 的在途 pull/commit 一律被拒（第 2 节"换手安全"行）。并发模式 `exclusive=false` 不入此围栏，被分区的旧实例仍能读到并推位点——与 RocketMQ 并发消费同样无围栏。这是 jaws 在有序档位保留的一条，非普遍不变量（第 2 节"换手安全"行仅在 `setOrderly(true)` 下成立）。
 3. **名单来源与成本**：RocketMQ 的 `MQClientInstance.findConsumerIdList(topic, group)` 按 topic 从路由里挑**一台 broker** 问 `GET_CONSUMER_LIST_BY_GROUP`，答案是那台 broker 心跳表里的成员——实例间路由视图不一致就会算出两份名单，且每轮每 topic 一次 RPC；jaws 的 [PeerDirectory](../jaws-store/src/main/java/org/hongxi/jaws/store/client/PeerDirectory.java) 走注册中心，一份组级 roster 覆盖全部 broker，与 broker 完全解耦，稳定组一轮对账**零 RPC**（第 6 节末）。一致性的押注对象不同：心跳表 vs 注册中心。
 4. **名单查不到时的形状**：RocketMQ 只 warn（`get consumer id list failed`）并跳过本轮该 topic 的分配，`processQueueTable` 原样留着；jaws 沿用 last-good list 且自身恒在名单内（`members()` 里必加 `consumerId`）——一份略旧的名单仍全员一致，一份突然缩小的名单才会让每台以为独苗。
 5. **成员身份可钉住**：RocketMQ clientId = `ip@instanceName@unitName@时间戳`，进程重启即换身份 → 全员切分重排；jaws 的 `setConsumerId` 允许运维给定（相当于 Kafka 静态成员 `group.instance.id` 那一档），滚动重启的迁移量可控。

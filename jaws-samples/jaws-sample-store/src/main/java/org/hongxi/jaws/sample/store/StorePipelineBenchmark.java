@@ -71,14 +71,16 @@ import java.util.stream.Stream;
  * producer in this JVM multiplexes the SAME broker connection and its write EventLoop.
  * Raising {@code -Dproducers} adds caller threads (each encodes its own request) and
  * in-flight requests, never sockets — the way to add connections is to run more producer
- * processes. The consumer side is a SINGLE {@link StoreConsumer} in one Exclusive group
+ * processes. The consumer side is a SINGLE {@link StoreConsumer} in one ordered group
  * subscribing every queue, so the queue count IS the read parallelism: the consumer runs one
  * pump per queue, giving {@code queues} concurrent in-flight pulls on its one broker
  * connection. Scaling read parallelism past that means raising {@code -Dqueues}, not starting
- * another instance: this one already holds every queue's lease, so a peer after those same
+ * another instance: ordered consumption holds every queue's lease, so a peer after those same
  * queues is refused at claim — while one after a queue left unclaimed would be granted, since
  * the lease is per queue and never counts instances per group. {@code -Dqueues} defaults to 8,
- * matching {@link StoreBenchmark}.
+ * matching {@link StoreBenchmark}. Set {@code -Dorderly=false} to run the consumer on the
+ * concurrent path instead: it then claims no lease, and a second same-group instance is served
+ * rather than refused (CLUSTERING at-least-once, duplicate reads in a convergence window).
  *
  * <p>Disk safety mirrors {@link StoreBenchmark}: the broker is configured with a short
  * retention + fast cleanup + a {@code diskMaxUsedSpaceRatio} write refusal, and in the
@@ -125,10 +127,12 @@ public final class StorePipelineBenchmark {
         final int msgSize = Integer.getInteger("msgSize", 128);
         final int queues = Integer.getInteger("queues", 8);
         final int producers = Integer.getInteger("producers", 16);
-        // Exclusive model: one reader per queue. This consumer takes all of them, so a second
-        // direct-mode instance fails its lease claim on the same queues — the key is
-        // group@topic@queueId, never a count of instances per group. Read parallelism comes
-        // from the queue count, not instance count (pumps = queues).
+        // Ordered by default: one reader per queue, held by a server-side lease. This consumer
+        // takes all of them, so a second direct-mode instance fails its lease claim on the same
+        // queues — the key is group@topic@queueId, never a count of instances per group. Read
+        // parallelism comes from the queue count, not instance count (pumps = queues). Set
+        // -Dorderly=false to drop the lease and run RocketMQ-CLUSTERING-style instead.
+        final boolean orderly = Boolean.parseBoolean(System.getProperty("orderly", "true"));
         final String group = System.getProperty("group", "bench-group");
         final String sendMode = System.getProperty("sendMode", "async");
         final int maxInflight = Integer.getInteger("maxInflight", StoreProducer.DEFAULT_MAX_INFLIGHT);
@@ -224,8 +228,9 @@ public final class StorePipelineBenchmark {
         List<StoreConsumer> consumers = bench.startConsumers();
         Thread sampler = bench.newSamplerThread(true);
 
-        // Give the consumers a moment to attach, claim leases and park their pumps in
-        // the long-polling hold before the first message arrives, so the ramp exercises
+        // Give the consumers a moment to attach, take their queues (claiming a lease under
+        // orderly, arming directly under concurrent) and park their pumps in the long-polling
+        // hold before the first message arrives, so the ramp exercises
         // the wake-on-write path rather than racing an un-attached group.
         Thread.sleep(2000);
 
@@ -414,9 +419,10 @@ public final class StorePipelineBenchmark {
     }
 
     /**
-     * Start ONE {@link StoreConsumer} (one group) and subscribe every queue. Exclusivity is
-     * per queue: this instance holds all of them, so a second one after the same queues fails
-     * its lease claim, whereas one after a queue left unclaimed would be granted. Read
+     * Start ONE {@link StoreConsumer} (one group) and subscribe every queue. Under the default
+     * ordered mode, exclusivity is per queue: this instance holds all of them, so a second one
+     * after the same queues fails its lease claim, whereas one after a queue left unclaimed
+     * would be granted. Read
      * parallelism instead comes from the queue count — the consumer runs
      * one pump per subscription, giving queues concurrent in-flight pulls multiplexed on its
      * single broker connection (the pump/consume thread pools inside StoreConsumer are
@@ -425,6 +431,7 @@ public final class StorePipelineBenchmark {
      */
     private List<StoreConsumer> startConsumers() {
         StoreConsumer consumer = new StoreConsumer(directUrl, conf.group, conf.serialization);
+        consumer.setOrderly(conf.orderly);
         consumer.setPullBatchSize(conf.pullBatch);
         consumer.setPullThresholdForQueue(conf.pullThreshold);
         consumer.setSuspendTimeoutMillis(conf.suspendTimeout);

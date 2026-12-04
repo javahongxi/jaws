@@ -207,11 +207,15 @@ public class StoreBroker {
 
         @Override
         public CompletableFuture<PullResult> pullAsync(String group, String consumerId, String topic, int queueId,
-                                                       long offset, int maxCount, long suspendTimeoutMillis) {
-            // Lease fence ahead of the log walk: a consumer that does not hold this
-            // queue (never attached, or superseded) is turned away with NOT_LEASED, and
-            // the request is never suspended, so a rejected pump costs nothing.
-            if (!leaseStore.isHeld(group, topic, queueId, consumerId)) {
+                                                       long offset, int maxCount, long suspendTimeoutMillis,
+                                                       boolean exclusive) {
+            // Lease fence ahead of the log walk, and only for ordered consumption:
+            // an exclusive caller that does not hold this queue (never attached, or
+            // superseded) is turned away with NOT_LEASED, and the request is never
+            // suspended, so a rejected pump costs nothing. A concurrent caller
+            // (exclusive clear) skips the fence entirely — served like RocketMQ's
+            // concurrent consumption, where no server-side owner gates the read.
+            if (exclusive && !leaseStore.isHeld(group, topic, queueId, consumerId)) {
                 return CompletableFuture.completedFuture(new PullResult(PullStatus.NOT_LEASED, offset, 0, 0));
             }
             return messageStore.getMessageAsync(topic, queueId, offset, maxCount, suspendTimeoutMillis);
@@ -248,11 +252,16 @@ public class StoreBroker {
 
         @Override
         public CompletableFuture<OffsetResult> commitOffsetAsync(String group, String consumerId, String topic,
-                                                                int queueId, long offset, boolean increaseOnly) {
-            // Lease fence: a caller outside the lease cannot move the group. Report the
-            // authoritative offset unchanged so a superseded holder never advances past
-            // where the current one stands; absence stays absence.
-            if (!leaseStore.isHeld(group, topic, queueId, consumerId)) {
+                                                                int queueId, long offset, boolean increaseOnly,
+                                                                boolean exclusive) {
+            // Lease fence, and only for ordered consumption: an exclusive caller
+            // outside the lease cannot move the group, so report the authoritative
+            // offset unchanged and a superseded holder never advances past where the
+            // current one stands; absence stays absence. A concurrent caller
+            // (exclusive clear) commits freely — the offset stays monotonic through
+            // increaseOnly, and at-least-once reads make a shared progress the group
+            // as a whole reached, not one holder's private position.
+            if (exclusive && !leaseStore.isHeld(group, topic, queueId, consumerId)) {
                 Long current = offsetStore.queryOffset(group, topic, queueId);
                 return CompletableFuture.completedFuture(
                         current == null ? OffsetResult.notFound() : OffsetResult.found(current));

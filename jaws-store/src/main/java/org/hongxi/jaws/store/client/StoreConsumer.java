@@ -49,52 +49,49 @@ import java.util.concurrent.atomic.AtomicInteger;
  * same queue name on different brokers never shares an offset. A broker going
  * away stops its pumps; its offsets stay on that broker for its return.
  *
- * <p>Subscription type: Exclusive, in Pulsar's vocabulary — one live consumer per
- * group, and parallelism comes from the queue count (the master shards), never from
- * adding consumers to one queue. The cumulative position is what pins this shape:
- * the group's progress is a single offset meaning "done up to here", which is only
- * meaningful for a single reader — Pulsar itself forbids cumulative acknowledgment
- * for its Shared and Key_Shared types.
+ * <p>Two consumption modes, one code path. By default the consumer is a
+ * RocketMQ-style CLUSTERING consumer: instances divide the group's queues among
+ * themselves with no coordinator, and a queue is read by whoever the local split
+ * names for it. This is at-least-once — during a rebalance convergence window two
+ * instances whose views disagree can both read one queue, exactly as RocketMQ's
+ * client tolerates, and the broker happily serves both. No lease is claimed, renewed
+ * or released, and pulls and commits carry {@code exclusive=false} so the broker
+ * skips its fence; the price of the shape is that the server enforces no single
+ * reader, only the (eventually consistent) client split does.
  *
- * <p>Exclusivity is enforced on the broker, not left to convention. Each instance
- * carries a consumerId and, before a broker's pumps start, claims the queues that
- * the group's assignment gives it on that broker; a queue already held by another
- * live consumer is refused, so a second instance never receives a duplicate
- * stream. How a refusal is read depends on whether there is an assignment to
- * consult: in registry mode the queue belongs to a peer and is skipped while the
- * rest of the slice is taken, in direct mode there is no peer set at all, so any
- * refusal means an unmanaged second instance and the whole attach is refused —
- * the instance fails to start rather than consume alongside the first. The claim
- * is kept alive by a renew
+ * <p>{@link #setOrderly(boolean) orderly} turns on the second mode: the Pulsar-style
+ * Exclusive shape, enforced on the broker rather than left to convention. Each
+ * instance claims a lease on the queues its assignment gives it, and a queue already
+ * held by another live consumer is refused — pulls and commits then carry
+ * {@code exclusive=true} and the broker answers a non-holder with {@code NOT_LEASED},
+ * so an ordered consumer never receives a duplicate stream and a partitioned zombie
+ * can never advance the group after handover. The claim is kept alive by a renew
  * ticker (every third of the lease) and handed back on shutdown; a crashed or
- * partitioned instance simply stops renewing, and once its lease lapses another
- * can claim it — its in-flight pulls and commits are then fenced off with
- * {@code NOT_LEASED}, so a zombie can never advance the group after handover.
+ * partitioned instance stops renewing, and once its lease lapses another can claim it.
  *
- * <p>Which queues those are is decided locally by {@code StoreAssignor} and reconciled on
- * a timer: the group's live members (listed by {@code PeerDirectory}) and the full
- * {@code brokerName/topic/queueId} set are sorted, so every instance computes the same
- * disjoint split without anyone handing it out. {@link #rebalance()} re-runs that split on
- * the pump executor, claims what it gives this instance and does not yet hold, and hands
- * back what it took away, so the group converges when an instance joins or leaves with no
- * coordinator involved; a queue refused because its previous holder's lease had not lapsed
- * is simply asked for again next round. What that costs a crashed member is bounded and worth
- * stating: its queues stay unowned for the time still left on their leases, plus at most one
- * roster refresh before the split names a new owner and one reconcile pass before that owner
- * asks — at the defaults (30s lease, 5s ticks) on the order of half a minute. A graceful
- * {@link #shutdown()} pays none of it, since it lands its tail and hands the queues back in one
- * round trip, and a denial carries no deadline to retry against, so shortening the window means
- * shortening the lease rather than polling harder. Two instances disagreeing about the group
- * costs a refused claim, never a duplicate stream: the split says who should hold a queue, the
- * broker's lease table says who does.
+ * <p>Which queues each instance takes is decided locally by {@code StoreAssignor} and
+ * reconciled on a timer in both modes: the group's live members (listed by
+ * {@code PeerDirectory}) and the full {@code brokerName/topic/queueId} set are sorted,
+ * so every instance computes the same disjoint split without anyone handing it out.
+ * {@link #rebalance()} re-runs that split on the pump executor, takes what it gives
+ * this instance and does not yet hold, and gives up what it took away, so the group
+ * converges when an instance joins or leaves with no coordinator. What a crashed
+ * member costs differs by mode, and it is the reason the lease is opt-in: on the
+ * concurrent path a dead member's queues go unowned only until the roster notices its
+ * departure and one reconcile pass names a new owner (no lease to wait out), whereas
+ * the ordered path adds the still-running lease on top — at the defaults (30s lease,
+ * 5s ticks) on the order of half a minute before another can claim, because a denial
+ * carries no deadline to retry against and shortening the window means shortening the
+ * lease rather than polling harder. A graceful {@link #shutdown()} on the ordered path
+ * pays none of it, since it lands its tail and hands the queues back in one round trip.
  *
- * <p>That the group converges rests on one prerequisite the caller owns: every instance of a
- * group must declare exactly the same {@code (topic, queueId)} subscriptions, because each builds
- * its own {@code mqAll} from what it subscribes and a split computed over two different queue
- * sets is not one split. RocketMQ's 4.x client states the same rule; nothing here can enforce it,
- * because there is no coordinator to notice a mismatch — an instance subscribed to a queue its
- * peers do not know about simply consumes it, and one subscribed to fewer leaves the rest with no
- * owner it will ever take.
+ * <p>Two prerequisites the caller owns, both because there is no coordinator to notice a
+ * violation: every instance of a group must declare exactly the same {@code (topic, queueId)}
+ * subscriptions (each builds its own {@code mqAll}, and a split over two different queue sets
+ * is not one split), and every instance must set the same {@code orderly} — a concurrent member
+ * carries {@code exclusive=false} and so bypasses the very fence that keeps its ordered peers'
+ * queues single-read, collapsing the ordering guarantee for the whole group. RocketMQ's 4.x
+ * client states the first rule; nothing here enforces either.
  *
  * <p>Progress lives on the broker, not here. On attach the consumer reads the
  * group's stored offset from that broker and treats it as authoritative; every
@@ -121,10 +118,14 @@ import java.util.concurrent.atomic.AtomicInteger;
  * <p>Ordering: one queue keeps at most a single pull in flight (the next is armed only
  * after the current result is handled), so batches enter the listener-dispatch pool in
  * offset order. Under the default multi-thread pool those batches can still run
- * concurrently and land out of order; {@link #setOrderly(boolean) orderly} pins the pool
- * to one thread so a queue's batches are delivered to the listener in offset order.
- * This orders delivery only — a throwing listener is logged, not retried in place, so
- * there is no delivery-on-success ordering (RocketMQ's MessageListenerOrderly).
+ * concurrently and land out of order; {@link #setOrderly(boolean) orderly} both pins the
+ * pool to one thread — so a queue's batches are delivered to the listener in offset
+ * order — and turns on the broker-side lease that guarantees only this instance reads
+ * that queue, which is what makes per-instance order the group's order. A concurrent
+ * consumer keeps the in-order single-pull shape per owner but may share a queue with a
+ * peer during convergence, so it makes no global ordering promise. Either way this is
+ * delivery order only — a throwing listener is logged, not retried in place, so there is
+ * no delivery-on-success ordering (RocketMQ's MessageListenerOrderly).
  *
  * <p>Deliberately absent vs RocketMQ consumer: ProcessQueue sliding-window reorder,
  * retry topic/DLQ, and the stop-everything pause of an Eager rebalance — a reconcile pass
@@ -325,12 +326,16 @@ public class StoreConsumer {
             pumpExecutor.scheduleAtFixedRate(this::rebalance, DISCOVERY_REFRESH_INTERVAL_SECONDS,
                     DISCOVERY_REFRESH_INTERVAL_SECONDS, TimeUnit.SECONDS);
         }
-        // Keep every claimed lease alive. Dispatched on the pump executor like the
-        // pumps themselves, and non-blocking (fire-and-forget), so it never stalls a
-        // re-arm; a renewal that lands after the lease lapsed simply reports denial
-        // and the next pull drives the real re-claim-or-stand-down decision.
-        long renewInterval = Math.max(1000, consumerLeaseMillis / 3);
-        pumpExecutor.scheduleAtFixedRate(this::renewLeases, renewInterval, renewInterval, TimeUnit.MILLISECONDS);
+        // Keep every claimed lease alive — ordered consumption only. A concurrent
+        // consumer claims nothing, so it has nothing to renew and this ticker would
+        // only cost round trips. Dispatched on the pump executor like the pumps
+        // themselves, and non-blocking (fire-and-forget), so it never stalls a re-arm;
+        // a renewal that lands after the lease lapsed simply reports denial and the
+        // next pull drives the real re-claim-or-stand-down decision.
+        if (orderly) {
+            long renewInterval = Math.max(1000, consumerLeaseMillis / 3);
+            pumpExecutor.scheduleAtFixedRate(this::renewLeases, renewInterval, renewInterval, TimeUnit.MILLISECONDS);
+        }
         log.info("StoreConsumer started (consumerId={}, consumeThreads={}), {} template(s), mode={}",
                 consumerId, consumeThreads, templates.size(), registryConfig == null ? "direct" : "registry");
     }
@@ -544,7 +549,9 @@ public class StoreConsumer {
 
     /**
      * Take this broker's lease for the queues the group's assignment names this
-     * instance for, and only those. Re-claiming a queue this same consumerId already
+     * instance for, and only those — the ordered path's claim step. A concurrent
+     * consumer takes every candidate without asking (no lease, no fence), so this
+     * method returns them unchanged. Re-claiming a queue this same consumerId already
      * holds is granted (idempotent), so a registry re-attach of a surviving instance
      * does not fight itself.
      *
@@ -568,6 +575,13 @@ public class StoreConsumer {
      *         than one started a round later
      */
     private List<Template> claimLeases(BrokerConnection connection, List<Template> candidates) {
+        if (!orderly) {
+            // Concurrent consumption claims nothing: exclusivity is not a server-side
+            // invariant off the ordered path, so every queue the assignment gave this
+            // instance on this broker is taken at once. A peer that disagrees during a
+            // convergence window reads the same queue too — at-least-once, by design.
+            return candidates;
+        }
         List<Template> claimed = new ArrayList<>();
         for (Template template : candidates) {
             LeaseResult result;
@@ -612,7 +626,7 @@ public class StoreConsumer {
      * and nobody took the queue) or stands the pump down (if another consumer won it).
      */
     private void renewLeases() {
-        if (stopped) {
+        if (stopped || !orderly) {
             return;
         }
         for (Subscription subscription : subscriptions.values()) {
@@ -686,7 +700,7 @@ public class StoreConsumer {
             return;
         }
         subscription.broker.storeService().commitOffsetAsync(consumerGroup, consumerId, subscription.topic,
-                        subscription.queueId, offset, increaseOnly)
+                        subscription.queueId, offset, increaseOnly, orderly)
                 .whenComplete((result, ex) -> {
                     if (ex != null) {
                         log.warn("Offset commit failed for {}@{}@{} = {}",
@@ -737,7 +751,7 @@ public class StoreConsumer {
         OffsetResult result;
         try {
             result = subscription.broker.storeService().commitOffsetAsync(consumerGroup, consumerId,
-                            subscription.topic, subscription.queueId, target, true)
+                            subscription.topic, subscription.queueId, target, true, orderly)
                     .get(OFFSET_COMMIT_DRAIN_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
         } catch (Exception e) {
             // A broker that is simply gone loses the tail either way, and its server-side
@@ -940,38 +954,45 @@ public class StoreConsumer {
      */
     private void adopt(BrokerConnection connection, Template template) {
         String key = subscriptionKey(connection.brokerName(), template.topic(), template.queueId());
-        LeaseResult result;
-        try {
-            result = connection.storeService().claimLeaseAsync(consumerGroup, template.topic(), template.queueId(),
-                    consumerId, consumerLeaseMillis).get(OFFSET_QUERY_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return;
-        } catch (Exception e) {
-            log.warn("Rebalance could not ask for {}, retrying next pass", key, e);
-            return;
-        }
-        if (!result.isGranted()) {
-            String holder = result.getHolder();
-            if (holder != null && !currentMembers().contains(holder)) {
-                // Nothing in the group is renewing that lease, so the queue will free itself —
-                // but only when it lapses, and no event announces the lapse. Say it at a level
-                // an operator reads, because waiting here is bounded by a lease rather than by
-                // the next peer's graceful hand-back.
-                log.warn("Rebalance cannot take {}: held by {}, which no member of group {} lists, "
-                        + "retrying until that lease lapses", key, holder, consumerGroup);
-            } else {
-                // Still held by a live peer that has not yielded yet. Waiting costs nothing
-                // beyond this question.
-                log.debug("Queue {} is still held by {}, retrying next rebalance pass", key, holder);
+        if (orderly) {
+            // The lease is asked before the position queries because a reconcile pass is
+            // usually reaching for a queue somebody else has not released yet; on the
+            // concurrent path there is no lease to win, so the queue is simply taken.
+            LeaseResult result;
+            try {
+                result = connection.storeService().claimLeaseAsync(consumerGroup, template.topic(), template.queueId(),
+                        consumerId, consumerLeaseMillis).get(OFFSET_QUERY_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            } catch (Exception e) {
+                log.warn("Rebalance could not ask for {}, retrying next pass", key, e);
+                return;
             }
-            return;
+            if (!result.isGranted()) {
+                String holder = result.getHolder();
+                if (holder != null && !currentMembers().contains(holder)) {
+                    // Nothing in the group is renewing that lease, so the queue will free itself —
+                    // but only when it lapses, and no event announces the lapse. Say it at a level
+                    // an operator reads, because waiting here is bounded by a lease rather than by
+                    // the next peer's graceful hand-back.
+                    log.warn("Rebalance cannot take {}: held by {}, which no member of group {} lists, "
+                            + "retrying until that lease lapses", key, holder, consumerGroup);
+                } else {
+                    // Still held by a live peer that has not yielded yet. Waiting costs nothing
+                    // beyond this question.
+                    log.debug("Queue {} is still held by {}, retrying next rebalance pass", key, holder);
+                }
+                return;
+            }
         }
         Map<String, Long> starts;
         try {
             starts = startOffsets(connection, List.of(template));
         } catch (RuntimeException e) {
-            releaseLeases(connection, List.of(template));
+            if (orderly) {
+                releaseLeases(connection, List.of(template));
+            }
             log.warn("Rebalance won {} but could not read where it starts, handing it back", key, e);
             return;
         }
@@ -1007,18 +1028,25 @@ public class StoreConsumer {
         String key = subscriptionKey(subscription.broker.brokerName(), subscription.topic, subscription.queueId);
         subscription.active = false;
         drainDeliveredOffsets(subscription);
-        try {
-            subscription.broker.storeService().releaseLeaseAsync(consumerGroup, subscription.topic,
-                            subscription.queueId, consumerId)
-                    .get(OFFSET_COMMIT_DRAIN_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
-        } catch (Exception e) {
-            if (isBrokerUnreachable(e)) {
-                log.debug("Skipping the lease hand-back for {}: broker unreachable", key);
-            } else {
-                log.warn("Lease release on rebalance failed for {}, the queue stays blocked until it lapses", key, e);
+        if (orderly) {
+            try {
+                subscription.broker.storeService().releaseLeaseAsync(consumerGroup, subscription.topic,
+                                subscription.queueId, consumerId)
+                        .get(OFFSET_COMMIT_DRAIN_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
+            } catch (Exception e) {
+                if (isBrokerUnreachable(e)) {
+                    log.debug("Skipping the lease hand-back for {}: broker unreachable", key);
+                } else {
+                    log.warn("Lease release on rebalance failed for {}, the queue stays blocked until it lapses", key, e);
+                }
             }
+            log.info("Rebalance handed {} back to the group", key);
+        } else {
+            // Concurrent path holds no lease, so there is nothing to hand back; the pump
+            // has already stood down and any peer that the split now names for this queue
+            // will pick it up on its next pass without waiting on a release or an expiry.
+            log.info("Rebalance released {} (no lease; concurrent)", key);
         }
-        log.info("Rebalance handed {} back to the group", key);
     }
 
     private void pump(Subscription subscription) {
@@ -1031,7 +1059,7 @@ public class StoreConsumer {
         }
         subscription.broker.storeService().pullAsync(consumerGroup, consumerId, subscription.topic,
                         subscription.queueId, subscription.pullOffset,
-                        pullBatchSize, suspendTimeoutMillis)
+                        pullBatchSize, suspendTimeoutMillis, orderly)
                 .whenComplete((result, ex) -> onPullResult(subscription, result, ex));
     }
 
@@ -1202,27 +1230,29 @@ public class StoreConsumer {
         // Land the delivered progress while this instance still holds the leases, so the tail of
         // a batch cannot be refused by the hand-back below; see drainDeliveredOffsets.
         drainDeliveredOffsets();
-        // Hand the queues back before the connections go, so a clean stop does not
-        // make the next instance of the group wait out the lease. Best-effort: when the
-        // broker is already gone the hand-back cannot land, and its in-memory lease dies
-        // with it — that is the expected path, not a fault, so it is skipped quietly
-        // (debug, no stack) rather than alarming on every shutdown. A reachable broker
-        // answers this value-returning call without throwing, so only an undeliverable
-        // one (no live reference, connect failure, or reply timeout) counts as gone.
-        for (Subscription subscription : subscriptions.values()) {
-            if (!subscription.active) {
-                continue;
-            }
-            try {
-                subscription.broker.storeService().releaseLeaseAsync(consumerGroup, subscription.topic,
-                        subscription.queueId, consumerId).get(2, TimeUnit.SECONDS);
-            } catch (Exception e) {
-                if (isBrokerUnreachable(e)) {
-                    log.debug("Skipping lease hand-back for {}@{}@{}: broker unreachable",
-                            subscription.broker.brokerName(), subscription.topic, subscription.queueId);
-                } else {
-                    log.warn("Lease release on shutdown failed for {}@{}@{}",
-                            subscription.broker.brokerName(), subscription.topic, subscription.queueId, e);
+        // Hand the queues back before the connections go — but only ordered
+        // consumption holds a lease to give up. A clean stop on the concurrent path
+        // has nothing to release, and the next instance takes over on its next
+        // reconcile pass rather than waiting out a lease. Best-effort when a lease is
+        // held: when the broker is already gone the hand-back cannot land, and its
+        // in-memory lease dies with it — the expected path, not a fault, so it is
+        // skipped quietly (debug, no stack) rather than alarming on every shutdown.
+        if (orderly) {
+            for (Subscription subscription : subscriptions.values()) {
+                if (!subscription.active) {
+                    continue;
+                }
+                try {
+                    subscription.broker.storeService().releaseLeaseAsync(consumerGroup, subscription.topic,
+                            subscription.queueId, consumerId).get(2, TimeUnit.SECONDS);
+                } catch (Exception e) {
+                    if (isBrokerUnreachable(e)) {
+                        log.debug("Skipping lease hand-back for {}@{}@{}: broker unreachable",
+                                subscription.broker.brokerName(), subscription.topic, subscription.queueId);
+                    } else {
+                        log.warn("Lease release on shutdown failed for {}@{}@{}",
+                                subscription.broker.brokerName(), subscription.topic, subscription.queueId, e);
+                    }
                 }
             }
         }
@@ -1264,9 +1294,11 @@ public class StoreConsumer {
     }
 
     /**
-     * Lease duration claimed per queue, applied at start. Must exceed the round trip
-     * it must survive; the renew ticker runs at a third of it. Set short in tests to
-     * watch a lapse hand the queue over without waiting on a real crash.
+     * Lease duration claimed per queue, applied at start and used only under
+     * {@link #setOrderly(boolean) orderly} — a concurrent consumer claims no lease and
+     * this value is inert. Must exceed the round trip it must survive; the renew
+     * ticker runs at a third of it. Set short in tests to watch a lapse hand the queue
+     * over without waiting on a real crash.
      */
     public void setConsumerLeaseMillis(long consumerLeaseMillis) {
         this.consumerLeaseMillis = Math.max(1000, consumerLeaseMillis);

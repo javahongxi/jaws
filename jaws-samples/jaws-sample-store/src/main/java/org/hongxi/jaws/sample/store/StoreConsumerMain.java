@@ -27,6 +27,11 @@ import java.util.concurrent.atomic.AtomicInteger;
  *   -Dgroup=store-demo-group      consumer group (broker-side offset key)
  *   -Dtopic=store-demo            source topic
  *   -Dqueues=1                    queue ids subscribed: 0 .. queues-1
+ *   -Dorderly=true                ordered consumption (default): a per-queue server-side
+ *                                 lease makes one reader per queue and lets the rebalance
+ *                                 demo promise no message is delivered twice; false runs the
+ *                                 concurrent path (CLUSTERING at-least-once), which claims no
+ *                                 lease and may duplicate during a convergence window
  * </pre>
  *
  * <p>Progress lives on the broker, so a re-run resumes where the group left off.
@@ -45,6 +50,9 @@ public class StoreConsumerMain {
         boolean printKeys = Boolean.parseBoolean(System.getProperty("printKeys", "false"));
         String group = System.getProperty("group", "store-demo-group");
         String topic = System.getProperty("topic", "store-demo");
+        // Ordered by default: the rebalance demo unions two instances' keys and promises no
+        // message reached both, which only holds when a queue has one server-side-fenced reader.
+        boolean orderly = Boolean.parseBoolean(System.getProperty("orderly", "true"));
 
         boolean soak = expected <= 0;
         AtomicInteger received = new AtomicInteger();
@@ -53,6 +61,7 @@ public class StoreConsumerMain {
         StoreConsumer consumer = registry == null
                 ? new StoreConsumer(directUrl, group)
                 : new StoreConsumer(StoreSampleRegistry.parse(registry), group);
+        consumer.setOrderly(orderly);
         String consumerId = System.getProperty("consumerId");
         if (consumerId != null && !consumerId.isEmpty()) {
             consumer.setConsumerId(consumerId);
@@ -70,10 +79,11 @@ public class StoreConsumerMain {
                 }
             });
         }
-        // SIGTERM has to take the graceful path — drain the delivered offsets, then
-        // hand the leases back — because that is exactly the scale-down being measured:
-        // a peer adopts on the released lease instead of waiting out its expiry. The
-        // flag keeps this and the normal exit from running the sequence twice.
+        // Under orderly, SIGTERM has to take the graceful path — drain the delivered offsets,
+        // then hand the leases back — because that is exactly the scale-down being measured: a
+        // peer adopts on the released lease instead of waiting out its expiry. Under concurrent
+        // there is no lease to release, so the peer simply adopts on the next reconcile pass.
+        // The flag keeps this and the normal exit from running the sequence twice.
         AtomicBoolean closed = new AtomicBoolean();
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             if (closed.compareAndSet(false, true)) {

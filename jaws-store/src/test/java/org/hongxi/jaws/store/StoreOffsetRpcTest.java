@@ -25,9 +25,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * and commit round trips including the increaseOnly rule, the pump committing
  * what it consumed, the two rules a consumer's position rests on — a group with a
  * stored offset resumes there, a group the broker has never seen starts at the queue
- * tail instead of replaying the backlog — and the exclusive lease that fences them:
- * a second consumer of the same queue refused at attach, and a superseded holder whose pulls
- * and commits the broker turns away after handover.
+ * tail instead of replaying the backlog — and, under ordered consumption, the exclusive
+ * lease that fences it: a second consumer of the same queue refused at attach, and a
+ * superseded holder whose pulls and commits the broker turns away after handover.
  */
 class StoreOffsetRpcTest {
 
@@ -68,18 +68,6 @@ class StoreOffsetRpcTest {
         config.setMaxMessageSize(4096);
         config.setHoldScanIntervalMillis(50);
         return config;
-    }
-
-    /**
-     * Take a queue's lease over the wire so a subsequent offset commit is inside the
-     * fence. The offset tests are about commit/query semantics, not exclusivity, so
-     * each just attaches a lone consumer before writing progress.
-     */
-    private static void claimFor(StoreService service, String group, String topic, int queueId, String consumerId)
-            throws Exception {
-        assertTrue(service.claimLeaseAsync(group, topic, queueId, consumerId, 30_000)
-                        .get(5, TimeUnit.SECONDS).isGranted(),
-                "a lone consumer must win an unheld lease");
     }
 
     /**
@@ -128,24 +116,22 @@ class StoreOffsetRpcTest {
             assertFalse(absent.isFound(), "an untouched group must read as not found");
             assertEquals(-1L, absent.getOffset());
 
-            claimFor(service, "g1", "demo", 0, "c-g1");
-            assertEquals(5L, service.commitOffsetAsync("g1", "c-g1", "demo", 0, 5L, true)
+            assertEquals(5L, service.commitOffsetAsync("g1", "c-g1", "demo", 0, 5L, true, false)
                     .get(5, TimeUnit.SECONDS).getOffset());
             assertEquals(5L, service.queryOffsetAsync("g1", "demo", 0).get(5, TimeUnit.SECONDS).getOffset());
 
             // increaseOnly: the reply reports where the group actually stands.
-            OffsetResult lost = service.commitOffsetAsync("g1", "c-g1", "demo", 0, 3L, true).get(5, TimeUnit.SECONDS);
+            OffsetResult lost = service.commitOffsetAsync("g1", "c-g1", "demo", 0, 3L, true, false).get(5, TimeUnit.SECONDS);
             assertTrue(lost.isFound());
             assertEquals(5L, lost.getOffset(), "a lagging commit must not rewind the group");
 
             // A deliberate reset may go backwards.
-            assertEquals(2L, service.commitOffsetAsync("g1", "c-g1", "demo", 0, 2L, false)
+            assertEquals(2L, service.commitOffsetAsync("g1", "c-g1", "demo", 0, 2L, false, false)
                     .get(5, TimeUnit.SECONDS).getOffset());
 
             // Groups are isolated, and a stored 0 stays distinguishable from absence.
             assertFalse(service.queryOffsetAsync("g2", "demo", 0).get(5, TimeUnit.SECONDS).isFound());
-            claimFor(service, "g2", "demo", 0, "c-g2");
-            assertEquals(0L, service.commitOffsetAsync("g2", "c-g2", "demo", 0, 0L, true)
+            assertEquals(0L, service.commitOffsetAsync("g2", "c-g2", "demo", 0, 0L, true, false)
                     .get(5, TimeUnit.SECONDS).getOffset());
             assertTrue(service.queryOffsetAsync("g2", "demo", 0).get(5, TimeUnit.SECONDS).isFound());
         } finally {
@@ -177,8 +163,7 @@ class StoreOffsetRpcTest {
             assertEquals(3L, service.maxOffsetAsync("tail", 0).get(5, TimeUnit.SECONDS));
 
             // A commit records a group's position; it does not move the log.
-            claimFor(service, "g1", "tail", 0, "c-tail");
-            service.commitOffsetAsync("g1", "c-tail", "tail", 0, 99L, true).get(5, TimeUnit.SECONDS);
+            service.commitOffsetAsync("g1", "c-tail", "tail", 0, 99L, true, false).get(5, TimeUnit.SECONDS);
             assertEquals(3L, service.maxOffsetAsync("tail", 0).get(5, TimeUnit.SECONDS));
             assertEquals(0L, service.maxOffsetAsync("tail", 1).get(5, TimeUnit.SECONDS));
         } finally {
@@ -302,8 +287,7 @@ class StoreOffsetRpcTest {
         StoreBroker first = new StoreBroker(config, freePort());
         first.start();
         ReferenceConfig<StoreService> ref = storeReference("127.0.0.1:" + first.getPort());
-        claimFor(ref.getRef(), "g1", "demo", 0, "c-restart");
-        ref.getRef().commitOffsetAsync("g1", "c-restart", "demo", 0, 17L, true).get(5, TimeUnit.SECONDS);
+        ref.getRef().commitOffsetAsync("g1", "c-restart", "demo", 0, 17L, true, false).get(5, TimeUnit.SECONDS);
         ref.destroy();
         first.shutdown();
 
@@ -334,8 +318,7 @@ class StoreOffsetRpcTest {
         ReferenceConfig<StoreService> refA = storeReference("127.0.0.1:" + brokerA.getPort());
         ReferenceConfig<StoreService> refB = storeReference("127.0.0.1:" + brokerB.getPort());
         try {
-            claimFor(refA.getRef(), "shared", "same", 0, "c-pair");
-            refA.getRef().commitOffsetAsync("shared", "c-pair", "same", 0, 4L, true).get(5, TimeUnit.SECONDS);
+            refA.getRef().commitOffsetAsync("shared", "c-pair", "same", 0, 4L, true, false).get(5, TimeUnit.SECONDS);
 
             assertEquals(4L, refA.getRef().queryOffsetAsync("shared", "same", 0).get(5, TimeUnit.SECONDS).getOffset());
             assertFalse(refB.getRef().queryOffsetAsync("shared", "same", 0).get(5, TimeUnit.SECONDS).isFound(),
@@ -351,24 +334,26 @@ class StoreOffsetRpcTest {
     }
 
     /**
-     * The user-facing consequence of the lease: while the first StoreConsumer holds a
-     * queue, a second one pointed at that same queue cannot attach, so exclusivity is
-     * enforced rather than advised. A clean shutdown hands the queue back and the next
-     * instance takes it, resuming at the committed offset instead of replaying.
+     * The user-facing consequence of the lease under ordered consumption: while the
+     * first StoreConsumer holds a queue, a second orderly consumer pointed at that same
+     * queue cannot attach, so exclusivity is enforced rather than advised. A clean
+     * shutdown hands the queue back and the next instance takes it, resuming at the
+     * committed offset instead of replaying.
      *
-     * <p>The unit being enforced is the queue, not the group. Direct mode claims every
-     * queue this instance subscribes, and both consumers here want the same one, which is
-     * why the second aborts; nothing anywhere counts consumers per group, so two
-     * same-group instances on different queues are each granted even without a registry.
+     * <p>The unit being enforced is the queue, not the group. Direct-mode ordered claims
+     * every queue this instance subscribes, and both consumers here want the same one,
+     * which is why the second aborts; nothing anywhere counts consumers per group.
      */
     @Test
-    void concurrentConsumerOfTheSameQueueIsRejectedAtAttach() throws Exception {
+    void secondOrderlyConsumerOfTheSameQueueIsRejectedAtAttach() throws Exception {
         StoreBroker broker = new StoreBroker(config("excl", "excl-broker"), freePort());
         broker.start();
         String url = "127.0.0.1:" + broker.getPort();
         StoreProducer producer = new StoreProducer(url);
         StoreConsumer holder = new StoreConsumer(url, "excl-group");
         StoreConsumer interloper = new StoreConsumer(url, "excl-group");
+        holder.setOrderly(true);
+        interloper.setOrderly(true);
         try {
             CountDownLatch latch = new CountDownLatch(3);
             holder.subscribe("excl", 0, messages -> messages.forEach(m -> latch.countDown()));
@@ -385,7 +370,7 @@ class StoreOffsetRpcTest {
             AtomicInteger interloperGot = new AtomicInteger();
             interloper.subscribe("excl", 0, messages -> interloperGot.addAndGet(messages.size()));
             assertThrows(IllegalStateException.class, interloper::start,
-                    "a concurrent consumer of the same queue must be rejected, not served a duplicate stream");
+                    "a concurrent orderly consumer of the same queue must be rejected, not served a duplicate stream");
             Thread.sleep(800);
             assertEquals(0, interloperGot.get(), "the rejected consumer never pulls");
 
@@ -393,6 +378,7 @@ class StoreOffsetRpcTest {
             // the committed offset — no replay, because the record was never lost.
             holder.shutdown();
             StoreConsumer successor = new StoreConsumer(url, "excl-group");
+            successor.setOrderly(true);
             AtomicInteger redelivered = new AtomicInteger();
             successor.subscribe("excl", 0, messages -> redelivered.addAndGet(messages.size()));
             successor.start();
@@ -402,6 +388,47 @@ class StoreOffsetRpcTest {
         } finally {
             holder.shutdown();
             interloper.shutdown();
+            producer.shutdown();
+            broker.shutdown();
+        }
+    }
+
+    /**
+     * The concurrent path's contrasting shape: with no lease, two same-group consumers
+     * of the same queue both start (no rejection) and both may read the queue — the
+     * at-least-once duplicate a RocketMQ CLUSTERING group accepts during a convergence
+     * window, and the trade for not waiting out a lease when a holder dies.
+     */
+    @Test
+    void twoConcurrentConsumersOfTheSameQueueAreBothServed() throws Exception {
+        StoreBroker broker = new StoreBroker(config("dup", "dup-broker"), freePort());
+        broker.start();
+        String url = "127.0.0.1:" + broker.getPort();
+        StoreProducer producer = new StoreProducer(url);
+        StoreConsumer first = new StoreConsumer(url, "dup-group");
+        StoreConsumer second = new StoreConsumer(url, "dup-group");
+        try {
+            AtomicInteger firstGot = new AtomicInteger();
+            AtomicInteger secondGot = new AtomicInteger();
+            first.subscribe("dup", 0, messages -> firstGot.addAndGet(messages.size()));
+            second.subscribe("dup", 0, messages -> secondGot.addAndGet(messages.size()));
+            first.start();
+            // No claim on the concurrent path, so the second starting next to the first
+            // is served rather than rejected — the whole point of dropping the lease here.
+            second.start();
+            for (int i = 0; i < 4; i++) {
+                assertEquals(PutStatus.PUT_OK, producer.sendSync(StoreMessage.of("dup", 0, "d-" + i)).getStatus());
+            }
+            long deadline = System.currentTimeMillis() + 6000;
+            while ((firstGot.get() == 0 || secondGot.get() == 0) && System.currentTimeMillis() < deadline) {
+                Thread.sleep(100);
+            }
+            assertTrue(firstGot.get() > 0, "the first concurrent consumer is served");
+            assertTrue(secondGot.get() > 0, "the second concurrent consumer of the same queue is also served");
+            assertTrue(broker.getLeaseStore().size() == 0, "the concurrent path claims no lease");
+        } finally {
+            first.shutdown();
+            second.shutdown();
             producer.shutdown();
             broker.shutdown();
         }
@@ -429,8 +456,8 @@ class StoreOffsetRpcTest {
         try {
             assertTrue(service.claimLeaseAsync("fg", "fence", 0, "c1", 1000).get(5, TimeUnit.SECONDS).isGranted());
             assertEquals(PullStatus.FOUND,
-                    service.pullAsync("fg", "c1", "fence", 0, 0, 10, 0).get(5, TimeUnit.SECONDS).getStatus());
-            assertEquals(2L, service.commitOffsetAsync("fg", "c1", "fence", 0, 2L, true)
+                    service.pullAsync("fg", "c1", "fence", 0, 0, 10, 0, true).get(5, TimeUnit.SECONDS).getStatus());
+            assertEquals(2L, service.commitOffsetAsync("fg", "c1", "fence", 0, 2L, true, true)
                     .get(5, TimeUnit.SECONDS).getOffset());
 
             assertFalse(service.claimLeaseAsync("fg", "fence", 0, "c2", 1000).get(5, TimeUnit.SECONDS).isGranted(),
@@ -441,14 +468,14 @@ class StoreOffsetRpcTest {
                     "the lapsed queue is takeable");
 
             assertEquals(PullStatus.NOT_LEASED,
-                    service.pullAsync("fg", "c1", "fence", 0, 0, 10, 0).get(5, TimeUnit.SECONDS).getStatus(),
+                    service.pullAsync("fg", "c1", "fence", 0, 0, 10, 0, true).get(5, TimeUnit.SECONDS).getStatus(),
                     "the superseded consumer's pull is turned away");
-            service.commitOffsetAsync("fg", "c1", "fence", 0, 99L, true).get(5, TimeUnit.SECONDS);
+            service.commitOffsetAsync("fg", "c1", "fence", 0, 99L, true, true).get(5, TimeUnit.SECONDS);
             assertEquals(2L, broker.getOffsetStore().queryOffset("fg", "fence", 0),
                     "a zombie commit must not advance the group");
 
             assertEquals(PullStatus.FOUND,
-                    service.pullAsync("fg", "c2", "fence", 0, 0, 10, 0).get(5, TimeUnit.SECONDS).getStatus(),
+                    service.pullAsync("fg", "c2", "fence", 0, 0, 10, 0, true).get(5, TimeUnit.SECONDS).getStatus(),
                     "the new holder acts freely");
         } finally {
             ref.destroy();

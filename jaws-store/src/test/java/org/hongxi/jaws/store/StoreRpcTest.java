@@ -198,9 +198,10 @@ class StoreRpcTest {
     /**
      * Regression for shutdown noise: when a broker is already gone the lease hand-back
      * cannot land, and its in-memory lease dies with it — an expected outcome, not a
-     * fault. Attaching a direct-mode consumer then taking the broker down before
+     * fault. Attaching a direct-mode ordered consumer then taking the broker down before
      * consumer.shutdown() reproduces the path that used to log a WARN with a stack. The
-     * release must instead take the quiet debug skip, producing no WARN at all.
+     * release must instead take the quiet debug skip, producing no WARN at all. Only the
+     * ordered path holds a lease to hand back, so the consumer is set orderly here.
      */
     @Test
     void shutdownAgainstDownBrokerSkipsLeaseReleaseQuietly() throws Exception {
@@ -211,6 +212,7 @@ class StoreRpcTest {
         broker.start();
         String directUrl = "127.0.0.1:" + port;
         StoreConsumer consumer = new StoreConsumer(directUrl, "quiet-shutdown-group");
+        consumer.setOrderly(true);
 
         // Capture StoreConsumer's own log while the shutdown path runs.
         Logger log = (Logger) LoggerFactory.getLogger(StoreConsumer.class);
@@ -255,6 +257,48 @@ class StoreRpcTest {
     }
 
     /**
+     * The concurrent path holds no lease, so there is nothing to hand back on shutdown. A
+     * direct-mode consumer that is not orderly attaches and pumps without ever claiming, the
+     * broker's lease table stays empty while it runs, and its clean stop sends no release —
+     * locking the narrowed semantics that exclusivity is an ordered-consumption feature only.
+     */
+    @Test
+    void concurrentConsumerClaimsNoLeaseAndReleasesNone() throws Exception {
+        StoreConfig config = config("store-no-lease");
+        int port = freePort();
+        StoreBroker broker = new StoreBroker(config, port);
+        broker.start();
+        String directUrl = "127.0.0.1:" + port;
+        StoreProducer producer = new StoreProducer(directUrl);
+        StoreConsumer consumer = new StoreConsumer(directUrl, "no-lease-group");
+        consumer.setOrderly(false);
+        try {
+            AtomicInteger delivered = new AtomicInteger();
+            CountDownLatch latch = new CountDownLatch(3);
+            consumer.subscribe("no-lease", 0, messages -> {
+                delivered.addAndGet(messages.size());
+                messages.forEach(m -> latch.countDown());
+            });
+            consumer.start();
+            assertEquals(0, broker.getLeaseStore().size(),
+                    "a concurrent consumer claims no lease");
+            for (int i = 0; i < 3; i++) {
+                assertEquals(PutStatus.PUT_OK,
+                        producer.sendSync(StoreMessage.of("no-lease", 0, "n-" + i)).getStatus());
+            }
+            assertTrue(latch.await(10, TimeUnit.SECONDS), "the concurrent consumer must still consume");
+            assertEquals(0, broker.getLeaseStore().size(), "consuming never created a lease");
+            consumer.shutdown();
+            assertEquals(0, broker.getLeaseStore().size(),
+                    "a concurrent shutdown neither claims nor releases anything");
+        } finally {
+            consumer.shutdown();
+            producer.shutdown();
+            broker.shutdown();
+        }
+    }
+
+    /**
      * A graceful shutdown must leave the group's stored offset equal to what the listener has
      * already seen, with no settle wait after shutdown() returns: that return is the moment by
      * which the delivered progress must already stand in the broker's table. The drain in
@@ -265,7 +309,8 @@ class StoreRpcTest {
      * first. The window is real but needs the release to get ahead of the commit — forcing that
      * order lost 11 of 20 rounds, and lost them silently, since a fenced commit answers with the
      * offset that currently stands instead of failing. So this test guards the contract; it does
-     * not reproduce the race by itself.
+     * not reproduce the race by itself. The release that competes with the drain only exists on
+     * the ordered path, so the consumer is set orderly.
      */
     @Test
     void gracefulShutdownFlushesTheDeliveredProgress() throws Exception {
@@ -278,6 +323,7 @@ class StoreRpcTest {
             String directUrl = "127.0.0.1:" + port;
             StoreProducer producer = new StoreProducer(directUrl);
             StoreConsumer consumer = new StoreConsumer(directUrl, "drain-group");
+            consumer.setOrderly(true);
             try {
                 AtomicInteger delivered = new AtomicInteger();
                 CountDownLatch latch = new CountDownLatch(total);
