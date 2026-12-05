@@ -238,6 +238,31 @@ class HarborClientTest {
     }
 
     /**
+     * {@code recover()} ends the old stream itself; that end event must not be read as
+     * a spontaneous loss and queue a second recovery. A second recovery closes the
+     * stream the first just rebuilt, tearing the session down twice and replaying into
+     * the gap — a window in which a subscriber can be left without its push.
+     */
+    @Test
+    void recoveryDoesNotRetriggerItselfFromTheStreamItEnded() throws Exception {
+        try (HarborClient client = new HarborClient(HarborClientConfig
+                .of("127.0.0.1", port).withKeepAliveMillis(60_000))) {
+            client.registerInstance("self-recover", instance("127.0.0.1", 9980));
+            awaitTrue(() -> nacosInstances("self-recover").size() == 1, 5_000);
+
+            int before = client.connection().recoveryCount();
+            for (int round = 0; round < 3; round++) {
+                client.connection().recover();
+                // Long enough for the ended stream's callback to reach the keep-alive
+                // executor; a self-triggered recovery would already have run by now.
+                Thread.sleep(400);
+            }
+            assertEquals(before + 3, client.connection().recoveryCount(),
+                    "recover() queued extra recoveries from the streams it ended itself");
+        }
+    }
+
+    /**
      * Starting up must survive any random start node, not just the healthy one.
      * <p>
      * A registry URL may carry backup addresses while only one node is actually up,

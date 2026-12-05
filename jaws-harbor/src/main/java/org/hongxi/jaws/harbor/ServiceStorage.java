@@ -1,5 +1,6 @@
 package org.hongxi.jaws.harbor;
 
+import org.hongxi.jaws.common.VisibleForTesting;
 import org.hongxi.jaws.harbor.model.ClientSyncData;
 import org.hongxi.jaws.harbor.model.Instance;
 import org.hongxi.jaws.harbor.model.ServiceKey;
@@ -76,6 +77,19 @@ public class ServiceStorage {
      * {@link #buildServiceInfo}.
      */
     private final Map<ServiceKey, ServiceInfo> serviceDataIndexes = new ConcurrentHashMap<>();
+
+    /**
+     * Guards the read cache: {@link #serviceDataIndexes} and {@link #serviceCacheEpochs}
+     * are only ever touched inside it. Pairing the invalidation with an epoch bump is
+     * what keeps a slow build from writing a pre-change snapshot back after the change
+     * already cleared the cache — that stale entry would then be served to every later
+     * read and re-pushed, and a nacos-client drops any push older than what it already
+     * holds, so the wrong list would never heal on its own.
+     */
+    private final Object serviceCacheLock = new Object();
+
+    /** Per-service invalidation count; read and written only under {@link #serviceCacheLock}. */
+    private final Map<ServiceKey, Long> serviceCacheEpochs = new HashMap<>();
 
     private final ConnectionManager connectionManager;
 
@@ -544,9 +558,13 @@ public class ServiceStorage {
      */
     public ServiceInfo buildServiceInfo(String namespace, String group, String serviceName) {
         ServiceKey key = ServiceKey.of(namespace, group, serviceName);
-        ServiceInfo cached = serviceDataIndexes.get(key);
-        if (cached != null) {
-            return cached;
+        long epoch;
+        synchronized (serviceCacheLock) {
+            ServiceInfo cached = serviceDataIndexes.get(key);
+            if (cached != null) {
+                return stampLastRefTime(cached);
+            }
+            epoch = serviceCacheEpochs.getOrDefault(key, 0L);
         }
 
         List<Instance> instances = aggregateInstances(key);
@@ -578,8 +596,36 @@ public class ServiceStorage {
             hosts.add(host);
         }
         info.setHosts(hosts);
-        serviceDataIndexes.put(key, info);
+        beforeCacheWrite();
+        synchronized (serviceCacheLock) {
+            // Keep the snapshot only when the service did not change while it was being
+            // assembled; a changed service gets the fresh list back, but not cached.
+            long invalidations = serviceCacheEpochs.getOrDefault(key, 0L);
+            if (invalidations == epoch) {
+                serviceDataIndexes.putIfAbsent(key, info);
+            }
+            ServiceInfo settled = serviceDataIndexes.get(key);
+            return stampLastRefTime(settled != null ? settled : info);
+        }
+    }
+
+    /**
+     * The wire timestamp means "as of this read", not "as of the build". A snapshot can
+     * be one change behind for a few milliseconds, and nacos-client discards any reply
+     * or push whose lastRefTime is older than the copy it already holds — stamping on
+     * every hand-out lets the client accept it and the next change's push correct it.
+     */
+    private static ServiceInfo stampLastRefTime(ServiceInfo info) {
+        info.setLastRefTime(System.currentTimeMillis());
         return info;
+    }
+
+    /**
+     * Test seam: called after a snapshot is assembled and before it may enter the
+     * cache. Production behaviour is a no-op.
+     */
+    @VisibleForTesting
+    void beforeCacheWrite() {
     }
 
     /**
@@ -1021,7 +1067,10 @@ public class ServiceStorage {
     }
 
     private void invalidateServiceCache(ServiceKey serviceKey) {
-        serviceDataIndexes.remove(serviceKey);
+        synchronized (serviceCacheLock) {
+            serviceDataIndexes.remove(serviceKey);
+            serviceCacheEpochs.merge(serviceKey, 1L, Long::sum);
+        }
     }
 
     /**

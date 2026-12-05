@@ -38,6 +38,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 
@@ -94,6 +95,9 @@ final class HarborConnection implements Closeable {
     private final AtomicLong lastActivity = new AtomicLong(System.currentTimeMillis());
 
     private final ScheduledExecutorService keepAliveScheduler;
+
+    /** How many times {@link #recover()} has run; lets tests catch self-triggered recoveries. */
+    private final AtomicInteger recoveries = new AtomicInteger();
 
     /** Replaced on every attempt: a completed subject cannot be reopened. */
     private volatile StreamSubject<Object> outbound;
@@ -222,12 +226,18 @@ final class HarborConnection implements Closeable {
         if (closed) {
             return;
         }
+        recoveries.incrementAndGet();
         log.info("[harbor-client] recovering connection connId={}", connectionId);
         // End the old request stream first. Its absence is how harbor learns the
         // previous connection is gone; skipping it would leave that session — and
         // everything registered under its id — to age out in the watchdog instead.
+        // Detaching the identity before ending it matters: recover() is the one who
+        // closes this stream, so its end callback must not be taken for a spontaneous
+        // loss and queue a second recovery — that one would close the stream this call
+        // is about to rebuild, tearing the session down twice and replaying into the gap.
         StreamSubject<Object> previous = outbound;
         if (previous != null) {
+            outbound = null;
             try {
                 previous.onCompleted();
             } catch (Exception e) {
@@ -246,6 +256,11 @@ final class HarborConnection implements Closeable {
         // Otherwise walk the node list, which is what makes losing a node survivable.
         establish();
         replayHook.run();
+    }
+
+    /** Test view of how many recoveries have run. */
+    int recoveryCount() {
+        return recoveries.get();
     }
 
     /**
