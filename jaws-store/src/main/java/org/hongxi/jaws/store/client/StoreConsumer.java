@@ -13,6 +13,7 @@ import org.hongxi.jaws.store.OffsetResult;
 import org.hongxi.jaws.store.PullResult;
 import org.hongxi.jaws.store.StoreBroker;
 import org.hongxi.jaws.store.StoreService;
+import org.hongxi.jaws.store.TagCode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -223,7 +224,12 @@ public class StoreConsumer {
     private volatile boolean stopped;
 
     /** A subscription as declared by the user, expanded per broker at runtime. */
-    private record Template(String topic, int queueId, MessageListener listener) {
+    private record Template(String topic, int queueId, MessageListener listener,
+                           long[] tagsCodes, Set<String> tags) {
+    }
+
+    /** A parsed subscription expression: match-all when both are null. */
+    private record SubscriptionFilter(long[] tagsCodes, Set<String> tags) {
     }
 
     private record BrokerConnection(String address, ReferenceConfig<StoreService> referenceConfig,
@@ -235,6 +241,10 @@ public class StoreConsumer {
         final String topic;
         final int queueId;
         final MessageListener listener;
+        /** Broker coarse-filter set pushed on each pull; null = match-all. */
+        final long[] tagsCodes;
+        /** Original tag text for the consumer's precise match; null = match-all. */
+        final Set<String> tags;
         volatile long pullOffset;
         /**
          * Highest queue offset already handed to the listener — the progress a graceful stop
@@ -248,11 +258,13 @@ public class StoreConsumer {
         volatile boolean active = true;
         final AtomicInteger cachedCount = new AtomicInteger(0);
 
-        Subscription(BrokerConnection broker, String topic, int queueId, MessageListener listener) {
+        Subscription(BrokerConnection broker, Template template) {
             this.broker = broker;
-            this.topic = topic;
-            this.queueId = queueId;
-            this.listener = listener;
+            this.topic = template.topic();
+            this.queueId = template.queueId();
+            this.listener = template.listener();
+            this.tagsCodes = template.tagsCodes();
+            this.tags = template.tags();
         }
     }
 
@@ -280,9 +292,59 @@ public class StoreConsumer {
         this.consumerGroup = consumerGroup;
     }
 
-    /** Static subscription; call before {@link #start()}. Applies to every broker. */
+    /** Static subscription; call before {@link #start()}. Applies to every broker. Matches all tags. */
     public void subscribe(String topic, int queueId, MessageListener listener) {
-        templates.put(topic + "@" + queueId, new Template(topic, queueId, listener));
+        subscribe(topic, queueId, "*", listener);
+    }
+
+    /**
+     * Subscribe with a tag expression: {@code "*"} matches everything, otherwise a
+     * {@code ||}-separated set ({@code "orderA||orderB"}) matched against each message's
+     * single tag. The set is hashed once here into a {@code tagsCode} array the broker
+     * coarse-filters on, and kept as text for this consumer's precise match — mirroring
+     * RocketMQ's two-stage filter. Messages carrying no tag match only {@code "*"}.
+     */
+    public void subscribe(String topic, int queueId, String subExpression, MessageListener listener) {
+        SubscriptionFilter filter = parseFilter(topic, subExpression);
+        templates.put(topic + "@" + queueId,
+                new Template(topic, queueId, listener, filter.tagsCodes(), filter.tags()));
+    }
+
+    private static SubscriptionFilter parseFilter(String topic, String subExpression) {
+        if (subExpression == null || subExpression.trim().isEmpty() || "*".equals(subExpression.trim())) {
+            return new SubscriptionFilter(null, null);
+        }
+        Set<String> tags = new HashSet<>();
+        for (String part : subExpression.split("\\|\\|")) {
+            String tag = part.trim();
+            if (!tag.isEmpty()) {
+                tags.add(tag);
+            }
+        }
+        if (tags.isEmpty()) {
+            return new SubscriptionFilter(null, null);
+        }
+        long[] codes = new long[tags.size()];
+        int i = 0;
+        for (String tag : tags) {
+            codes[i++] = TagCode.of(topic, tag);
+        }
+        return new SubscriptionFilter(codes, tags);
+    }
+
+    /**
+     * Consumer-side precise match (RocketMQ's second filter stage): the broker returned
+     * these on hash match, so re-check each message's original tag against the
+     * subscription's text set to drop the rare hash collisions.
+     */
+    private static List<MessageView> preciseFilter(List<MessageView> messages, Set<String> tags) {
+        List<MessageView> matched = new ArrayList<>(messages.size());
+        for (MessageView view : messages) {
+            if (view.getTags() != null && tags.contains(view.getTags())) {
+                matched.add(view);
+            }
+        }
+        return matched;
     }
 
     public void start() {
@@ -458,7 +520,7 @@ public class StoreConsumer {
         }
         brokers.put(address, connection);
         for (Template template : claimed) {
-            Subscription subscription = new Subscription(connection, template.topic(), template.queueId(), template.listener());
+            Subscription subscription = new Subscription(connection, template);
             subscription.pullOffset = starts.get(template.topic() + "@" + template.queueId());
             subscriptions.put(subscriptionKey(brokerName, template.topic(), template.queueId()), subscription);
             pumpExecutor.execute(() -> pump(subscription));
@@ -996,7 +1058,7 @@ public class StoreConsumer {
             log.warn("Rebalance won {} but could not read where it starts, handing it back", key, e);
             return;
         }
-        Subscription subscription = new Subscription(connection, template.topic(), template.queueId(), template.listener());
+        Subscription subscription = new Subscription(connection, template);
         subscription.pullOffset = starts.get(template.topic() + "@" + template.queueId());
         subscriptions.put(key, subscription);
         pumpExecutor.execute(() -> pump(subscription));
@@ -1059,7 +1121,7 @@ public class StoreConsumer {
         }
         subscription.broker.storeService().pullAsync(consumerGroup, consumerId, subscription.topic,
                         subscription.queueId, subscription.pullOffset,
-                        pullBatchSize, suspendTimeoutMillis, orderly)
+                        pullBatchSize, suspendTimeoutMillis, orderly, subscription.tagsCodes)
                 .whenComplete((result, ex) -> onPullResult(subscription, result, ex));
     }
 
@@ -1078,17 +1140,23 @@ public class StoreConsumer {
             case FOUND -> {
                 long nextOffset = result.getNextBeginOffset();
                 subscription.pullOffset = nextOffset;
-                List<MessageView> messages = result.getMessages();
-                subscription.cachedCount.addAndGet(messages.size());
+                List<MessageView> raw = result.getMessages();
+                // Broker answers on hash match only; re-match on the original tag text to
+                // absorb collisions. match-all (tags null) keeps every message as-is.
+                List<MessageView> messages = subscription.tags == null
+                        ? raw : preciseFilter(raw, subscription.tags);
+                subscription.cachedCount.addAndGet(raw.size());
                 consumeExecutor.execute(() -> {
                     try {
-                        subscription.listener.onMessage(messages);
+                        if (!messages.isEmpty()) {
+                            subscription.listener.onMessage(messages);
+                        }
                     } catch (Throwable t) {
                         log.error("Listener failed for {}@{}@{}, offset not advanced",
                                 brokerName, subscription.topic, subscription.queueId, t);
                         return;
                     }
-                    subscription.cachedCount.addAndGet(-messages.size());
+                    subscription.cachedCount.addAndGet(-raw.size());
                     subscription.deliveredOffset = nextOffset;
                     commitOffset(subscription, nextOffset, true);
                 });
@@ -1098,6 +1166,16 @@ public class StoreConsumer {
                 // Short polling: an empty read returns instantly, so flag the tail to
                 // back off. Long polling blocks the round-trip up to the hold window,
                 // which is itself the throttle, so no backoff is needed there.
+                emptyShortPoll = suspendTimeoutMillis <= 0;
+            }
+            case NO_MATCHED_MSG -> {
+                // New units existed but this subscription's tags excluded them all. Advance
+                // past the scanned region (the broker already moved nextBeginOffset) and land
+                // that progress — these belong to other tags, so the group owns the skip; not
+                // committing would rescan them forever. Long polling blocks, so no backoff.
+                subscription.pullOffset = result.getNextBeginOffset();
+                subscription.deliveredOffset = result.getNextBeginOffset();
+                commitOffset(subscription, result.getNextBeginOffset(), true);
                 emptyShortPoll = suspendTimeoutMillis <= 0;
             }
             case OFFSET_ILLEGAL -> {

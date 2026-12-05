@@ -8,8 +8,13 @@ import java.nio.ByteBuffer;
 
 /**
  * The logical index of one topic-queue: fixed 20-byte units
- * (commitLogOffset 8B + size 4B + tagsCode 8B reserved), so locating
+ * (commitLogOffset 8B + size 4B + tagsCode 8B), so locating
  * queueOffset N is array-style addressing at N * 20 — no parsing, no search.
+ *
+ * <p>The tagsCode slot holds the tag's hash (see {@link TagCode}), written by
+ * reput and read back on pull for the broker's coarse filter: a pull whose
+ * subscription excludes a unit never fetches it from the CommitLog. That is the
+ * whole point of keeping the code in a fixed-size, array-addressable index.
  *
  * <p>The CQ is a derived artifact: it has its own relaxed flush ticker, no
  * durability promise, and is rebuilt by replaying the CommitLog on restart.
@@ -42,9 +47,10 @@ public class ConsumeQueue {
     /**
      * Write one index unit at queueOffset * 20. Units may arrive out of
      * physical order across queues, but each unit lands at its own logical
-     * slot, so the write position only advances by max.
+     * slot, so the write position only advances by max. The tagsCode is the
+     * coarse-filter hash for this record (0 when untagged).
      */
-    public boolean putMessagePositionInfo(long commitLogOffset, int size, long queueOffset) {
+    public boolean putMessagePositionInfo(long commitLogOffset, int size, long queueOffset, long tagsCode) {
         long bytePos = queueOffset * CQ_STORE_UNIT_SIZE;
         MappedFile mappedFile = mappedFileQueue.getLastMappedFile(bytePos);
         if (mappedFile == null) {
@@ -54,7 +60,7 @@ public class ConsumeQueue {
         unitBuffer.clear();
         unitBuffer.putLong(commitLogOffset);
         unitBuffer.putInt(size);
-        unitBuffer.putLong(0L); // tagsCode reserved, no tag filtering in this engine
+        unitBuffer.putLong(tagsCode);
         mappedFile.putBytes((int) (bytePos % mappedFile.getFileSize()), unitBuffer.array());
         return true;
     }

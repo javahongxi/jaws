@@ -121,8 +121,10 @@ public class CommitLog {
      */
     public PutResult putMessage(StoreMessage message) {
         byte[] topicBytes = message.getTopic().getBytes(StandardCharsets.UTF_8);
-        int totalSize = MessageCodec.calTotalSize(message.getBody().length, topicBytes.length);
-        if (totalSize > config.getMaxMessageSize() || topicBytes.length > 255) {
+        byte[] tagBytes = message.getTags() == null
+                ? new byte[0] : message.getTags().getBytes(StandardCharsets.UTF_8);
+        int totalSize = MessageCodec.calTotalSize(message.getBody().length, topicBytes.length, tagBytes.length);
+        if (totalSize > config.getMaxMessageSize() || topicBytes.length > 255 || tagBytes.length > 255) {
             return new PutResult(PutStatus.MESSAGE_SIZE_EXCEEDED);
         }
 
@@ -195,7 +197,18 @@ public class CommitLog {
         byte[] topicBytes = new byte[topicLen];
         topicSlice.get(topicBytes);
         String topic = new String(topicBytes, StandardCharsets.UTF_8);
-        return new DispatchEntry(offset, size, topic, queueId, queueOffset, storeTimestamp);
+        // The tag follows the topic in the variable tail; parse it to fill the
+        // ConsumeQueue's coarse-filter slot. Untagged records leave tagsCode 0.
+        int tagLenPos = pos + 44 + bodyLen + 1 + topicLen;
+        int tagLen = mappedFile.getByte(tagLenPos) & 0xFF;
+        long tagsCode = 0L;
+        if (tagLen > 0) {
+            ByteBuffer tagSlice = mappedFile.selectMappedBuffer(tagLenPos + 1, tagLen);
+            byte[] tagBytes = new byte[tagLen];
+            tagSlice.get(tagBytes);
+            tagsCode = TagCode.of(topic, new String(tagBytes, StandardCharsets.UTF_8));
+        }
+        return new DispatchEntry(offset, size, topic, queueId, queueOffset, storeTimestamp, tagsCode);
     }
 
     /** Decode a full message view from a known physical offset and size. */

@@ -14,6 +14,7 @@ public class MessageView implements Serializable {
     private String topic;
     private int queueId;
     private byte[] body;
+    private String tags;
     private long queueOffset;
     private long commitLogOffset;
     private long storeTimestamp;
@@ -45,6 +46,14 @@ public class MessageView implements Serializable {
 
     public void setBody(byte[] body) {
         this.body = body;
+    }
+
+    public String getTags() {
+        return tags;
+    }
+
+    public void setTags(String tags) {
+        this.tags = tags;
     }
 
     public long getQueueOffset() {

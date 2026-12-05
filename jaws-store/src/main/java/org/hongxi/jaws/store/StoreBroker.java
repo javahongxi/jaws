@@ -208,7 +208,7 @@ public class StoreBroker {
         @Override
         public CompletableFuture<PullResult> pullAsync(String group, String consumerId, String topic, int queueId,
                                                        long offset, int maxCount, long suspendTimeoutMillis,
-                                                       boolean exclusive) {
+                                                       boolean exclusive, long[] tagsCodes) {
             // Lease fence ahead of the log walk, and only for ordered consumption:
             // an exclusive caller that does not hold this queue (never attached, or
             // superseded) is turned away with NOT_LEASED, and the request is never
@@ -218,7 +218,9 @@ public class StoreBroker {
             if (exclusive && !leaseStore.isHeld(group, topic, queueId, consumerId)) {
                 return CompletableFuture.completedFuture(new PullResult(PullStatus.NOT_LEASED, offset, 0, 0));
             }
-            return messageStore.getMessageAsync(topic, queueId, offset, maxCount, suspendTimeoutMillis);
+            // tagsCodes is the pushed-down subscription filter (null = match-all);
+            // the engine coarse-filters at the ConsumeQueue layer, never on tag text.
+            return messageStore.getMessageAsync(topic, queueId, offset, maxCount, suspendTimeoutMillis, tagsCodes);
         }
 
         @Override

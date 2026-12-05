@@ -131,7 +131,8 @@ public class MessageStore implements ReputMessageService.DispatchListener {
                 break;
             }
             findOrCreateConsumeQueue(entry.getTopic(), entry.getQueueId())
-                    .putMessagePositionInfo(entry.getCommitLogOffset(), entry.getSize(), entry.getQueueOffset());
+                    .putMessagePositionInfo(entry.getCommitLogOffset(), entry.getSize(), entry.getQueueOffset(),
+                            entry.getTagsCode());
             offset += entry.getSize();
             replayed++;
         }
@@ -239,16 +240,23 @@ public class MessageStore implements ReputMessageService.DispatchListener {
     @Override
     public boolean onDispatch(DispatchEntry entry) {
         ConsumeQueue consumeQueue = findOrCreateConsumeQueue(entry.getTopic(), entry.getQueueId());
-        if (!consumeQueue.putMessagePositionInfo(entry.getCommitLogOffset(), entry.getSize(), entry.getQueueOffset())) {
+        if (!consumeQueue.putMessagePositionInfo(entry.getCommitLogOffset(), entry.getSize(), entry.getQueueOffset(),
+                entry.getTagsCode())) {
             return false;
         }
-        pullRequestHoldService.notifyMessageArrive(entry.getTopic(), entry.getQueueId(), entry.getQueueOffset() + 1);
+        pullRequestHoldService.notifyMessageArrive(entry.getTopic(), entry.getQueueId(), entry.getQueueOffset() + 1,
+                entry.getTagsCode());
         return true;
     }
 
     private ConsumeQueue findOrCreateConsumeQueue(String topic, int queueId) {
         return consumeQueueTable.computeIfAbsent(CommitLog.topicQueueKey(topic, queueId),
                 k -> new ConsumeQueue(config.getStorePath(), topic, queueId, config.getMappedFileSizeConsumeQueue()));
+    }
+
+    /** UTF-8 byte length of a message's tag, 0 when untagged — mirrors the codec tail. */
+    private static int tagBytesLen(StoreMessage message) {
+        return message.getTags() == null ? 0 : message.getTags().getBytes(StandardCharsets.UTF_8).length;
     }
 
     /**
@@ -285,7 +293,7 @@ public class MessageStore implements ReputMessageService.DispatchListener {
         PutResult result = commitLog.putMessage(message);
         if (result.isOk() && config.isSyncFlush()) {
             int size = MessageCodec.calTotalSize(message.getBody().length,
-                    message.getTopic().getBytes(StandardCharsets.UTF_8).length);
+                    message.getTopic().getBytes(StandardCharsets.UTF_8).length, tagBytesLen(message));
             return commitLog.submitFlush(result.getCommitLogOffset() + size)
                     .thenApply(v -> result)
                     .exceptionally(ex -> new PutResult(PutStatus.FLUSH_TIMEOUT));
@@ -330,7 +338,7 @@ public class MessageStore implements ReputMessageService.DispatchListener {
             results.add(result);
             if (result.isOk()) {
                 int size = MessageCodec.calTotalSize(message.getBody().length,
-                        message.getTopic().getBytes(StandardCharsets.UTF_8).length);
+                        message.getTopic().getBytes(StandardCharsets.UTF_8).length, tagBytesLen(message));
                 maxEndOffset = Math.max(maxEndOffset, result.getCommitLogOffset() + size);
             }
         }
@@ -349,8 +357,23 @@ public class MessageStore implements ReputMessageService.DispatchListener {
         return CompletableFuture.completedFuture(results);
     }
 
-    /** Synchronous pull core: CQ addressing + CommitLog slice decode. */
+    /** Synchronous pull core: CQ addressing + CommitLog slice decode, match-all. */
     public PullResult getMessage(String topic, int queueId, long offset, int maxCount) {
+        return getMessage(topic, queueId, offset, maxCount, null);
+    }
+
+    /**
+     * Pull core with an optional tag coarse filter. {@code tagsCodes} {@code null}
+     * means match-all — the unfiltered path scans exactly {@code maxCount} units, the
+     * original behaviour. A non-null set filters AT THE INDEX LAYER: a unit whose
+     * tagsCode is absent is skipped without a CommitLog read, at most
+     * {@code filterScanMaxUnits} units are scanned per call, and {@code nextBeginOffset}
+     * advances past every SCANNED unit (matched or not) so the consumer resumes after
+     * them rather than rescanning — the correctness keel of filtered pulls. A scan that
+     * saw units but matched none is {@link PullStatus#NO_MATCHED_MSG}, distinct from
+     * {@link PullStatus#NO_NEW_MSG} (nothing past the offset at all).
+     */
+    public PullResult getMessage(String topic, int queueId, long offset, int maxCount, long[] tagsCodes) {
         ConsumeQueue consumeQueue = consumeQueueTable.get(CommitLog.topicQueueKey(topic, queueId));
         if (consumeQueue == null) {
             return new PullResult(PullStatus.NO_NEW_MSG, offset, 0, 0);
@@ -364,22 +387,50 @@ public class MessageStore implements ReputMessageService.DispatchListener {
         if (offset == maxOffset) {
             return new PullResult(PullStatus.NO_NEW_MSG, offset, minOffset, maxOffset);
         }
-        PullResult result = new PullResult(PullStatus.FOUND, offset, minOffset, maxOffset);
-        ByteBuffer indexBuffer = consumeQueue.getIndexBuffer(offset, maxCount);
+        boolean filter = tagsCodes != null;
+        // Match-all fetches exactly maxCount units; a filter fetches the scan window,
+        // capped so one high-selectivity pull cannot chase the whole tail for hits.
+        int scanUnits = filter
+                ? (int) Math.min(maxOffset - offset, config.getFilterScanMaxUnits())
+                : maxCount;
+        ByteBuffer indexBuffer = consumeQueue.getIndexBuffer(offset, scanUnits);
+        if (indexBuffer == null) {
+            return new PullResult(PullStatus.NO_NEW_MSG, offset, minOffset, maxOffset);
+        }
+        List<MessageView> messages = new ArrayList<>();
         long next = offset;
-        while (indexBuffer != null && indexBuffer.hasRemaining()) {
+        while (indexBuffer.hasRemaining()) {
             long commitLogOffset = indexBuffer.getLong();
             int size = indexBuffer.getInt();
-            indexBuffer.getLong(); // tagsCode reserved
-            MessageView view = commitLog.getMessage(commitLogOffset, size);
-            if (view == null) {
-                break;
+            long tagsCode = indexBuffer.getLong();
+            next++; // one unit scanned, matched or filtered — the offset moves past it
+            if (!filter || containsCode(tagsCodes, tagsCode)) {
+                MessageView view = commitLog.getMessage(commitLogOffset, size);
+                if (view == null) {
+                    break;
+                }
+                messages.add(view);
+                if (messages.size() >= maxCount) {
+                    break;
+                }
             }
-            result.getMessages().add(view);
-            next++;
         }
-        result.setNextBeginOffset(next);
+        // Unfiltered scans always yielded FOUND historically; a filtered scan that found
+        // only exclusions is NO_MATCHED_MSG so the pump can tell "scanned, skip" from
+        // "nothing new" while both keep advancing nextBeginOffset.
+        PullStatus status = messages.isEmpty() && filter ? PullStatus.NO_MATCHED_MSG : PullStatus.FOUND;
+        PullResult result = new PullResult(status, next, minOffset, maxOffset);
+        result.setMessages(messages);
         return result;
+    }
+
+    private static boolean containsCode(long[] codes, long code) {
+        for (long c : codes) {
+            if (c == code) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -388,9 +439,24 @@ public class MessageStore implements ReputMessageService.DispatchListener {
      */
     public CompletableFuture<PullResult> getMessageAsync(String topic, int queueId, long offset,
                                                          int maxCount, long suspendTimeoutMillis) {
+        return getMessageAsync(topic, queueId, offset, maxCount, suspendTimeoutMillis, null);
+    }
+
+    /**
+     * Long-polling pull with an optional tag filter. Both empty answers hold —
+     * {@code NO_NEW_MSG} and {@code NO_MATCHED_MSG} — but the hold registers at the
+     * offset the scan already advanced to, so a filtered pull that matched nothing does
+     * not rescan the excluded units when it wakes; only fresh arrivals are judged. The
+     * arrival wake is further narrowed per subscription in
+     * {@link PullRequestHoldService#notifyMessageArrive}: a hold is woken only by an
+     * arrival whose tagsCode its set accepts, so a busy non-matching producer cannot
+     * churn it.
+     */
+    public CompletableFuture<PullResult> getMessageAsync(String topic, int queueId, long offset,
+                                                         int maxCount, long suspendTimeoutMillis, long[] tagsCodes) {
         pullCount.incrementAndGet();
-        PullResult result = getMessage(topic, queueId, offset, maxCount);
-        if (result.getStatus() != PullStatus.NO_NEW_MSG || suspendTimeoutMillis <= 0) {
+        PullResult result = getMessage(topic, queueId, offset, maxCount, tagsCodes);
+        if (!isHoldable(result.getStatus()) || suspendTimeoutMillis <= 0) {
             return CompletableFuture.completedFuture(result);
         }
         if (pullRequestHoldService.isStopped()) {
@@ -398,16 +464,22 @@ public class MessageStore implements ReputMessageService.DispatchListener {
             // way out: a new hold here would never be woken, so answer at once.
             return CompletableFuture.completedFuture(result);
         }
+        long holdOffset = result.getNextBeginOffset();
         PullRequestHoldService.HoldRequest request =
-                new PullRequestHoldService.HoldRequest(topic, queueId, offset, maxCount, suspendTimeoutMillis);
+                new PullRequestHoldService.HoldRequest(topic, queueId, holdOffset, maxCount, suspendTimeoutMillis, tagsCodes);
         pullRequestHoldService.suspend(request);
         // re-check after registration: a message may have arrived between the
         // empty read and the suspend, whose notification we just missed — or
         // shutdown may have quiesced the table right before this request landed
-        if (getMaxOffsetInQueue(topic, queueId) > offset || pullRequestHoldService.isStopped()) {
+        if (getMaxOffsetInQueue(topic, queueId) > holdOffset || pullRequestHoldService.isStopped()) {
             pullRequestHoldService.wakeup(request, PullRequestHoldService.WakeupSource.RECHECK);
         }
         return request.future;
+    }
+
+    /** An empty read worth suspending: no new message, or new ones all filtered out. */
+    private static boolean isHoldable(PullStatus status) {
+        return status == PullStatus.NO_NEW_MSG || status == PullStatus.NO_MATCHED_MSG;
     }
 
     /**

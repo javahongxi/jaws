@@ -53,9 +53,18 @@ public interface StoreService {
      * entirely, so a concurrent consumer of the same queue is served regardless of
      * who (if anyone) holds the lease — at-least-once, the way RocketMQ's
      * concurrent consumption is served.
+     *
+     * <p>{@code tagsCodes} is the subscription's tag filter, precomputed on the
+     * client by {@link TagCode} so the broker only hashes once per stored unit and
+     * never sees tag text: {@code null} matches all, a non-null set coarse-filters
+     * at the ConsumeQueue layer (an excluded unit is never read from the CommitLog)
+     * and the answer may be {@link PullStatus#NO_MATCHED_MSG}. The consumer still
+     * precise-matches the returned messages on their original tag text to absorb
+     * hash collisions. Applied after the lease fence.
      */
     CompletableFuture<PullResult> pullAsync(String group, String consumerId, String topic, int queueId,
-                                           long offset, int maxCount, long suspendTimeoutMillis, boolean exclusive);
+                                           long offset, int maxCount, long suspendTimeoutMillis, boolean exclusive,
+                                           long[] tagsCodes);
 
     /**
      * Take the queue's exclusive lease for this consumer. Granted when the queue

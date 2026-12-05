@@ -456,7 +456,7 @@ class StoreOffsetRpcTest {
         try {
             assertTrue(service.claimLeaseAsync("fg", "fence", 0, "c1", 1000).get(5, TimeUnit.SECONDS).isGranted());
             assertEquals(PullStatus.FOUND,
-                    service.pullAsync("fg", "c1", "fence", 0, 0, 10, 0, true).get(5, TimeUnit.SECONDS).getStatus());
+                    service.pullAsync("fg", "c1", "fence", 0, 0, 10, 0, true, null).get(5, TimeUnit.SECONDS).getStatus());
             assertEquals(2L, service.commitOffsetAsync("fg", "c1", "fence", 0, 2L, true, true)
                     .get(5, TimeUnit.SECONDS).getOffset());
 
@@ -468,14 +468,14 @@ class StoreOffsetRpcTest {
                     "the lapsed queue is takeable");
 
             assertEquals(PullStatus.NOT_LEASED,
-                    service.pullAsync("fg", "c1", "fence", 0, 0, 10, 0, true).get(5, TimeUnit.SECONDS).getStatus(),
+                    service.pullAsync("fg", "c1", "fence", 0, 0, 10, 0, true, null).get(5, TimeUnit.SECONDS).getStatus(),
                     "the superseded consumer's pull is turned away");
             service.commitOffsetAsync("fg", "c1", "fence", 0, 99L, true, true).get(5, TimeUnit.SECONDS);
             assertEquals(2L, broker.getOffsetStore().queryOffset("fg", "fence", 0),
                     "a zombie commit must not advance the group");
 
             assertEquals(PullStatus.FOUND,
-                    service.pullAsync("fg", "c2", "fence", 0, 0, 10, 0, true).get(5, TimeUnit.SECONDS).getStatus(),
+                    service.pullAsync("fg", "c2", "fence", 0, 0, 10, 0, true, null).get(5, TimeUnit.SECONDS).getStatus(),
                     "the new holder acts freely");
         } finally {
             ref.destroy();

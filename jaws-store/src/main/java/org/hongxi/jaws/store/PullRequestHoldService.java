@@ -31,22 +31,39 @@ public class PullRequestHoldService {
     private static final Logger log = LoggerFactory.getLogger(PullRequestHoldService.class);
 
     /** One suspended pull. {@code completed} guards the wakeup/timeout race:
-     * exactly one path may complete the future. */
+     * exactly one path may complete the future. {@code tagsCodes} is this pull's
+     * subscription filter (null = match-all); it drives both the precise arrival
+     * wake and the re-read on wakeup. */
     static class HoldRequest {
         final String topic;
         final int queueId;
         final long offset;
         final int maxCount;
+        final long[] tagsCodes;
         final long deadlineMillis;
         final CompletableFuture<PullResult> future = new CompletableFuture<>();
         final AtomicBoolean completed = new AtomicBoolean(false);
 
-        HoldRequest(String topic, int queueId, long offset, int maxCount, long suspendTimeoutMillis) {
+        HoldRequest(String topic, int queueId, long offset, int maxCount, long suspendTimeoutMillis, long[] tagsCodes) {
             this.topic = topic;
             this.queueId = queueId;
             this.offset = offset;
             this.maxCount = maxCount;
+            this.tagsCodes = tagsCodes;
             this.deadlineMillis = System.currentTimeMillis() + suspendTimeoutMillis;
+        }
+
+        /** Whether an arriving tagsCode is one this hold cares about. */
+        boolean accepts(long tagsCode) {
+            if (tagsCodes == null) {
+                return true; // match-all: any arrival is progress
+            }
+            for (long c : tagsCodes) {
+                if (c == tagsCode) {
+                    return true;
+                }
+            }
+            return false;
         }
     }
 
@@ -130,14 +147,21 @@ public class PullRequestHoldService {
      * key here: the table is addressed by {@code topic@queueId}, so one arrival
      * fans out to every group currently holding a pull on that queue, each with its
      * own read and its own response frame, serially on the dispatcher thread.
+     *
+     * <p>With a tag subscription the arrival's {@code tagsCode} gates the wake: a
+     * hold is woken only if it {@link HoldRequest#accepts accepts} this code (or
+     * matches all). A producer busy with a tag some group excluded therefore no
+     * longer churns that group's pulls — the read only happens for arrivals that
+     * could actually match. Non-matching arrivals still fall through to the periodic
+     * scan, so no wake is ever permanently lost, only deferred.
      */
-    public void notifyMessageArrive(String topic, int queueId, long maxOffset) {
+    public void notifyMessageArrive(String topic, int queueId, long maxOffset, long tagsCode) {
         List<HoldRequest> requests = holdTable.get(CommitLog.topicQueueKey(topic, queueId));
         if (requests == null) {
             return;
         }
         for (HoldRequest request : requests) {
-            if (maxOffset > request.offset) {
+            if (maxOffset > request.offset && request.accepts(tagsCode)) {
                 wakeup(request, WakeupSource.ARRIVE);
             }
         }
@@ -165,7 +189,7 @@ public class PullRequestHoldService {
     private void completeHeld(HoldRequest request, WakeupSource source) {
         long begin = System.nanoTime();
         request.future.complete(messageStore.getMessage(
-                request.topic, request.queueId, request.offset, request.maxCount));
+                request.topic, request.queueId, request.offset, request.maxCount, request.tagsCodes));
         recordWakeup(source, System.nanoTime() - begin);
     }
 

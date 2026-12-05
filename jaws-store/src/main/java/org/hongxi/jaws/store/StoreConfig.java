@@ -84,6 +84,13 @@ public class StoreConfig {
      * nobody touches and makes a loss show up in the log; 0 leaves the ticker off. */
     private int leaseScanIntervalMillis = 5000;
 
+    /** Hard ceiling on ConsumeQueue units one filtered pull scans before returning,
+     * however few match. A high-selectivity subscription could otherwise chase the
+     * tail for maxCount hits in a single call and blow its CPU/latency budget; the cap
+     * bounds one pull, and the consumer resumes from nextBeginOffset next round.
+     * Ignored for match-all pulls, which scan exactly maxCount units. */
+    private int filterScanMaxUnits = 4096;
+
     public String getStorePath() {
         return storePath;
     }
@@ -226,5 +233,13 @@ public class StoreConfig {
 
     public void setLeaseScanIntervalMillis(int leaseScanIntervalMillis) {
         this.leaseScanIntervalMillis = leaseScanIntervalMillis;
+    }
+
+    public int getFilterScanMaxUnits() {
+        return filterScanMaxUnits;
+    }
+
+    public void setFilterScanMaxUnits(int filterScanMaxUnits) {
+        this.filterScanMaxUnits = Math.max(1, filterScanMaxUnits);
     }
 }

@@ -12,15 +12,17 @@ public class DispatchEntry {
     private final int queueId;
     private final long queueOffset;
     private final long storeTimestamp;
+    private final long tagsCode;
 
     public DispatchEntry(long commitLogOffset, int size, String topic, int queueId,
-                         long queueOffset, long storeTimestamp) {
+                         long queueOffset, long storeTimestamp, long tagsCode) {
         this.commitLogOffset = commitLogOffset;
         this.size = size;
         this.topic = topic;
         this.queueId = queueId;
         this.queueOffset = queueOffset;
         this.storeTimestamp = storeTimestamp;
+        this.tagsCode = tagsCode;
     }
 
     public long getCommitLogOffset() {
@@ -45,5 +47,9 @@ public class DispatchEntry {
 
     public long getStoreTimestamp() {
         return storeTimestamp;
+    }
+
+    public long getTagsCode() {
+        return tagsCode;
     }
 }

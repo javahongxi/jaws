@@ -4,8 +4,13 @@ import java.io.Serializable;
 import java.nio.charset.StandardCharsets;
 
 /**
- * A message to append: topic + queueId + body. Also the RPC write payload,
- * so it stays a plain serializable POJO.
+ * A message to append: topic + queueId + body, optionally one tag. Also the
+ * RPC write payload, so it stays a plain serializable POJO.
+ *
+ * <p>The tag is the broker-side filter identity (RocketMQ {@code setTags}): one
+ * tag per message, matched by a subscription expression of possibly many. It is
+ * carried opaquely — it never feeds queue or broker routing, so
+ * {@link #toString()}'s routing key stays topic + queueId alone.
  */
 public class StoreMessage implements Serializable {
 
@@ -14,6 +19,7 @@ public class StoreMessage implements Serializable {
     private String topic;
     private int queueId;
     private byte[] body;
+    private String tags;
 
     public StoreMessage() {
     }
@@ -24,8 +30,20 @@ public class StoreMessage implements Serializable {
         this.body = body;
     }
 
+    public StoreMessage(String topic, int queueId, byte[] body, String tags) {
+        this.topic = topic;
+        this.queueId = queueId;
+        this.body = body;
+        this.tags = tags;
+    }
+
     public static StoreMessage of(String topic, int queueId, String text) {
         return new StoreMessage(topic, queueId, text.getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** Tagged send: one tag, matched later by a subscription expression. */
+    public static StoreMessage of(String topic, int queueId, String text, String tags) {
+        return new StoreMessage(topic, queueId, text.getBytes(StandardCharsets.UTF_8), tags);
     }
 
     public String getTopic() {
@@ -50,6 +68,14 @@ public class StoreMessage implements Serializable {
 
     public void setBody(byte[] body) {
         this.body = body;
+    }
+
+    public String getTags() {
+        return tags;
+    }
+
+    public void setTags(String tags) {
+        this.tags = tags;
     }
 
     /**
