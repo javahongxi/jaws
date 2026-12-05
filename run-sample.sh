@@ -57,6 +57,8 @@ RAFTX_PROVIDER_MODULE="jaws-samples/jaws-sample-raftx-provider"
 RAFTX_CONSUMER_MODULE="jaws-samples/jaws-sample-raftx-consumer"
 # RocketMQ-style storage engine practice (jaws-store) over the jaws protocol.
 STORE_MODULE="jaws-samples/jaws-sample-store"
+# Official kafka-clients demos + benchmark against a locally started Kafka.
+KAFKA_MODULE="jaws-samples/jaws-sample-kafka"
 
 INJVM_MAIN="org.hongxi.jaws.sample.injvm.InjvmRpcDemo"
 PROVIDER_MAIN="org.hongxi.jaws.sample.zk.provider.ZkProvider"
@@ -103,6 +105,9 @@ STORE_PRODUCER_MAIN="org.hongxi.jaws.sample.store.StoreProducerMain"
 STORE_CONSUMER_MAIN="org.hongxi.jaws.sample.store.StoreConsumerMain"
 STORE_BENCH_MAIN="org.hongxi.jaws.sample.store.StoreBenchmark"
 STORE_PIPELINE_BENCH_MAIN="org.hongxi.jaws.sample.store.StorePipelineBenchmark"
+KAFKA_PRODUCER_MAIN="org.hongxi.jaws.sample.kafka.KafkaProducerMain"
+KAFKA_CONSUMER_MAIN="org.hongxi.jaws.sample.kafka.KafkaConsumerMain"
+KAFKA_BENCH_MAIN="org.hongxi.jaws.sample.kafka.KafkaBenchmark"
 
 usage() {
     cat <<'EOF'
@@ -149,6 +154,10 @@ usage() {
     bench-grpc         Benchmark - grpc-java client, server=wire (interop) or server=grpc (pure gRPC reference)
     bench-store        Benchmark - jaws-store storage kernel (open-loop staged ramp, drives MessageStore directly, no RPC)
     bench-store-rpc    Benchmark - jaws-store RPC closed loop (StoreProducer -> StoreBroker -> StoreConsumer; ROLE=all|broker|producer|consumer)
+    kafka              One-shot kafka-clients demo: produce a batch, then consume it back (requires Kafka at 127.0.0.1:9092)
+    kafka-producer     Run kafka-clients KafkaProducerMain demo (COUNT/MODE/ACKS/COMPRESSION env, requires Kafka)
+    kafka-consumer     Run kafka-clients KafkaConsumerMain demo (GROUP/EXPECTED/MAX_WAIT env, requires Kafka)
+    bench-kafka        Benchmark - kafka-clients closed loop (producer+consumer threads vs local Kafka; PARTITIONS/PRODUCERS/CONSUMERS/DURATION env)
 
   Benchmark Options (passed via environment variables):
     THREADS            Concurrency thread count (default 4)
@@ -187,6 +196,20 @@ usage() {
                        PRODUCER_PROCS * PRODUCERS * MAX_INFLIGHT, so use PRODUCERS=1 to keep the
                        connection dimension un-saturated by that gate.
     LOG_DIR            bench-store-rpc per-producer log directory under PRODUCER_PROCS (default /tmp)
+    BOOTSTRAP          kafka-clients demo/bench broker list (default 127.0.0.1:9092, requires a locally started Kafka)
+    TOPIC              kafka demo/bench topic (kafka-* default kafka-demo; bench-kafka default kafka-bench)
+    COUNT              kafka-producer records to send (default 10000)
+    MODE               kafka-producer send semantics sync|async|oneway (default async)
+    ACKS               kafka producer acks 0|1|all (default 1)
+    GROUP              kafka-consumer group id (default kafka-demo-group; bench-kafka uses a fresh timestamped group)
+    EXPECTED           kafka-consumer stop-after count, 0 = rely on MAX_WAIT (default 0)
+    MAX_WAIT           kafka-consumer polling window seconds (default 30)
+    PARTITIONS         bench-kafka topic partitions (default 8)
+    REPLICATION        bench-kafka topic replication factor (default 1, single-node)
+    PRODUCERS          bench-kafka producer threads, each with its own KafkaProducer/connection set (default 4)
+    CONSUMERS          bench-kafka consumer threads in one group, capped by partitions (default 4)
+    DURATION           bench-kafka produce-window seconds (default 15)
+    COMPRESSION        kafka producer compression none|gzip|snappy|lz4|zstd (default none)
 
   Examples:
     ./run-sample.sh build
@@ -236,6 +259,11 @@ usage() {
     # Measured: one producer JVM tops out near 157k/s alone, the broker plateau is ~170k/s at
     # 2 processes - see doc/store-benchmark.md section 13.
     ROLE=producer PRODUCER_PROCS=4 PRODUCERS=1 MAX_INFLIGHT=256 STEPS=0 ./run-sample.sh bench-store-rpc
+    # kafka-clients demos (a Kafka broker must already be running at 127.0.0.1:9092):
+    ./run-sample.sh kafka                  # one-shot: produce 5000, then consume them back
+    COUNT=20000 MODE=async ./run-sample.sh kafka-producer
+    GROUP=g1 EXPECTED=20000 ./run-sample.sh kafka-consumer
+    PARTITIONS=12 PRODUCERS=8 CONSUMERS=8 DURATION=30 ACKS=1 COMPRESSION=lz4 ./run-sample.sh bench-kafka
     THREADS=8 DURATION=20 ./run-sample.sh bench-jaws
     SERIALIZATION=hessian2 ./run-sample.sh bench-jaws
     TRANSPORT=http2 THREADS=20 DURATION=40 ./run-sample.sh bench-jaws
@@ -1918,6 +1946,121 @@ cmd_bench_grpc() {
         "$GRPC_BENCHMARK_MAIN"
 }
 
+#
+# kafka-clients demos and benchmark against a locally started Kafka. Nothing is
+# in-process: a broker must already be reachable (default 127.0.0.1:9092). All
+# knobs are environment variables so the demos share the run-sample.sh idiom.
+#
+# Env (producer/consumer/bench): BOOTSTRAP, TOPIC, MSG_SIZE.
+# Env (kafka-producer):          COUNT, MODE (sync|async|oneway), ACKS, COMPRESSION.
+# Env (kafka-consumer):          GROUP, EXPECTED, MAX_WAIT.
+# Env (bench-kafka):             PARTITIONS, REPLICATION, PRODUCERS, CONSUMERS,
+#                                DURATION, ACKS, COMPRESSION, LINGER_MS, BATCH_SIZE.
+#
+
+kafka_bootstrap() { echo "${BOOTSTRAP:-127.0.0.1:9092}"; }
+
+check_kafka() {
+    local hostport
+    hostport=$(kafka_bootstrap)
+    local host="${hostport%%:*}" port="${hostport##*:}"
+    if ! port_open_host "$host" "$port"; then
+        echo "No Kafka reachable at $hostport." >&2
+        echo "Start a local broker first (single-node KRaft), e.g.:" >&2
+        echo "  $KAFKA_HOME/bin/kafka-server-start.sh \$KAFKA_HOME/config/kraft/server.properties" >&2
+        exit 1
+    fi
+    echo "Kafka detected at $hostport."
+}
+
+# /dev/tcp probe that accepts a host (the store/port helpers are 127.0.0.1-only).
+port_open_host() {
+    (exec 3<>"/dev/tcp/$1/$2") 2>/dev/null
+}
+
+cmd_kafka_producer() {
+    ensure_built
+    check_kafka
+    local cp
+    cp=$(build_classpath "$KAFKA_MODULE")
+    echo "Running kafka-clients producer bootstrap=$(kafka_bootstrap) topic=${TOPIC:-kafka-demo} count=${COUNT:-10000} mode=${MODE:-async}"
+    echo "--------------------------------------------"
+    java -cp "$cp:$KAFKA_MODULE/target/classes" \
+        -Dbootstrap="$(kafka_bootstrap)" \
+        -Dtopic="${TOPIC:-kafka-demo}" \
+        -Dcount="${COUNT:-10000}" \
+        -DmsgSize="${MSG_SIZE:-128}" \
+        -Dmode="${MODE:-async}" \
+        -Dacks="${ACKS:-1}" \
+        -Dcompression="${COMPRESSION:-none}" \
+        "$KAFKA_PRODUCER_MAIN"
+}
+
+cmd_kafka_consumer() {
+    ensure_built
+    check_kafka
+    local cp
+    cp=$(build_classpath "$KAFKA_MODULE")
+    echo "Running kafka-clients consumer bootstrap=$(kafka_bootstrap) topic=${TOPIC:-kafka-demo} group=${GROUP:-kafka-demo-group}"
+    echo "--------------------------------------------"
+    java -cp "$cp:$KAFKA_MODULE/target/classes" \
+        -Dbootstrap="$(kafka_bootstrap)" \
+        -Dtopic="${TOPIC:-kafka-demo}" \
+        -Dgroup="${GROUP:-kafka-demo-group}" \
+        -Dexpected="${EXPECTED:-0}" \
+        -DmaxWaitSeconds="${MAX_WAIT:-30}" \
+        "$KAFKA_CONSUMER_MAIN"
+}
+
+# One-shot kafka demo: produce a batch, then consume it back on a fresh group
+# (auto.offset.reset=earliest replays the just-sent records), reading them all.
+cmd_kafka() {
+    ensure_built
+    check_kafka
+    local cp
+    cp=$(build_classpath "$KAFKA_MODULE")
+    local topic="${TOPIC:-kafka-demo}"
+    local count="${COUNT:-5000}"
+    local group="kafka-demo-$(date +%s)"
+    echo "=== One-shot run (kafka) === topic=$topic count=$count group=$group"
+    echo "[1/2] Producing $count records ..."
+    echo "--------------------------------------------"
+    java -cp "$cp:$KAFKA_MODULE/target/classes" \
+        -Dbootstrap="$(kafka_bootstrap)" -Dtopic="$topic" -Dcount="$count" \
+        -DmsgSize="${MSG_SIZE:-128}" -Dmode="${MODE:-async}" \
+        "$KAFKA_PRODUCER_MAIN"
+    echo "[2/2] Consuming $count records (fresh group, earliest) ..."
+    echo "--------------------------------------------"
+    java -cp "$cp:$KAFKA_MODULE/target/classes" \
+        -Dbootstrap="$(kafka_bootstrap)" -Dtopic="$topic" -Dgroup="$group" \
+        -Dexpected="$count" -DmaxWaitSeconds="${MAX_WAIT:-30}" \
+        "$KAFKA_CONSUMER_MAIN"
+    echo "=== Done ==="
+}
+
+cmd_bench_kafka() {
+    ensure_built
+    check_kafka
+    local cp
+    cp=$(build_classpath "$KAFKA_MODULE")
+    echo "Running Benchmark [kafka-clients closed loop] bootstrap=$(kafka_bootstrap) topic=${TOPIC:-kafka-bench} partitions=${PARTITIONS:-8} producers=${PRODUCERS:-4} consumers=${CONSUMERS:-4} duration=${DURATION:-15}s msgSize=${MSG_SIZE:-128} acks=${ACKS:-1} compression=${COMPRESSION:-none}"
+    echo "--------------------------------------------"
+    java -cp "$cp:$KAFKA_MODULE/target/classes" \
+        -Dbootstrap="$(kafka_bootstrap)" \
+        -Dtopic="${TOPIC:-kafka-bench}" \
+        -Dpartitions="${PARTITIONS:-8}" \
+        -Dreplication="${REPLICATION:-1}" \
+        -Dproducers="${PRODUCERS:-4}" \
+        -Dconsumers="${CONSUMERS:-4}" \
+        -Dduration="${DURATION:-15}" \
+        -DmsgSize="${MSG_SIZE:-128}" \
+        -Dacks="${ACKS:-1}" \
+        -Dcompression="${COMPRESSION:-none}" \
+        -DlingerMs="${LINGER_MS:-0}" \
+        -DbatchSize="${BATCH_SIZE:-16384}" \
+        "$KAFKA_BENCH_MAIN"
+}
+
 # Main entry point
 case "${1:-}" in
     build)       cmd_build ;;
@@ -1949,6 +2092,10 @@ case "${1:-}" in
     store-rebalance) CONSUMERS="${CONSUMERS:-2}" cmd_store_cluster "${2:-}" ;;
     bench-store) cmd_bench_store ;;
     bench-store-rpc) cmd_bench_store_rpc ;;
+    kafka)         cmd_kafka ;;
+    kafka-producer) cmd_kafka_producer ;;
+    kafka-consumer) cmd_kafka_consumer ;;
+    bench-kafka)   cmd_bench_kafka ;;
     bench-injvm) cmd_bench_injvm ;;
     bench-jaws)  cmd_bench_jaws ;;
     bench-wire)  cmd_bench_wire ;;

@@ -106,6 +106,12 @@ COUNT=5000 MODE=async ./run-sample.sh store          # 两种模式都支持 COU
 COUNT=5000 MODE=async ./run-sample.sh store-cluster  # 5000 条异步发送，经注册中心负载均衡到两个 broker
 CONSUMERS=3 QUEUES=6 ./run-sample.sh store-cluster   # 消费者实例数与队列数可自己指定（store-rebalance 即 CONSUMERS=2）
 
+# Kafka 示例（官方 kafka-clients 4.4.0，需本地已启动 Kafka，默认 127.0.0.1:9092）
+./run-sample.sh kafka              # 一键演示：发 5000 条 → 新消费组 earliest 全量消费回来
+./run-sample.sh kafka-producer     # 仅生产者（COUNT / MODE=sync|async|oneway / ACKS / COMPRESSION 可调）
+./run-sample.sh kafka-consumer     # 仅消费者（GROUP / EXPECTED / MAX_WAIT 可调）
+PARTITIONS=12 PRODUCERS=8 CONSUMERS=8 DURATION=30 COMPRESSION=lz4 ./run-sample.sh bench-kafka  # 生产+消费闭环压测
+
 # 性能测试（8 核实测约 14 万 QPS，详见 doc/benchmark.md）
 ROLE=provider THREADS=20 WARMUP=10 DURATION=40 ./run-sample.sh bench-jaws  # 启动服务端
 ROLE=consumer THREADS=20 WARMUP=10 DURATION=40 ./run-sample.sh bench-jaws  # 启动消费端
