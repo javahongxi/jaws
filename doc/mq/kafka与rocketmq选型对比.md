@@ -1,6 +1,6 @@
 # Kafka 与 RocketMQ 选型对比
 
-> 主题边界：本文是**选型决策篇**——回答"什么场景用 Kafka、什么场景用 RocketMQ"，每个结论都回链到已核实的机制依据，不重复论证机制本身。集群组织、复制与故障切换、路由容错、扩容语义见[rocketmq-集群与Kafka集群的区别](rocketmq-集群与Kafka集群的区别.md)（下称集群篇）；RocketMQ 高吞吐成因见[rocketmq-高性能高吞吐成因分析](rocketmq-高性能高吞吐成因分析.md)（下称成因篇）；RocketMQ 刷盘与复制见[rocketmq-刷盘与复制精读](rocketmq-刷盘与复制精读.md)（下称刷盘篇）；jaws 侧三方一致性形状的对照见 [kafka-roadmap](../kafka-roadmap.md)（下称路线图）。
+> 主题边界：本文是**选型决策篇**——回答"什么场景用 Kafka、什么场景用 RocketMQ"，每个结论都回链到已核实的机制依据，不重复论证机制本身。集群组织、复制与故障切换、路由容错、扩容语义见[rocketmq-集群与Kafka集群的区别](rocketmq-集群与Kafka集群的区别.md)（下称集群篇）；RocketMQ 高吞吐成因见[rocketmq-高性能高吞吐成因分析](rocketmq-高性能高吞吐成因分析.md)（下称成因篇）；RocketMQ 刷盘与复制见[rocketmq-刷盘与复制精读](rocketmq-刷盘与复制精读.md)（下称刷盘篇）；Kafka 侧内部机制见四篇解读：[存储与索引](kafka-存储与索引解读.md)（下称存储篇）、[副本与提交语义](kafka-副本与提交语义解读.md)（下称副本篇）、[发送链路](kafka-发送链路解读.md)（下称发送篇）、[消费拉取与位点](kafka-消费拉取与位点解读.md)（下称消费篇）；分配算法见[消费者 Rebalance](kafka-消费者rebalance精读.md)。
 > 口径：RocketMQ 侧结论按本地 5.5 源码核实（详见各姊妹篇随文行号）；Kafka 侧为 KRaft 时代的机制级描述。
 
 ---
@@ -21,10 +21,10 @@
 | 物理日志 | 每分区独立 segment 日志 | 全 broker 一条 CommitLog，所有 topic 混写 | 集群篇 §2 |
 | topic/分区很多时 | 分区日志多路并发写，退化为随机写 | 仍是一条顺序写（**高 topic 数优势来源**） | 集群篇 §2、成因篇 §1.1 |
 | 复制粒度 | 分区级 ISR，自动选主、秒级切换 | broker 组级整条 CommitLog，传统主从**不自动选主** | 集群篇 §3 |
-| 持久性口径 | `acks` × `min.insync.replicas` **按 topic 滑动** | SYNC/ASYNC_FLUSH + SYNC/ASYNC_MASTER **按部署定死** | 集群篇 §3.1、路线图 §1.2 |
+| 持久性口径 | `acks` × `min.insync.replicas` **按 topic 滑动** | SYNC/ASYNC_FLUSH + SYNC/ASYNC_MASTER **按部署定死** | 集群篇 §3.1、副本篇 §2 |
 | 分片变更 | 分区只增不减，增分区破坏 key 路由 | 各 broker 独立改队列数，队列是轻量索引 | 集群篇 §2、§4.1 |
 | 扩容搬数据 | 要显式 partition reassignment 物理搬迁 | 不搬，新队列接新写入 | 集群篇 §5 |
-| 位点模型 | 位点即压缩 topic（`__consumer_offsets`），一切皆日志 | broker 端 `ConsumerOffsetStore`（内存 map + 快照） | 路线图 §3 #8 |
+| 位点模型 | 位点即压缩 topic（`__consumer_offsets`），一切皆日志 | broker 端 `ConsumerOffsetStore`（内存 map + 快照） | 消费篇 §2 |
 | 消息级语义 | 分区内有序（天然属性，无显式 API） | 事务/延时/重试队列/死信/tag·SQL92 过滤（服务端契约） | 本文 §3 |
 | 元数据节点 | CP：Raft 复制日志 | AP：NameServer 无状态登记处，几千行 | 集群篇 §1 |
 
@@ -42,11 +42,11 @@
 
 ### 2.3 需要细粒度持久性口径
 
-`acks` × `min.insync.replicas` 能按 topic 滑出四种一致性/可用性形状（集群篇 §3.1、路线图 §1.2）：金融级事件流对关键 topic 单独收紧（`acks=all` + `min.insync.replicas≥2`），日志类 topic 放松换吞吐。RocketMQ 的刷盘/复制口径是**部署时定死**的，做不到"同集群不同 topic 不同持久性"。
+`acks` × `min.insync.replicas` 能按 topic 滑出四种一致性/可用性形状（副本篇 §2）：金融级事件流对关键 topic 单独收紧（`acks=all` + `min.insync.replicas≥2`），日志类 topic 放松换吞吐。RocketMQ 的刷盘/复制口径是**部署时定死**的，做不到"同集群不同 topic 不同持久性"。
 
 ### 2.4 事件溯源 / "一切皆日志"
 
-log compaction 提供"每 key 保留最新值"的压缩 topic 语义，`__consumer_offsets` 本身就是这么实现的（集群篇 §4.1、路线图 §3 #7/#8）。适合做状态表、事件源存储、KV 快照。RocketMQ 无对应物——它的位点是 broker 端 map + 快照，不是可被消费者 replay 的日志。
+log compaction 提供"每 key 保留最新值"的压缩 topic 语义，`__consumer_offsets` 本身就是这么实现的（集群篇 §4.1、存储篇 §5、消费篇 §2）。适合做状态表、事件源存储、KV 快照。RocketMQ 无对应物——它的位点是 broker 端 map + 快照，不是可被消费者 replay 的日志。
 
 ### 2.5 副本自治、故障切换要求高
 
