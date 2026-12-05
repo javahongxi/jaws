@@ -1,7 +1,7 @@
 # Kafka 与 RocketMQ 选型对比
 
 > 主题边界：本文是**选型决策篇**——回答"什么场景用 Kafka、什么场景用 RocketMQ"，每个结论都回链到已核实的机制依据，不重复论证机制本身。集群组织、复制与故障切换、路由容错、扩容语义见[rocketmq-集群与Kafka集群的区别](rocketmq-集群与Kafka集群的区别.md)（下称集群篇）；RocketMQ 高吞吐成因见[rocketmq-高性能高吞吐成因分析](rocketmq-高性能高吞吐成因分析.md)（下称成因篇）；RocketMQ 刷盘与复制见[rocketmq-刷盘与复制精读](rocketmq-刷盘与复制精读.md)（下称刷盘篇）；Kafka 侧内部机制见四篇解读：[存储与索引](kafka-存储与索引解读.md)（下称存储篇）、[副本与提交语义](kafka-副本与提交语义解读.md)（下称副本篇）、[发送链路](kafka-发送链路解读.md)（下称发送篇）、[消费拉取与位点](kafka-消费拉取与位点解读.md)（下称消费篇）；分配算法见[消费者 Rebalance](kafka-消费者rebalance精读.md)。
-> 口径：RocketMQ 侧结论按本地 5.5 源码核实（详见各姊妹篇随文行号）；Kafka 侧为 KRaft 时代的机制级描述。
+> 口径：RocketMQ 侧结论按本地 5.5 源码核实（详见各姊妹篇随文行号）；Kafka 侧为 KRaft 时代的机制级描述，客户端默认值按本地 4.4.0 实测（见 §6.2）。
 
 ---
 
@@ -145,9 +145,76 @@ slave 可直接供消费端读——master 压力大时消费端自动降级拉 
 
 一句话：**两者的"不丢"都是明码标价的——用吞吐/延迟换持久性。** 差别只在 RocketMQ 默认把旋钮拨向吞吐（需手动收紧）、Kafka 默认已拨向持久（acks=all）；以及 RocketMQ 多一个 Kafka 热路径不做的"本机 fsync"维度。
 
-## 6. 决策收束
+## 6. 谁更容易重复：三档投递语义对照
 
-### 6.1 速查表
+§5 讲的是"丢"，本节讲"重"。先立结论：**RocketMQ 官方只承诺 at-least-once；Kafka 把投递语义做成三档可配（at-most / at-least / exactly-once），默认落在 at-least-once，且生产侧"重试造成的重复"已被默认开启的幂等消掉。**
+
+### 6.1 Kafka 的三档怎么配
+
+生产侧由 `acks` × `retries` × 幂等 × 事务四个旋钮决定：
+
+| 语义 | 生产侧配置 | 风险 |
+|---|---|---|
+| at-most-once | `acks=0` + `retries=0` | 不等 broker 确认就返回，broker 挂或网络丢包直接丢 |
+| at-least-once | `acks=1` 或 `all` + `retries>0` | 不丢，但重试可能写重复（`acks=1` 在 leader 切换时尤甚） |
+| exactly-once（单会话内） | `enable.idempotence=true`（3.0 起默认开） | PID + 每分区 sequence number，broker 侧去重；`max.in.flight.requests.per.connection<=5` 仍保序 |
+| exactly-once（跨会话/跨分区） | `transactional.id` + 事务 | epoch fencing 掉僵尸生产者 + commit/abort marker |
+
+消费侧由**位点提交时机**决定端到端语义：
+
+| 语义 | 消费侧做法 | 风险 |
+|---|---|---|
+| at-most-once | 先提交位点，再处理 | 崩溃即丢 |
+| at-least-once | 处理成功后再 `commitSync` / `commitAsync` | 崩溃或 rebalance 后重投 → 重复，业务需幂等 |
+| exactly-once | 事务内 `sendOffsetsToTransaction()` + 下游 `isolation.level=read_committed` | 只在 Kafka 内部闭环成立 |
+
+### 6.2 4.4 实测默认值
+
+下面不是查文档，是本地 4.4.0 客户端直接构造 `ProducerConfig` / `ConsumerConfig` 后打印 `values()` 得到的**生效默认值**：
+
+| 客户端 | 配置项 | 4.4 默认值 | 含义 |
+|---|---|---|---|
+| producer | `acks` | `-1`（all） | 默认已带多副本保护（呼应 §5.3） |
+| producer | `retries` | `2147483647` | 无限重试，由 `delivery.timeout.ms` 收口 |
+| producer | `enable.idempotence` | `true` | 重试不重复、不乱序 |
+| producer | `max.in.flight.requests.per.connection` | `5` | 幂等下仍保序的上限 |
+| producer | `request.timeout.ms` / `delivery.timeout.ms` | `30000` / `120000` | 单次请求 / 整体投递超时 |
+| producer | `transaction.timeout.ms` | `60000` | 超时未决由 broker 自动 abort |
+| consumer | `enable.auto.commit` | `true` | 见 §6.5 陷阱 |
+| consumer | `auto.commit.interval.ms` | `5000` | 周期提交 |
+| consumer | `isolation.level` | `read_uncommitted` | 不配就拿不到事务隔离 |
+| consumer | `auto.offset.reset` | `latest` | 新组从末尾开始 |
+
+所以 4.4 的默认组合（`acks=all` + 无限重试 + 幂等）已经是"不丢 + 单会话内不重"，比传统 at-least-once 强一档；**跨进程重启**（PID 变了）重复仍会回来，这正是事务要补的那一环。
+
+### 6.3 端到端 exactly-once 的边界
+
+- **只在 Kafka → Kafka 闭环内成立**（Kafka Streams `exactly_once_v2`、Connect 事务 sink）；
+- 一旦写外部系统（DB / HTTP / Redis），Kafka 事务**不会回滚外部副作用**，必须下游幂等（唯一键、去重表）或用 Connect 事务 sink；
+- 必须配 `isolation.level=read_committed`，否则消费者照样读到已回滚/未决数据，EOS 直接失效；
+- 代价：**未决事务会卡住 LSO**，让 `read_committed` 消费者读不到其后的数据（延迟毛刺的常见来源）；marker 带来额外写放大；
+- 事务由 KRaft 特性 `transaction.version` 控制（与 `share.version` 同机制），4.4 默认即 FinalizedVersionLevel=2，不需要手动改 server 配置。
+
+### 6.4 与 RocketMQ 对照
+
+| | RocketMQ | Kafka |
+|---|---|---|
+| 官方语义 | 只有 at-least-once | at-most / at-least / exactly-once 三档可配 |
+| 重复来源 | 消费侧重投（重试队列 → 死信队列）；生产端 `retryTimesWhenSendFailed` 重试时，若 broker 已落盘但响应丢失也会重复（默认不做生产侧去重） | 生产侧重试（**默认已被幂等消掉**）+ 消费侧位点未提交后 rebalance 重投 |
+| 要 exactly-once | 业务侧自己幂等（msgId / 业务唯一键） | 事务 + `read_committed`（官方支持） |
+| 未决兜底 | broker 定时回查本地事务状态 | 无回查，`transaction.timeout.ms` 到点由 broker 自动 abort |
+
+> 别把 RocketMQ 的事务消息当成 exactly-once：它解决的是"本地事务与消息投递的最终一致"（半消息 + 回查），不是投递去重。
+
+### 6.5 三个默认配置陷阱
+
+- **`enable.auto.commit=true`（5s）既不是可靠的 at-least-once，也可能丢**：它提交的是"已 poll 到的位点"，若业务处理比 5s 慢，崩溃时那批还没处理完的消息就被跳过了。要可靠 at-least-once 必须关掉自动提交、手动提交。
+- **`auto.offset.reset=latest`**：新消费组从日志末尾开始，看不到历史消息，常被误判成"丢消息"——这是位点初始化策略，与投递语义无关。
+- **`isolation.level` 默认 `read_uncommitted`**：不做任何配置时事务对消费者是透明的，回滚批照样能读到，EOS 不会自动生效。
+
+## 7. 决策收束
+
+### 7.1 速查表
 
 | 判断维度 | 倾向 Kafka | 倾向 RocketMQ |
 |---|---|---|
@@ -161,8 +228,9 @@ slave 可直接供消费端读——master 压力大时消费端自动降级拉 
 | 顺序性 | 分区内天然有序 | 服务端契约式顺序消息 |
 | 丢消息（默认配置） | 默认 acks=all，抗单节点丢 | 默认异步刷盘+异步复制，需手动调 SYNC |
 | 持久性锚点 | 副本冗余，热路径不 fsync | 本机落盘 + 主从复制，两维正交 |
+| 投递语义（重复） | 三档可配：at-most / at-least / exactly-once（事务），默认 at-least 且生产侧幂等 | 只有 at-least-once，exactly-once 靠业务幂等 |
 
-### 6.2 决策树
+### 7.2 决策树
 
 ```
 负载是数据流还是业务消息？
@@ -189,3 +257,6 @@ slave 可直接供消费端读——master 压力大时消费端自动降级拉 
 - [ ] 存储阶段两者的持久性哲学分野是什么？机房级断电下谁更抗丢？（Kafka 押副本冗余、热路径不 fsync；RocketMQ 有本机 SYNC_FLUSH 维度，机房断电下配 SYNC_FLUSH 的 RocketMQ 单机更抗）
 - [ ] RocketMQ "真正不丢"要同时配哪两个旋钮？为什么光配 SYNC_MASTER 不够？（SYNC_FLUSH + SYNC_MASTER 且 inSyncReplicas≥2；默认 inSyncReplicas=1，一个从库都不等）
 - [ ] 消费侧最常见的丢消息根因是什么？两者谁更难丢？（位点提交先于处理；RocketMQ 消息级重试/死信队列让业务失败更难丢，Kafka 需自建 DLQ）
+- [ ] Kafka 的投递语义为什么是三档可配？默认落在哪一档、重复从哪来？（at-most / at-least / exactly-once；默认 at-least-once，生产侧重试重复已被默认幂等消掉，剩下的是消费侧位点未提交后重投）
+- [ ] Kafka 端到端 exactly-once 的边界在哪？为什么写外部系统就不成立？（只在 Kafka 闭环内；事务不回滚外部副作用，需下游幂等；还必须 `read_committed`，未决事务会卡住 LSO）
+- [ ] 4.4 客户端默认值里哪三个最容易被误判？（`enable.auto.commit=true` 5s 可能丢；`auto.offset.reset=latest` 新组看不到历史；`isolation.level=read_uncommitted` 事务隔离不生效）
