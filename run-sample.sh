@@ -107,6 +107,9 @@ STORE_BENCH_MAIN="org.hongxi.jaws.sample.store.StoreBenchmark"
 STORE_PIPELINE_BENCH_MAIN="org.hongxi.jaws.sample.store.StorePipelineBenchmark"
 KAFKA_PRODUCER_MAIN="org.hongxi.jaws.sample.kafka.KafkaProducerMain"
 KAFKA_CONSUMER_MAIN="org.hongxi.jaws.sample.kafka.KafkaConsumerMain"
+KAFKA_SHARE_CONSUMER_MAIN="org.hongxi.jaws.sample.kafka.KafkaShareConsumerMain"
+KAFKA_TX_PRODUCER_MAIN="org.hongxi.jaws.sample.kafka.KafkaTxProducerMain"
+KAFKA_TX_CONSUMER_MAIN="org.hongxi.jaws.sample.kafka.KafkaTxConsumerMain"
 KAFKA_BENCH_MAIN="org.hongxi.jaws.sample.kafka.KafkaBenchmark"
 
 usage() {
@@ -157,6 +160,13 @@ usage() {
     kafka              One-shot kafka-clients demo: produce a batch, then consume it back (requires Kafka at 127.0.0.1:9092)
     kafka-producer     Run kafka-clients KafkaProducerMain demo (COUNT/MODE/ACKS/COMPRESSION env, requires Kafka)
     kafka-consumer     Run kafka-clients KafkaConsumerMain demo (GROUP/EXPECTED/MAX_WAIT env, requires Kafka)
+    kafka-share        One-shot share group (KIP-932) demo: SHARE_THREADS share consumers start first, then COUNT
+                       tasks are produced into the running group (ACK=implicit|accept|mixed, requires Kafka 4.2+)
+    kafka-share-consumer  Run kafka-clients KafkaShareConsumerMain demo (GROUP/ACK/SHARE_THREADS/IDLE_MS/MAX_WAIT env)
+    kafka-tx           One-shot transactions demo: read_committed consumer + committed batch + aborted batch +
+                       read_uncommitted replay on a fresh group
+    kafka-tx-producer  Run transactional producer KafkaTxProducerMain demo (COUNT/COMMIT=true|false env)
+    kafka-tx-consumer  Run KafkaTxConsumerMain demo (ISOLATION=read_committed|read_uncommitted, IDLE_MS/MAX_WAIT env)
     bench-kafka        Benchmark - kafka-clients closed loop (producer+consumer threads vs local Kafka; PARTITIONS/PRODUCERS/CONSUMERS/DURATION env)
 
   Benchmark Options (passed via environment variables):
@@ -210,6 +220,14 @@ usage() {
     CONSUMERS          bench-kafka consumer threads in one group, capped by partitions (default 4)
     DURATION           bench-kafka produce-window seconds (default 15)
     COMPRESSION        kafka producer compression none|gzip|snappy|lz4|zstd (default none)
+    SHARE_THREADS      kafka-share consumers in one share group (default 3; all may consume the same partition)
+    ACK                kafka-share acknowledgement pattern implicit|accept|mixed (default mixed: RELEASE every 5th
+                       first delivery, REJECT every 7th; implicit never calls acknowledge())
+    SHARE_WARMUP       kafka-share seconds to wait for the share group state before producing (default 10)
+    COMMIT             kafka-tx-producer true|false - commit or abort the batch (default true)
+    ISOLATION          kafka-tx-consumer isolation.level read_committed|read_uncommitted (default read_committed)
+    IDLE_MS            kafka-tx-consumer / kafka-share silence before exit once records flowed (default 5000 / 4000,
+                       0 disables the idle exit for kafka-share-consumer)
 
   Examples:
     ./run-sample.sh build
@@ -263,6 +281,8 @@ usage() {
     ./run-sample.sh kafka                  # one-shot: produce 5000, then consume them back
     COUNT=20000 MODE=async ./run-sample.sh kafka-producer
     GROUP=g1 EXPECTED=20000 ./run-sample.sh kafka-consumer
+    COUNT=20 SHARE_THREADS=3 ACK=mixed ./run-sample.sh kafka-share
+    ./run-sample.sh kafka-tx               # committed batch visible, aborted batch only at read_uncommitted
     PARTITIONS=12 PRODUCERS=8 CONSUMERS=8 DURATION=30 ACKS=1 COMPRESSION=lz4 ./run-sample.sh bench-kafka
     THREADS=8 DURATION=20 ./run-sample.sh bench-jaws
     SERIALIZATION=hessian2 ./run-sample.sh bench-jaws
@@ -1954,6 +1974,12 @@ cmd_bench_grpc() {
 # Env (producer/consumer/bench): BOOTSTRAP, TOPIC, MSG_SIZE.
 # Env (kafka-producer):          COUNT, MODE (sync|async|oneway), ACKS, COMPRESSION.
 # Env (kafka-consumer):          GROUP, EXPECTED, MAX_WAIT.
+# Env (kafka-share):             COUNT, SHARE_THREADS, ACK (implicit|accept|mixed), SHARE_WARMUP,
+#                                IDLE_MS, MAX_WAIT.
+# Env (kafka-share-consumer):    GROUP, SHARE_THREADS, ACK, IDLE_MS, MAX_WAIT.
+# Env (kafka-tx):                COUNT, ISOLATION, IDLE_MS, MAX_WAIT.
+# Env (kafka-tx-producer):       COUNT, COMMIT (true|false).
+# Env (kafka-tx-consumer):       GROUP, ISOLATION, IDLE_MS, MAX_WAIT.
 # Env (bench-kafka):             PARTITIONS, REPLICATION, PRODUCERS, CONSUMERS,
 #                                DURATION, ACKS, COMPRESSION, LINGER_MS, BATCH_SIZE.
 #
@@ -2038,6 +2064,139 @@ cmd_kafka() {
     echo "=== Done ==="
 }
 
+# One-shot share group demo (KIP-932). The consumers start first on purpose: a
+# brand-new share group initializes its share-partition state at the log end, so
+# records produced before the group existed are never handed out. One partition
+# is enough - unlike a classic group, every member still gets work - and with
+# ACK=mixed the summary shows a released task delivered twice while a rejected
+# one is skipped for good.
+cmd_kafka_share() {
+    ensure_built
+    check_kafka
+    local cp
+    cp=$(build_classpath "$KAFKA_MODULE")
+    local topic="${TOPIC:-kafka-share-demo}"
+    local count="${COUNT:-20}"
+    local group="kafka-share-$(date +%s)"
+    local warmup="${SHARE_WARMUP:-10}"
+    local idle_ms="${IDLE_MS:-4000}"
+    echo "=== One-shot run (kafka-share) === topic=$topic count=$count group=$group"
+    echo "[1/2] Starting ${SHARE_THREADS:-3} share consumers (ack=${ACK:-mixed}), waiting ${warmup}s for the group state ..."
+    echo "--------------------------------------------"
+    java -cp "$cp:$KAFKA_MODULE/target/classes" \
+        -Dbootstrap="$(kafka_bootstrap)" -Dtopic="$topic" -Dgroup="$group" \
+        -Dthreads="${SHARE_THREADS:-3}" -Dack="${ACK:-mixed}" -DidleMs="$idle_ms" \
+        -DmaxWaitSeconds="${MAX_WAIT:-60}" \
+        "$KAFKA_SHARE_CONSUMER_MAIN" &
+    local consumer_pid=$!
+    sleep "$warmup"
+    echo "[2/2] Producing $count tasks into the running group ..."
+    echo "--------------------------------------------"
+    java -cp "$cp:$KAFKA_MODULE/target/classes" \
+        -Dbootstrap="$(kafka_bootstrap)" -Dtopic="$topic" -Dcount="$count" \
+        -DmsgSize="${MSG_SIZE:-32}" -Dmode="${MODE:-async}" \
+        "$KAFKA_PRODUCER_MAIN"
+    wait "$consumer_pid" || true
+    echo "=== Done ==="
+}
+
+cmd_kafka_share_consumer() {
+    ensure_built
+    check_kafka
+    local cp
+    cp=$(build_classpath "$KAFKA_MODULE")
+    echo "Running kafka-clients share consumer bootstrap=$(kafka_bootstrap) topic=${TOPIC:-kafka-share-demo} group=${GROUP:-kafka-share-group} threads=${SHARE_THREADS:-3} ack=${ACK:-mixed}"
+    echo "--------------------------------------------"
+    java -cp "$cp:$KAFKA_MODULE/target/classes" \
+        -Dbootstrap="$(kafka_bootstrap)" \
+        -Dtopic="${TOPIC:-kafka-share-demo}" \
+        -Dgroup="${GROUP:-kafka-share-group}" \
+        -Dthreads="${SHARE_THREADS:-3}" \
+        -Dack="${ACK:-mixed}" \
+        -DidleMs="${IDLE_MS:-0}" \
+        -DmaxWaitSeconds="${MAX_WAIT:-15}" \
+        "$KAFKA_SHARE_CONSUMER_MAIN"
+}
+
+# One-shot transaction demo: a read_committed consumer starts first, the
+# producer commits one batch and aborts another, then a fresh group replays
+# the topic at read_uncommitted so the aborted batch becomes visible.
+cmd_kafka_tx() {
+    ensure_built
+    check_kafka
+    local cp
+    cp=$(build_classpath "$KAFKA_MODULE")
+    local topic="${TOPIC:-kafka-tx-demo}"
+    local count="${COUNT:-5}"
+    local committed_group="kafka-tx-committed-$(date +%s)"
+    local uncommitted_group="kafka-tx-uncommitted-$(date +%s)"
+    local idle_ms="${IDLE_MS:-5000}"
+    echo "=== One-shot run (kafka-tx) === topic=$topic count=$count"
+    echo "[1/3] read_committed consumer waits for the committed batch ..."
+    echo "--------------------------------------------"
+    java -cp "$cp:$KAFKA_MODULE/target/classes" \
+        -Dbootstrap="$(kafka_bootstrap)" -Dtopic="$topic" -Dgroup="$committed_group" \
+        -Disolation=read_committed -DidleMs="$idle_ms" \
+        -DmaxWaitSeconds="${MAX_WAIT:-30}" \
+        "$KAFKA_TX_CONSUMER_MAIN" &
+    local consumer_pid=$!
+    sleep 2
+    echo "[2/3] Sending one committed batch and one aborted batch ..."
+    echo "--------------------------------------------"
+    java -cp "$cp:$KAFKA_MODULE/target/classes" \
+        -Dbootstrap="$(kafka_bootstrap)" -Dtopic="$topic" -Dcount="$count" \
+        -Dcommit=true \
+        "$KAFKA_TX_PRODUCER_MAIN"
+    java -cp "$cp:$KAFKA_MODULE/target/classes" \
+        -Dbootstrap="$(kafka_bootstrap)" -Dtopic="$topic" -Dcount="$count" \
+        -Dcommit=false \
+        "$KAFKA_TX_PRODUCER_MAIN"
+    wait "$consumer_pid" || true
+    echo "[3/3] Replaying with read_uncommitted on a fresh group ..."
+    echo "--------------------------------------------"
+    java -cp "$cp:$KAFKA_MODULE/target/classes" \
+        -Dbootstrap="$(kafka_bootstrap)" -Dtopic="$topic" -Dgroup="$uncommitted_group" \
+        -Disolation=read_uncommitted -DidleMs="$idle_ms" \
+        -DmaxWaitSeconds="${MAX_WAIT:-30}" \
+        "$KAFKA_TX_CONSUMER_MAIN"
+    echo "Expect $count records at read_committed and $((count * 2)) at read_uncommitted."
+    echo "=== Done ==="
+}
+
+cmd_kafka_tx_producer() {
+    ensure_built
+    check_kafka
+    local cp
+    cp=$(build_classpath "$KAFKA_MODULE")
+    local commit="${COMMIT:-true}"
+    echo "Running kafka-clients transactional producer bootstrap=$(kafka_bootstrap) topic=${TOPIC:-kafka-tx-demo} count=${COUNT:-5} commit=$commit"
+    echo "--------------------------------------------"
+    java -cp "$cp:$KAFKA_MODULE/target/classes" \
+        -Dbootstrap="$(kafka_bootstrap)" \
+        -Dtopic="${TOPIC:-kafka-tx-demo}" \
+        -Dcount="${COUNT:-5}" \
+        -Dcommit="$commit" \
+        "$KAFKA_TX_PRODUCER_MAIN"
+}
+
+cmd_kafka_tx_consumer() {
+    ensure_built
+    check_kafka
+    local cp
+    cp=$(build_classpath "$KAFKA_MODULE")
+    local isolation="${ISOLATION:-read_committed}"
+    echo "Running kafka-clients tx consumer bootstrap=$(kafka_bootstrap) topic=${TOPIC:-kafka-tx-demo} group=${GROUP:-kafka-tx-demo-group} isolation=$isolation"
+    echo "--------------------------------------------"
+    java -cp "$cp:$KAFKA_MODULE/target/classes" \
+        -Dbootstrap="$(kafka_bootstrap)" \
+        -Dtopic="${TOPIC:-kafka-tx-demo}" \
+        -Dgroup="${GROUP:-kafka-tx-demo-group}" \
+        -Disolation="$isolation" \
+        -DidleMs="${IDLE_MS:-5000}" \
+        -DmaxWaitSeconds="${MAX_WAIT:-30}" \
+        "$KAFKA_TX_CONSUMER_MAIN"
+}
+
 cmd_bench_kafka() {
     ensure_built
     check_kafka
@@ -2095,6 +2254,11 @@ case "${1:-}" in
     kafka)         cmd_kafka ;;
     kafka-producer) cmd_kafka_producer ;;
     kafka-consumer) cmd_kafka_consumer ;;
+    kafka-share)   cmd_kafka_share ;;
+    kafka-share-consumer) cmd_kafka_share_consumer ;;
+    kafka-tx)      cmd_kafka_tx ;;
+    kafka-tx-producer) cmd_kafka_tx_producer ;;
+    kafka-tx-consumer) cmd_kafka_tx_consumer ;;
     bench-kafka)   cmd_bench_kafka ;;
     bench-injvm) cmd_bench_injvm ;;
     bench-jaws)  cmd_bench_jaws ;;

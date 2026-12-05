@@ -110,6 +110,8 @@ CONSUMERS=3 QUEUES=6 ./run-sample.sh store-cluster   # 消费者实例数与队�
 ./run-sample.sh kafka              # 一键演示：发 5000 条 → 新消费组 earliest 全量消费回来
 ./run-sample.sh kafka-producer     # 仅生产者（COUNT / MODE=sync|async|oneway / ACKS / COMPRESSION 可调）
 ./run-sample.sh kafka-consumer     # 仅消费者（GROUP / EXPECTED / MAX_WAIT 可调）
+./run-sample.sh kafka-share        # Share Group (KIP-932)：3 个共享消费者并行消费同一分区，逐条 ACCEPT/RELEASE/REJECT
+./run-sample.sh kafka-tx           # 事务消息：read_committed 只见提交批，read_uncommitted 重放能看到回滚批
 PARTITIONS=12 PRODUCERS=8 CONSUMERS=8 DURATION=30 COMPRESSION=lz4 ./run-sample.sh bench-kafka  # 生产+消费闭环压测
 
 # 性能测试（8 核实测约 14 万 QPS，详见 doc/benchmark.md）
