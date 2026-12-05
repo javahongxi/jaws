@@ -3,10 +3,12 @@ package org.hongxi.jaws.sample.store;
 import org.hongxi.jaws.store.MessageView;
 import org.hongxi.jaws.store.client.StoreConsumer;
 
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Store consumer demo. The {@code expected} property selects between two shapes:
@@ -23,6 +25,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  *   -DsoakSeconds=20              soak-mode runtime (used when expected &lt;= 0)
  *   -DreportSeconds=2             soak-mode progress line interval
  *   -DprintKeys=true              log every received body as "KEY &lt;body&gt;"
+ *   -DprintProps=true             log every bornTimestamp property as "PROPS &lt;body&gt; born=.. delay=..ms"
  *   -DconsumerId=c1               pin the instance identity (default: generated)
  *   -Dgroup=store-demo-group      consumer group (broker-side offset key)
  *   -Dtopic=store-demo            source topic
@@ -38,6 +41,12 @@ import java.util.concurrent.atomic.AtomicInteger;
  * A group the broker has never seen starts at the queue tail and skips whatever
  * is already in the log — start these consumers before the producer when the demo
  * needs every message (which is also what the long-polling hold wants).
+ *
+ * <p>The producer demo stamps every message with a {@code bornTimestamp} property,
+ * so the delay figures printed at the end are the record's property tail read back
+ * off the far side of put → CommitLog → ConsumeQueue → pull → wire. A message
+ * without the property (or with a non-numeric one) simply contributes no sample;
+ * {@code PROPS carried=0} then means the producer ran with {@code -Dprops=false}.
  */
 public class StoreConsumerMain {
 
@@ -48,6 +57,7 @@ public class StoreConsumerMain {
         int reportSeconds = Integer.parseInt(System.getProperty("reportSeconds", "2"));
         int queues = Integer.parseInt(System.getProperty("queues", "1"));
         boolean printKeys = Boolean.parseBoolean(System.getProperty("printKeys", "false"));
+        boolean printProps = Boolean.parseBoolean(System.getProperty("printProps", "false"));
         String group = System.getProperty("group", "store-demo-group");
         String topic = System.getProperty("topic", "store-demo");
         // Ordered by default: the rebalance demo unions two instances' keys and promises no
@@ -56,6 +66,9 @@ public class StoreConsumerMain {
 
         boolean soak = expected <= 0;
         AtomicInteger received = new AtomicInteger();
+        AtomicLong propsCarried = new AtomicLong();
+        AtomicLong delaySumMillis = new AtomicLong();
+        AtomicLong delayMaxMillis = new AtomicLong();
         CountDownLatch latch = soak ? null : new CountDownLatch(expected);
         String registry = System.getProperty("registry");
         StoreConsumer consumer = registry == null
@@ -72,6 +85,22 @@ public class StoreConsumerMain {
                 for (MessageView message : messages) {
                     if (printKeys) {
                         System.out.println("KEY " + message.bodyAsString());
+                    }
+                    Map<String, String> properties = message.getProperties();
+                    String born = properties == null ? null : properties.get("bornTimestamp");
+                    if (born != null) {
+                        try {
+                            long delay = System.currentTimeMillis() - Long.parseLong(born);
+                            propsCarried.incrementAndGet();
+                            delaySumMillis.addAndGet(delay);
+                            delayMaxMillis.accumulateAndGet(delay, Math::max);
+                            if (printProps) {
+                                System.out.println("PROPS " + message.bodyAsString()
+                                        + " born=" + born + " delay=" + delay + "ms");
+                            }
+                        } catch (NumberFormatException ignore) {
+                            // a non-numeric property value is not this demo's business; no sample
+                        }
                     }
                     if (latch != null) {
                         latch.countDown();
@@ -109,6 +138,13 @@ public class StoreConsumerMain {
             complete = latch.await(30, TimeUnit.SECONDS);
         }
         System.out.println("Received " + received.get() + " message(s), complete=" + complete);
+        long carried = propsCarried.get();
+        if (carried > 0) {
+            System.out.printf("PROPS carried=%d avgDelay=%.1fms maxDelay=%dms%n",
+                    carried, delaySumMillis.get() / (double) carried, delayMaxMillis.get());
+        } else {
+            System.out.println("PROPS carried=0 (no bornTimestamp property on the received messages)");
+        }
         if (closed.compareAndSet(false, true)) {
             consumer.shutdown();
         }
