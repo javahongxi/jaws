@@ -473,10 +473,21 @@ class StoreConsumerAssignmentTest {
             survivor.start();
             victim.start();
 
+            // A fresh group starts at each queue's tail, so a message written before a member's
+            // pump has attached is skipped for good rather than caught up later. Gate the write
+            // on the split having settled on both clients — the concurrent path's stand-in for
+            // the lease the ordered cases watch — so each solo message lands only once its
+            // assigned owner is already running that queue from the (still empty) tail.
+            awaitUntil(() -> survivor.runsQueue("ccrash", "ccrash", 0)
+                            && !survivor.runsQueue("ccrash", "ccrash", 1)
+                            && victim.runsQueue("ccrash", "ccrash", 1)
+                            && !victim.runsQueue("ccrash", "ccrash", 0),
+                    "two concurrent members must split the two queues between them before the test writes");
+
             send(producer, "ccrash", 0, "solo-0");
             send(producer, "ccrash", 1, "solo-1");
             awaitUntil(() -> has(survivorGot, 0, "solo-0") && has(victimGot, 1, "solo-1"),
-                    "two concurrent members must still split the two queues between them");
+                    "each member must consume the queue the split gave it");
             assertEquals(0, broker.getLeaseStore().size(),
                     "consumption claims no lease, so the broker's lease table stays empty");
 

@@ -933,6 +933,18 @@ public class StoreConsumer {
     }
 
     /**
+     * Whether this instance currently runs a pump for one queue of the group: the live
+     * {@code subscriptions} entry, present from the moment an attach or {@link #adopt} has
+     * decided the queue's start position and armed its pump, and dropped on a hand-back.
+     * Package-private read-only view so a test can watch the concurrent path converge on the
+     * split — unlike the ordered path there is no lease on the broker to observe, so the owned
+     * set on the client is the only place the split is visible.
+     */
+    boolean runsQueue(String brokerName, String topic, int queueId) {
+        return subscriptions.containsKey(subscriptionKey(brokerName, topic, queueId));
+    }
+
+    /**
      * Converge on the assignment: take the queues it names for this instance and does not
      * have yet, give back the ones it no longer names. Runs on the single-threaded pump
      * executor beside {@link #refreshBrokers()} and {@link #refreshPeers()}, so it never
