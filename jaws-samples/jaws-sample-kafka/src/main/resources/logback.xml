@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<configuration>
+
+    <property name="log.context.name" value="jaws-sample-kafka"/>
+    <property name="log.charset" value="UTF-8"/>
+    <property name="log.pattern" value="%d{HH:mm:ss.SSS} %-5level [%thread] %logger{36} - %msg%n"/>
+
+    <contextName>${log.context.name}</contextName>
+
+    <appender name="STDOUT" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder charset="${log.charset}">
+            <pattern>${log.pattern}</pattern>
+        </encoder>
+    </appender>
+
+    <!-- kafka-clients logs every request/batch at DEBUG (NetworkClient,
+         Sender, Fetcher...). Without a config file logback falls back to
+         root DEBUG, so the benchmark ends up measuring console I/O instead
+         of the client/broker path; pin kafka to WARN and keep the sample's
+         own summary output unaffected. -->
+    <logger name="org.apache.kafka" level="WARN"/>
+
+    <root level="INFO">
+        <appender-ref ref="STDOUT"/>
+    </root>
+
+</configuration>
