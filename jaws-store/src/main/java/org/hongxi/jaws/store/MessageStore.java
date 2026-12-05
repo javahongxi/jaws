@@ -293,7 +293,8 @@ public class MessageStore implements ReputMessageService.DispatchListener {
         PutResult result = commitLog.putMessage(message);
         if (result.isOk() && config.isSyncFlush()) {
             int size = MessageCodec.calTotalSize(message.getBody().length,
-                    message.getTopic().getBytes(StandardCharsets.UTF_8).length, tagBytesLen(message));
+                    message.getTopic().getBytes(StandardCharsets.UTF_8).length, tagBytesLen(message),
+                    MessageCodec.propertiesSize(message.getProperties()));
             return commitLog.submitFlush(result.getCommitLogOffset() + size)
                     .thenApply(v -> result)
                     .exceptionally(ex -> new PutResult(PutStatus.FLUSH_TIMEOUT));
@@ -338,7 +339,8 @@ public class MessageStore implements ReputMessageService.DispatchListener {
             results.add(result);
             if (result.isOk()) {
                 int size = MessageCodec.calTotalSize(message.getBody().length,
-                        message.getTopic().getBytes(StandardCharsets.UTF_8).length, tagBytesLen(message));
+                        message.getTopic().getBytes(StandardCharsets.UTF_8).length, tagBytesLen(message),
+                        MessageCodec.propertiesSize(message.getProperties()));
                 maxEndOffset = Math.max(maxEndOffset, result.getCommitLogOffset() + size);
             }
         }

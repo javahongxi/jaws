@@ -2,10 +2,15 @@ package org.hongxi.jaws.store;
 
 import java.io.Serializable;
 import java.nio.charset.StandardCharsets;
+import java.util.Map;
 
 /**
  * A message read back from the store, carrying both the logical position
  * (queueOffset) and the physical position (commitLogOffset).
+ *
+ * <p>{@link #getProperties()} is {@code null} for a record written without
+ * properties — including every record written before the property tail existed,
+ * which is how a legacy record stays readable without a layout version bump.
  */
 public class MessageView implements Serializable {
 
@@ -15,6 +20,7 @@ public class MessageView implements Serializable {
     private int queueId;
     private byte[] body;
     private String tags;
+    private Map<String, String> properties;
     private long queueOffset;
     private long commitLogOffset;
     private long storeTimestamp;
@@ -54,6 +60,15 @@ public class MessageView implements Serializable {
 
     public void setTags(String tags) {
         this.tags = tags;
+    }
+
+    /** Application properties as stored; {@code null} when the record carries none. */
+    public Map<String, String> getProperties() {
+        return properties;
+    }
+
+    public void setProperties(Map<String, String> properties) {
+        this.properties = properties;
     }
 
     public long getQueueOffset() {

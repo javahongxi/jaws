@@ -164,7 +164,7 @@ public final class StoreBenchmark {
         MessageStore store = new MessageStore(config);
         store.start();
 
-        int encodedSize = MessageCodec.calTotalSize(conf.msgSize, TOPIC.length(), 0); // no tag
+        int encodedSize = MessageCodec.calTotalSize(conf.msgSize, TOPIC.length(), 0, 0); // no tag, no properties
         int cqUnit = ConsumeQueue.CQ_STORE_UNIT_SIZE;
         long peakRate = 0;
         for (int s : conf.steps) {

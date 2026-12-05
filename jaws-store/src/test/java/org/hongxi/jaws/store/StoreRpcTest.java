@@ -12,10 +12,13 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.net.ServerSocket;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -101,6 +104,46 @@ class StoreRpcTest {
             Collections.sort(expected);
             Collections.sort(actual);
             assertEquals(expected, actual);
+        } finally {
+            consumer.shutdown();
+            producer.shutdown();
+            broker.shutdown();
+        }
+    }
+
+    /**
+     * Properties must cross the wire POJO round-trip (fastjson2) intact, not just
+     * the storage layout — the map is part of the RPC write payload.
+     */
+    @Test
+    void propertiesSurviveRpcRoundTrip() throws Exception {
+        StoreConfig config = config("store-props");
+
+        int port = freePort();
+        StoreBroker broker = new StoreBroker(config, port);
+        broker.start();
+        String directUrl = "127.0.0.1:" + port;
+        StoreProducer producer = new StoreProducer(directUrl);
+        StoreConsumer consumer = new StoreConsumer(directUrl, "props-group");
+        try {
+            Map<String, String> properties = new LinkedHashMap<>();
+            properties.put("orderId", "1001");
+            properties.put("trace", "abc-123");
+            List<Map<String, String>> received = new CopyOnWriteArrayList<>();
+            CountDownLatch latch = new CountDownLatch(1);
+            consumer.subscribe("props-demo", 0, messages -> {
+                for (MessageView view : messages) {
+                    received.add(view.getProperties());
+                    latch.countDown();
+                }
+            });
+            consumer.start();
+
+            PutResult result = producer.sendSync(new StoreMessage("props-demo", 0,
+                    "payload".getBytes(StandardCharsets.UTF_8), "tagA", properties));
+            assertEquals(PutStatus.PUT_OK, result.getStatus());
+            assertTrue(latch.await(15, TimeUnit.SECONDS), "consumer should receive the message");
+            assertEquals(List.of(properties), received);
         } finally {
             consumer.shutdown();
             producer.shutdown();

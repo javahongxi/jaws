@@ -123,8 +123,11 @@ public class CommitLog {
         byte[] topicBytes = message.getTopic().getBytes(StandardCharsets.UTF_8);
         byte[] tagBytes = message.getTags() == null
                 ? new byte[0] : message.getTags().getBytes(StandardCharsets.UTF_8);
-        int totalSize = MessageCodec.calTotalSize(message.getBody().length, topicBytes.length, tagBytes.length);
-        if (totalSize > config.getMaxMessageSize() || topicBytes.length > 255 || tagBytes.length > 255) {
+        int propertiesSize = MessageCodec.propertiesSize(message.getProperties());
+        int totalSize = MessageCodec.calTotalSize(
+                message.getBody().length, topicBytes.length, tagBytes.length, propertiesSize);
+        if (propertiesSize < 0 || totalSize > config.getMaxMessageSize()
+                || topicBytes.length > 255 || tagBytes.length > 255) {
             return new PutResult(PutStatus.MESSAGE_SIZE_EXCEEDED);
         }
 

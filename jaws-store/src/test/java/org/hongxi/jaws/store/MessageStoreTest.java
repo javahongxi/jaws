@@ -4,10 +4,13 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -71,6 +74,30 @@ class MessageStoreTest {
             offset = result.getNextBeginOffset();
         }
         return bodies;
+    }
+
+    /**
+     * Properties travel with the record through reput dispatch and the index
+     * round-trip, while a property-less record keeps reading back as null — the
+     * tail must not leak into the ConsumeQueue unit or the offset bookkeeping.
+     */
+    @Test
+    void propertiesSurviveReputAndPull() throws Exception {
+        MessageStore store = started(config());
+        Map<String, String> properties = new LinkedHashMap<>();
+        properties.put("orderId", "1001");
+        store.putMessageAsync(new StoreMessage("topic-a", 0,
+                "with-props".getBytes(StandardCharsets.UTF_8), "tagA", properties)).get(2, TimeUnit.SECONDS);
+        store.putMessageAsync(StoreMessage.of("topic-a", 0, "no-props")).get(2, TimeUnit.SECONDS);
+        awaitIndex(store, "topic-a", 0, 2);
+
+        PullResult result = store.getMessage("topic-a", 0, 0, 32);
+        assertEquals(PullStatus.FOUND, result.getStatus());
+        List<MessageView> messages = result.getMessages();
+        assertEquals(2, messages.size());
+        assertEquals(properties, messages.get(0).getProperties());
+        assertNull(messages.get(1).getProperties(), "a property-less record must read back as null");
+        store.shutdown();
     }
 
     @Test

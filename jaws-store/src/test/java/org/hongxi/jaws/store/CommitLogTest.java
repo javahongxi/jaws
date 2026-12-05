@@ -3,7 +3,10 @@ package org.hongxi.jaws.store;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -91,6 +94,45 @@ class CommitLogTest {
         byte[] body = new byte[5000];
         PutResult result = commitLog.putMessage(new StoreMessage("topic-a", 0, body));
         assertEquals(PutStatus.MESSAGE_SIZE_EXCEEDED, result.getStatus());
+        commitLog.shutdown();
+    }
+
+    /**
+     * The property tail must survive the append/read path without disturbing the
+     * header fields the dispatcher and the recovery scan read by absolute offset.
+     */
+    @Test
+    void propertiesSurviveAppendAndRead() {
+        CommitLog commitLog = new CommitLog(config());
+        Map<String, String> properties = new LinkedHashMap<>();
+        properties.put("orderId", "1001");
+        properties.put("trace", "abc-123");
+
+        PutResult result = commitLog.putMessage(new StoreMessage("topic-a", 0,
+                "hello".getBytes(StandardCharsets.UTF_8), "tagA", properties));
+        assertEquals(PutStatus.PUT_OK, result.getStatus());
+
+        DispatchEntry entry = commitLog.readEntry(result.getCommitLogOffset());
+        assertNotNull(entry);
+        assertEquals("topic-a", entry.getTopic());
+        MessageView view = commitLog.getMessage(result.getCommitLogOffset(), entry.getSize());
+        assertEquals("tagA", view.getTags());
+        assertEquals(properties, view.getProperties());
+        commitLog.shutdown();
+    }
+
+    @Test
+    void unencodablePropertiesRefusedWithoutConsumingAnOffset() {
+        CommitLog commitLog = new CommitLog(config());
+        Map<String, String> nullKey = new LinkedHashMap<>();
+        nullKey.put(null, "v");
+
+        PutResult refused = commitLog.putMessage(new StoreMessage("topic-a", 0,
+                "hello".getBytes(StandardCharsets.UTF_8), null, nullKey));
+        assertEquals(PutStatus.MESSAGE_SIZE_EXCEEDED, refused.getStatus());
+
+        PutResult next = commitLog.putMessage(StoreMessage.of("topic-a", 0, "after"));
+        assertEquals(0, next.getQueueOffset(), "a refused put must consume no queue offset");
         commitLog.shutdown();
     }
 
