@@ -45,6 +45,8 @@ public class CommitLog {
     private final StoreConfig config;
     private final MappedFileQueue mappedFileQueue;
     private final FlushService flushService;
+    /** Background pre-builder of the next commitlog file; null when disabled. */
+    private final AllocateMappedFileService allocateService;
 
     private final ReentrantLock putMessageLock = new ReentrantLock();
     private final ConcurrentMap<String, TopicQueueSlot> queueSlots = new ConcurrentHashMap<>();
@@ -61,7 +63,11 @@ public class CommitLog {
     public CommitLog(StoreConfig config) {
         this.config = config;
         this.mappedFileQueue = new MappedFileQueue(
-                config.getStorePath() + File.separator + "commitlog", config.getMappedFileSizeCommitLog());
+                config.getStorePath() + File.separator + "commitlog", config.getMappedFileSizeCommitLog(),
+                config.isCommitlogPreallocateEnabled());
+        this.allocateService = config.isCommitlogPreallocateEnabled()
+                ? new AllocateMappedFileService(mappedFileQueue, config.getCommitlogPreallocateScanIntervalMillis())
+                : null;
         this.encoderBuffer = ThreadLocal.withInitial(() -> ByteBuffer.allocateDirect(config.getMaxMessageSize()));
         this.flushService = config.isSyncFlush()
                 ? new GroupCommitService(this, config.getSyncFlushTimeout())
@@ -276,9 +282,15 @@ public class CommitLog {
 
     public void start() {
         flushService.start();
+        if (allocateService != null) {
+            allocateService.start();
+        }
     }
 
     public void shutdown() {
+        if (allocateService != null) {
+            allocateService.shutdown();
+        }
         flushService.shutdown();
         mappedFileQueue.shutdown();
     }

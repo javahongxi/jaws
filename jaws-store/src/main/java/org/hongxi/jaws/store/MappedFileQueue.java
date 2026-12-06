@@ -14,11 +14,16 @@ import java.util.concurrent.locks.ReentrantLock;
  * or a ConsumeQueue). File names are zero-padded start offsets, so lexical
  * order equals physical order.
  *
- * <p>Simplification vs RocketMQ: file creation is synchronous under a create
- * lock (no AllocateMappedFileService pre-allocation pipeline yet). Reclamation
- * is a single age/watermark sweep driven from outside (see
+ * <p>Reclamation is a single age/watermark sweep driven from outside (see
  * {@link #deleteExpiredFiles}), not RocketMQ's dedicated clean services; the
  * newest files are always kept so the write frontier and recent reads survive.
+ *
+ * <p>When {@code preallocateEnabled} is set (CommitLog only), a background
+ * {@link AllocateMappedFileService} stages one already-warmed successor ahead
+ * of the write frontier via {@link #tryPreallocateNext()}; a roll then adopts
+ * that staged file instead of creating + warming a fresh mapping under the
+ * caller's write lock. ConsumeQueue leaves it disabled and keeps the lazy
+ * build-on-demand path.
  */
 public class MappedFileQueue {
 
@@ -26,12 +31,25 @@ public class MappedFileQueue {
 
     private final String storePath;
     private final int mappedFileSize;
+    private final boolean preallocateEnabled;
     private final CopyOnWriteArrayList<MappedFile> mappedFiles = new CopyOnWriteArrayList<>();
     private final ReentrantLock createLock = new ReentrantLock();
 
+    /** Warmed successor staged by {@link #tryPreallocateNext()}, NOT yet part of
+     * {@link #mappedFiles} so it never becomes the write target or is seen by
+     * readers until a roll adopts it. Only ever one file ahead, mirroring
+     * RocketMQ's AllocateMappedFileService. Null when pre-allocation is disabled
+     * or none is staged. */
+    private volatile MappedFile preAllocated;
+
     public MappedFileQueue(String storePath, int mappedFileSize) {
+        this(storePath, mappedFileSize, false);
+    }
+
+    public MappedFileQueue(String storePath, int mappedFileSize, boolean preallocateEnabled) {
         this.storePath = storePath;
         this.mappedFileSize = mappedFileSize;
+        this.preallocateEnabled = preallocateEnabled;
     }
 
     /** Load existing files from disk; every loaded file is marked full and
@@ -82,7 +100,7 @@ public class MappedFileQueue {
             long fromOffset = last == null
                     ? startOffset - startOffset % mappedFileSize
                     : last.getFileFromOffset() + mappedFileSize;
-            return createMappedFile(fromOffset);
+            return createOrAdopt(fromOffset);
         } finally {
             createLock.unlock();
         }
@@ -91,14 +109,80 @@ public class MappedFileQueue {
     /**
      * Force-roll to the successor of the current last file. Needed when the
      * last file is not full yet but its remaining space cannot fit the
-     * pending append — getLastMappedFile would keep returning it.
+     * pending append — getLastMappedFile would keep returning it. Adopts the
+     * staged successor when one is ready (the common CommitLog case), so no
+     * create/warm cost runs under the caller's lock.
      */
     public MappedFile rollNextFile() {
         createLock.lock();
         try {
             MappedFile last = getLastMappedFile();
             long fromOffset = last == null ? 0 : last.getFileFromOffset() + mappedFileSize;
-            return createMappedFile(fromOffset);
+            return createOrAdopt(fromOffset);
+        } finally {
+            createLock.unlock();
+        }
+    }
+
+    /**
+     * Return a mapped file starting at {@code fromOffset} as the new tail,
+     * preferring the staged successor when its offset matches (adopt it into
+     * the list and clear the slot), else creating one synchronously. Must be
+     * called under {@code createLock}.
+     */
+    private MappedFile createOrAdopt(long fromOffset) {
+        MappedFile pre = preAllocated;
+        if (pre != null && pre.getFileFromOffset() == fromOffset) {
+            preAllocated = null;
+            mappedFiles.add(pre);
+            log.info("Adopted pre-allocated mapped file {}", pre.getFileName());
+            return pre;
+        }
+        return createMappedFile(fromOffset);
+    }
+
+    /**
+     * Stage a warmed successor for the current last file, off the write path.
+     * Runs on the {@link AllocateMappedFileService} thread. Only ever keeps one
+     * file ahead: no-op when pre-allocation is disabled, when a successor is
+     * already staged, or when the active file has not started receiving data
+     * (a pristine last file needs no successor yet). {@code createLock}
+     * serializes staging against a concurrent roll, so an adopted file is never
+     * re-staged at a stale offset.
+     */
+    void tryPreallocateNext() {
+        if (!preallocateEnabled || preAllocated != null) {
+            return;
+        }
+        MappedFile last = getLastMappedFile();
+        if (last == null || last.getWrotePosition() == 0) {
+            return;
+        }
+        createLock.lock();
+        try {
+            // Re-check under the lock: a roll may have adopted a successor and
+            // advanced the last file since the fast-path checks above.
+            if (preAllocated != null) {
+                return;
+            }
+            last = getLastMappedFile();
+            if (last == null || last.getWrotePosition() == 0) {
+                return;
+            }
+            long fromOffset = last.getFileFromOffset() + mappedFileSize;
+            String fileName = String.format("%020d", fromOffset);
+            MappedFile created = new MappedFile(storePath + File.separator + fileName, mappedFileSize);
+            preAllocated = created;
+            log.info("Pre-allocated next mapped file {}", fileName);
+        } catch (IOException e) {
+            // Shutdown interrupts this thread on purpose; a force() landing mid
+            // warm-up throws ClosedByInterruptException. That is an expected exit,
+            // not a disk failure — the write path still creates the file on demand.
+            if (Thread.currentThread().isInterrupted()) {
+                log.debug("Pre-allocation interrupted by shutdown");
+            } else {
+                log.warn("Failed to pre-allocate next mapped file", e);
+            }
         } finally {
             createLock.unlock();
         }
@@ -150,6 +234,13 @@ public class MappedFileQueue {
 
     public void shutdown() {
         flush();
+        MappedFile pre = preAllocated;
+        if (pre != null) {
+            // staged successor carries no committed data; drop it rather than
+            // leave an empty file that a later load() would mis-mark as full
+            pre.destroy();
+            preAllocated = null;
+        }
         for (MappedFile mappedFile : mappedFiles) {
             mappedFile.close();
         }

@@ -81,8 +81,11 @@ public class MappedFile {
      * allocated block before traffic arrives, then force once so the zero
      * pages are written back here — otherwise the first real fsync would
      * carry a whole file's worth of dirty warm-up pages. Runs once per new
-     * file under the caller's create lock, keeping the cost off the append
-     * path (RocketMQ's warmMappedFile does the same write-then-force).
+     * file under the creator's lock, keeping the cost off the append path
+     * (RocketMQ's warmMappedFile does the same write-then-force). For the
+     * CommitLog that lock is held on the AllocateMappedFileService thread when
+     * the file is pre-built ahead of a roll, so the cost is off the global
+     * write lock too — not merely off the memcpy critical section.
      */
     private void warmUp() throws IOException {
         int pageSize = 4096;

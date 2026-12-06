@@ -67,9 +67,9 @@
 
 ## 5. 尾延迟税：1G 滚动时锁内 warmUp
 
-唯一可见的延迟毛刺与吞吐损失有一个精确归因：**commitlog 文件滚动的瞬间，新文件的 `warmUp`（逐页触写 + `force(false)`）在全局锁内执行**（store.md §3.3——只有首个文件把预热挪到了启动期，滚动时没有后台预建）。1G 文件的触页+写回在 NVMe 上也要几百毫秒到秒级，实测 max put 延迟 0.7~2.4s 全部与滚动时刻对齐；每档 `stalls`（>10ms 的 put）16~758 次。run2 的少量 `OS_PAGE_CACHE_BUSY` 拒写即由此触发：持锁越过 1s 后，失速探针（§3.2）把排队者批量弹回——探针本身按设计工作，但根因是预热占锁。
+唯一可见的延迟毛刺与吞吐损失有一个精确归因：**commitlog 文件滚动的瞬间，新文件的 `warmUp`（逐页触写 + `force(false)`）在全局锁内执行**（本组数据测于后台预建落地前——当时只有首个文件把预热挪到了启动期，滚动时仍在锁内新建）。1G 文件的触页+写回在 NVMe 上也要几百毫秒到秒级，实测 max put 延迟 0.7~2.4s 全部与滚动时刻对齐；每档 `stalls`（>10ms 的 put）16~758 次。run2 的少量 `OS_PAGE_CACHE_BUSY` 拒写即由此触发：持锁越过 1s 后，失速探针（§3.2）把排队者批量弹回——探针本身按设计工作，但根因是预热占锁。
 
-RocketMQ 用后台 `AllocateMappedFileService` 提前预建下一个文件规避此税；jaws-store 尚无对应物，这是当前实现最大的尾延迟税，也解释了四轮 run 之间自由跑速率的 ±10% 波动（滚动停摆撞没撞上采样窗口）。
+> **已修复（本文数值为修复前实测，复测待补）**：现已对齐 RocketMQ 的 `AllocateMappedFileService` 落地后台预建——[AllocateMappedFileService](../jaws-store/src/main/java/org/hongxi/jaws/store/AllocateMappedFileService.java) 在写锁外提前建好并 warmUp 下一个 1G 文件，滚动时直接摘用（机制见 [store.md §3.3](store.md)），把本节的锁内 warmUp 移出写路径。**本节表中 max/stalls 仍是旧实现读数，尚未按新实现重跑证实降幅**；预期收益是滚动对齐的 0.7~2.4s 毛刺与 ±10% 自由跑波动收敛，具体数字以复跑为准。关掉开关 `commitlogPreallocateEnabled=false` 即回到本节描述的旧形态。
 
 ## 6. 压测的产出之一：抓出一个写侧真竞态
 

@@ -22,6 +22,16 @@ public class StoreConfig {
     /** ConsumeQueue file size, 300000 units x 20B by default. */
     private int mappedFileSizeConsumeQueue = 300000 * ConsumeQueue.CQ_STORE_UNIT_SIZE;
 
+    /** 后台预建下一个 commitlog：写前沿文件一旦开始接收数据，就由 AllocateMappedFileService
+     * 在写锁之外提前建好并 warmUp 后继 1G 文件，滚动时直接采用——把滚动瞬间的锁内 warmUp
+     * （实测 max put 延迟 0.7~2.4s 的成因，见 store-benchmark §5）移出写路径。对齐 RocketMQ
+     * 的 AllocateMappedFileService；关掉即回退为滚动时同步建文件（旧行为）。 */
+    private boolean commitlogPreallocateEnabled = true;
+
+    /** 预建线程的巡检节拍（毫秒）。取小值以保证 1G 文件写满前暂存位已被填好；
+     * 仅 commitlogPreallocateEnabled 为真时生效。 */
+    private int commitlogPreallocateScanIntervalMillis = 200;
+
     /** Upper bound of a single encoded message. */
     private int maxMessageSize = 4 * 1024 * 1024;
 
@@ -129,6 +139,22 @@ public class StoreConfig {
 
     public void setMaxMessageSize(int maxMessageSize) {
         this.maxMessageSize = maxMessageSize;
+    }
+
+    public boolean isCommitlogPreallocateEnabled() {
+        return commitlogPreallocateEnabled;
+    }
+
+    public void setCommitlogPreallocateEnabled(boolean commitlogPreallocateEnabled) {
+        this.commitlogPreallocateEnabled = commitlogPreallocateEnabled;
+    }
+
+    public int getCommitlogPreallocateScanIntervalMillis() {
+        return commitlogPreallocateScanIntervalMillis;
+    }
+
+    public void setCommitlogPreallocateScanIntervalMillis(int commitlogPreallocateScanIntervalMillis) {
+        this.commitlogPreallocateScanIntervalMillis = Math.max(1, commitlogPreallocateScanIntervalMillis);
     }
 
     public boolean isSyncFlush() {

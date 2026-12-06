@@ -97,7 +97,7 @@ consumer ◀──pullAsync─── getMessage：CQ 数组式寻址 → CommitL
 两个配套机制：
 
 - **page cache 失速探针**：`beginTimeInLock` 记录全局锁持有起点，超过 1s 判定 `isOSPageCacheBusy`，新写入直接返回 `OS_PAGE_CACHE_BUSY` 快速失败——memcpy 临界区本应微秒级，持锁超秒说明内核卡在缺页或写回。
-- **文件滚动与空洞**：旧文件"未满但剩余不足"时 `rollNextFile()` 强制创建后继文件，尾部留下未用空洞，因此**物理偏移跨文件不连续**。顺序读者（reput、恢复重放）用 `skipFileTail(offset)` 跳到下一文件边界继续。
+- **文件滚动与空洞**：旧文件"未满但剩余不足"时 `rollNextFile()` 切到后继文件，尾部留下未用空洞，因此**物理偏移跨文件不连续**。顺序读者（reput、恢复重放）用 `skipFileTail(offset)` 跳到下一文件边界继续。后继文件通常已由后台预建线程备好（见 §3.3），滚动只是把它摘进序列，不再在锁内新建。
 
 ### 3.3 mmap 预热：write-then-force
 
@@ -107,6 +107,8 @@ consumer ◀──pullAsync─── getMessage：CQ 数组式寻址 → CommitL
 - 预热不 force：零页全是脏页，**第一次真实 fsync 要背整文件的写回**，组提交首批直接超时。
 
 首个 commitlog 文件的预热进一步提前到 [MessageStore.start()](../jaws-store/src/main/java/org/hongxi/jaws/store/MessageStore.java) 的 `preallocateFirstFile()`，在监听端口之前完成，不占首个请求的全局锁。
+
+**滚动时的预热移出写路径（后台预建）**：对齐 RocketMQ 的 `AllocateMappedFileService`，[AllocateMappedFileService](../jaws-store/src/main/java/org/hongxi/jaws/store/AllocateMappedFileService.java) 用一条守护线程驱动 [MappedFileQueue.tryPreallocateNext()](../jaws-store/src/main/java/org/hongxi/jaws/store/MappedFileQueue.java)——当前写前沿文件一旦开始接收数据，就在 `createLock`（**非** `putMessageLock`）下提前建好并 warmUp 后继文件，暂存为 `preAllocated`（不进 `mappedFiles`，故对读者不可见、也不移动 maxOffset）。真正 `rollNextFile()` 时若暂存位偏移吻合就直接摘用，锁内只剩一次链表 append，滚动瞬间的逐页触写 + `force` 不再压在写路径上——这正是 [store-benchmark.md §5](store-benchmark.md) 记录的 0.7~2.4s 尾延迟毛刺的根治手段。只预建**一个**文件（与 RocketMQ 同形），关掉（`commitlogPreallocateEnabled=false`）即回退为滚动时同步建文件（旧行为）；ConsumeQueue 始终不预建，保持懒建。测试见 §10 的 AllocateMappedFileTest。
 
 ## 4. 读路径与长轮询
 
