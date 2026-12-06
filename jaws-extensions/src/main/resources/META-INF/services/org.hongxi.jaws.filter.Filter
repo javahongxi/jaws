@@ -1,3 +1,4 @@
 org.hongxi.jaws.extensions.TracingFilter
 org.hongxi.jaws.extensions.MetricsFilter
 org.hongxi.jaws.extensions.sentinel.SentinelFilter
+org.hongxi.jaws.extensions.cache.CacheFilter
