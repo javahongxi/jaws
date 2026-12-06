@@ -1,6 +1,6 @@
 # 一个项目玩转多个内核：Dubbo，gRPC，Nacos，RocketMQ
 
-> **Java 17+** | **核心 3 万余行** | **实测约 14 万 QPS** | **存储内核实测约 1.9M msg/s** | **单仓库 Apache-2.0**
+> **Java 17+** | **核心 3 万余行** | **实测约 14 万 QPS** | **存储内核实测约 2.7M msg/s** | **单仓库 Apache-2.0**
 
 读源码这件事有个很常见的困境：Dubbo 太厚，翻到第三层就迷路；gRPC 太"标准"，看完 API 不知道线路上发生了什么；Nacos 的客户端 SDK 是黑盒，服务端又是一座城；RocketMQ 的 CommitLog 人人都能背，但你很难不动它一根手指就宣称"懂了"。
 
@@ -93,7 +93,7 @@ naming.deregisterInstance(...);                    // 注销后查询为空
 
 ---
 
-## 🧩 内核四：RocketMQ 的存储——1.9M msg/s 的 CommitLog，和它抓出的真竞态
+## 🧩 内核四：RocketMQ 的存储——2.7M msg/s 的 CommitLog，和它抓出的真竞态
 
 jaws-store 复刻 RocketMQ 存储内核的核心机制：mmap CommitLog 顺序写、ConsumeQueue 定长索引、异步/组提交刷盘、长轮询挂起唤醒。写路径的临界区被刻意压到最小——
 
@@ -102,7 +102,7 @@ jaws-store 复刻 RocketMQ 存储内核的核心机制：mmap CommitLog 顺序�
 
 这条形状和 RocketMQ 完全同构：`encode` 在 `putMessageLock` 外完成、锁内只 append。刷盘侧两种策略共享一个基类：ASYNC_FLUSH 走 500ms 节拍器；SYNC_FLUSH 走组提交——不是主动攒批，而是**让并发请求分摊一次 fsync**，`flushOffset` 之前的所有请求被同一次 `force(false)` 集体满足。长轮询的超时预算复刻 RocketMQ 常量并对齐成严格递增链：**broker 挂起 15s < provider 看门狗 25s < 客户端超时 30s**。
 
-极限压测（绕过 RPC、单 JVM 直驱引擎，Apple M2 / NVMe / JDK 21）给出可归因的数字：**约 1.9~2.0M msg/s，折算 commitlog 约 360MB/s**。三条证据链把瓶颈钉在全局锁的串行段上：32 生产者不比 16 快、8 个消费泵全程 1:1 跟平、磁盘驻留稳定贴着预算乘法线——**极限在锁，不在盘**。这与 RocketMQ 单 broker 百万级 TPS 的口径来自同一条缝。
+极限压测（绕过 RPC、单 JVM 直驱引擎，Apple M2 / NVMe / JDK 21）给出可归因的数字：**约 2.6~2.8M msg/s（四轮均值 2.71M），折算 commitlog 约 501MB/s**。三条证据链把瓶颈钉在全局锁的串行段上：32 生产者不比 16 快、8 个消费泵全程 1:1 跟平、磁盘驻留稳定贴着预算乘法线——**极限在锁，不在盘**。这与 RocketMQ 单 broker 百万级 TPS 的口径来自同一条缝。
 
 更重要的是压测对正确性的反哺：首轮冒烟时所有消费者死于 `BufferUnderflowException`，定性出一个真竞态——位点若在 per-queue 锁里预分配、全局锁里才落盘，同队列并发时"先拿位点、后落盘"会让派发水位越过未写槽，数组寻址读到零单元。修复就是把位点分配移进全局锁，回归用例 `concurrentProducersOnOneQueueNeverExposeIndexHoles` 钉住。**这个洞只在高并发同队列写时暴露，功能测试永远碰不到**——不亲手写一遍，你不会知道 RocketMQ 那些"看起来多余"的锁内分配在防什么。
 
@@ -145,7 +145,7 @@ git clone https://github.com/javahongxi/jaws.git && cd jaws
 ./run-sample.sh raft       # 持久实例走自研 Raft CP，kill 后不丢
 ./run-sample.sh store      # RocketMQ 的形状：broker → 长轮询消费 → 发送唤醒
 ./run-sample.sh bench-jaws # RPC 端到端压测（约 14 万 QPS）
-./run-sample.sh bench-store # 存储内核压测（约 1.9M msg/s）
+./run-sample.sh bench-store # 存储内核压测（约 2.7M msg/s）
 ```
 
 每条命令背后对应一组可单测的机制，想深挖哪层，仓库 `doc/` 里有对应的精读文档：五篇 RocketMQ 链路精读是 jaws-store 的设计文档，Harbor Raft 精读、gRPC 线格式兼容、全链路异步、尾延迟归因各自成篇。
@@ -157,7 +157,7 @@ git clone https://github.com/javahongxi/jaws.git && cd jaws
 - jaws-core 不追求 Dubbo 的生态广度——10+ 种序列化、per-service 注册中心、K8s 原生服务发现这些明确不做；它是骨架标杆，不是替代品。
 - harbor 没有全量持久化承诺、config 域只做 Raft 这条最小闭环，它不是生产级 Nacos 替代。
 - jaws-store 不做事务消息、延迟消息、Pop 消费、主从复制；订阅模型取 Pulsar 四式中的 Exclusive 且做成服务端不变量。
-- 14 万 QPS、1.9M msg/s 都是单机实测口径，机器与参数写在对应文档里，可复跑、可质疑。
+- 14 万 QPS、2.7M msg/s 都是单机实测口径，机器与参数写在对应文档里，可复跑、可质疑。
 
 **边界清晰，远胜功能齐全。** 每个模块的定位决定它该用什么尺子量——这四个内核的交付物不是可以上线的中间件，而是四个"被真实对端验收过"的理解。
 

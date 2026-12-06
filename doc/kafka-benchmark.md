@@ -1,6 +1,6 @@
 # Kafka 官方客户端吞吐压测
 
-`kafka-benchmark.md` 是用**官方 kafka-clients 4.4.0**（`jaws-sample-kafka` 模块）打本地 Kafka 的吞吐口径事实源。与 [benchmark.md](benchmark.md)（jaws 自研 RPC 端到端 QPS ~14 万）和 [store-benchmark.md](store-benchmark.md)（jaws-store 内核 ~1.9M msg/s）并列——本文测的是"官方客户端 + 官方 broker"这条参照线，工具 [KafkaBenchmark](../jaws-samples/jaws-sample-kafka/src/main/java/org/hongxi/jaws/sample/kafka/KafkaBenchmark.java)，一键入口 `run-sample.sh bench-kafka`。
+`kafka-benchmark.md` 是用**官方 kafka-clients 4.4.0**（`jaws-sample-kafka` 模块）打本地 Kafka 的吞吐口径事实源。与 [benchmark.md](benchmark.md)（jaws 自研 RPC 端到端 QPS ~14 万）和 [store-benchmark.md](store-benchmark.md)（jaws-store 内核 ~2.7M msg/s）并列——本文测的是"官方客户端 + 官方 broker"这条参照线，工具 [KafkaBenchmark](../jaws-samples/jaws-sample-kafka/src/main/java/org/hongxi/jaws/sample/kafka/KafkaBenchmark.java)，一键入口 `run-sample.sh bench-kafka`。
 
 **先给结论**（默认参数共 4 轮，均值为前 3 轮；口径与偏差见 §5）：
 

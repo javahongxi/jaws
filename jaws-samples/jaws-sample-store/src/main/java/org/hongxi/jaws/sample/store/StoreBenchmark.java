@@ -62,8 +62,8 @@ public final class StoreBenchmark {
 
     private static final String TOPIC = "bench-topic";
     private static final int MAX_STEPS = 16;
-    /** Puts slower than this are counted as stalls (file-roll warm-up under
-     * the global lock is the expected source). */
+    /** Puts slower than this are counted as stalls (at the write ceiling the
+     * writer waits for the background pre-allocator to finish warming up). */
     private static final long STALL_NANOS = 10_000_000L;
 
     private static final class Conf {
