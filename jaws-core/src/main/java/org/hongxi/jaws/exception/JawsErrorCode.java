@@ -29,6 +29,15 @@ public final class JawsErrorCode {
      * another node.
      */
     public static final int SERVICE_SHUTDOWN = 40004;
+    /**
+     * A traffic governance rule (rate limiting, circuit breaking, system
+     * protection, authority) refused the call before it reached the business
+     * handler. Kept distinct from {@link #SERVICE_REJECT}: a saturated pool is
+     * a capacity signal another node may still answer, while a governance
+     * refusal is a deliberate decision that another attempt only amplifies,
+     * so a failover cluster must never retry it.
+     */
+    public static final int SERVICE_GOVERNANCE_REJECT = 40005;
     public static final int SERVICE_NOT_FOUND = 40101;
     public static final int SERVICE_METHOD_NOT_FOUND = 40102;
 

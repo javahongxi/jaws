@@ -67,18 +67,12 @@ public class ReferenceInvoker<T> {
                 return cluster.call(request).getValue();
             } catch (RuntimeException e) {
                 if (ExceptionUtils.isBizException(e)) {
-                    Throwable t = e.getCause();
-                    if (t instanceof Exception) {
-                        throw t;
-                    }
-                    String msg;
-                    if (t == null) {
-                        msg = "biz exception cause is null, original error: " + e.getMessage();
-                    } else {
-                        msg = "biz exception cause is a non-Exception Throwable: "
-                                + t.getClass().getName() + ", message: " + t.getMessage();
-                    }
-                    throw new JawsServiceException(msg);
+                    // The cluster already unwrapped the future plumbing, so a
+                    // business exception reaching this point is the provider's own
+                    // outcome. Rethrow it as it is: digging for a cause would hand
+                    // the caller a different type, or replace the original with a
+                    // synthetic exception when the cause is null.
+                    throw e;
                 } else if (!cluster.getUrl().getBoolParameter(UrlParam.Client.THROW_EXCEPTION)) {
                     log.warn("invoke failed, returning default value as throwException=false: uri={} {}",
                             cluster.getUrl().getUri(), RpcUtils.toString(request), e);
@@ -181,11 +175,10 @@ public class ReferenceInvoker<T> {
                 return cluster.callStream(request, requestStream);
             } catch (RuntimeException e) {
                 if (ExceptionUtils.isBizException(e)) {
-                    Throwable t = e.getCause();
-                    if (t instanceof Exception) {
-                        throw t;
-                    }
-                    throw new JawsServiceException("biz exception in streaming call: " + e.getMessage());
+                    // A business exception is the provider's own outcome: rethrow it
+                    // as it is, so the caller keeps the original type even when the
+                    // exception carries no cause.
+                    throw e;
                 }
                 log.error("Streaming invocation failed: uri={} {}",
                         cluster.getUrl().getUri(), RpcUtils.toString(request), e);

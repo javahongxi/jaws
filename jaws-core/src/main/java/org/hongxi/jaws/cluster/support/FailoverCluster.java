@@ -12,6 +12,7 @@ import org.hongxi.jaws.exception.JawsFrameworkException;
 import org.hongxi.jaws.exception.JawsAbstractException;
 import org.hongxi.jaws.exception.JawsServiceException;
 import org.hongxi.jaws.rpc.DefaultRequest;
+import org.hongxi.jaws.rpc.DefaultResponse;
 import org.hongxi.jaws.rpc.Reference;
 import org.hongxi.jaws.rpc.Request;
 import org.hongxi.jaws.rpc.Response;
@@ -24,6 +25,8 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 
 /**
  * Failover cluster: retries on failure by selecting a different reference.
@@ -92,9 +95,19 @@ public class FailoverCluster<T> extends AbstractCluster<T> {
                 }
                 return response;
             } catch (RuntimeException e) {
-                if (ExceptionUtils.isBizException(e)) {
-                    throw e;
-                } else if (i >= tryCount) {
+                Throwable cause = unwrap(e);
+                if (ExceptionUtils.isBizException(cause)) {
+                    // Rethrow the business exception itself rather than the future
+                    // wrapper around it, so the caller sees the type the provider threw.
+                    throw cause instanceof RuntimeException re ? re : e;
+                }
+                JawsAbstractException rejection = governanceRejection(cause);
+                if (rejection != null) {
+                    // Rethrow the refusal itself rather than the future wrapper
+                    // around it, so the caller reads the error code off it.
+                    throw rejection;
+                }
+                if (i >= tryCount) {
                     throw e;
                 }
                 log.warn("FailoverCluster call failed, retrying: {}", request, e);
@@ -115,6 +128,53 @@ public class FailoverCluster<T> extends AbstractCluster<T> {
     }
 
     /**
+     * Unwrap the {@link CompletableFuture} plumbing a failure may arrive in, so the
+     * classification below judges the exception the call actually produced.
+     * <p>
+     * A business exception reaches the cluster wrapped whenever the call went
+     * through a filter chain — {@code join()} wraps it in a
+     * {@link CompletionException} — or through the transport's own future.
+     * Judging the wrapper alone mistakes the method's own outcome for a transient
+     * fault and spends a retry on it.
+     *
+     * @param throwable a failure observed on the call, possibly wrapped
+     * @return the unwrapped failure
+     */
+    private static Throwable unwrap(Throwable throwable) {
+        Throwable t = throwable;
+        while ((t instanceof CompletionException || t instanceof ExecutionException)
+                && t.getCause() != null && t.getCause() != t) {
+            t = t.getCause();
+        }
+        return t;
+    }
+
+    /**
+     * Locate a traffic governance refusal inside a failure, looking through the
+     * wrappers the call path puts around it: {@link CompletableFuture} plumbing
+     * on the consumer side, and the transport's "process request failed" wrapper
+     * when the refusal travelled back from a provider.
+     * <p>
+     * A governance refusal is the one failure a failover cluster must not retry:
+     * the rule shed this call on purpose, so another attempt against another node
+     * only multiplies the pressure the rule exists to shed.
+     *
+     * @param throwable a failure observed on the call, possibly wrapped
+     * @return the refusal itself, or null when this failure is not one
+     */
+    private static JawsAbstractException governanceRejection(Throwable throwable) {
+        Throwable t = throwable;
+        while (t != null) {
+            if (t instanceof JawsAbstractException jae
+                    && jae.getErrorCode() == JawsErrorCode.SERVICE_GOVERNANCE_REJECT) {
+                return jae;
+            }
+            t = t.getCause() == t ? null : t.getCause();
+        }
+        return null;
+    }
+
+    /**
      * Resolve retries from dynamic configuration with fallback chain:
      * method-level key -> service-level key -> global key -> URL default.
      */
@@ -128,13 +188,14 @@ public class FailoverCluster<T> extends AbstractCluster<T> {
     }
 
     private Response handleException(Request request, Exception e) {
-        if (ExceptionUtils.isBizException(e)) {
-            throw (RuntimeException) e;
+        Throwable cause = unwrap(e);
+        if (ExceptionUtils.isBizException(cause)) {
+            throw cause instanceof RuntimeException re ? re : (RuntimeException) e;
         }
         if (!url.getBoolParameter(UrlParam.Client.THROW_EXCEPTION)) {
             return RpcUtils.buildErrorResponse(request, e);
         }
-        if (e instanceof JawsAbstractException jae) {
+        if (cause instanceof JawsAbstractException jae) {
             throw jae;
         }
         throw new JawsServiceException("FailoverCluster call failed, request=" + request, e);
@@ -178,8 +239,9 @@ public class FailoverCluster<T> extends AbstractCluster<T> {
         // so the retry logic in thenCompose can handle it uniformly.
         // Business exceptions are re-thrown to preserve exceptional completion semantics.
         CompletableFuture<Response> responseFuture = refer.callAsync(request).exceptionally(ex -> {
-            if (ExceptionUtils.isBizException(ex)) {
-                throw ex instanceof RuntimeException re ? re : new RuntimeException(ex);
+            Throwable cause = unwrap(ex);
+            if (ExceptionUtils.isBizException(cause)) {
+                throw cause instanceof RuntimeException re ? re : new RuntimeException(cause);
             }
             Exception e = ex instanceof Exception exc ? exc : new RuntimeException(ex);
             return RpcUtils.buildErrorResponse(request, e);
@@ -190,7 +252,16 @@ public class FailoverCluster<T> extends AbstractCluster<T> {
             if (throwable == null) {
                 return CompletableFuture.completedFuture(response);
             }
-            if (ExceptionUtils.isBizException(throwable) || attempt >= maxRetries) {
+            JawsAbstractException rejection = governanceRejection(throwable);
+            if (rejection != null) {
+                // Surface the refusal itself instead of the wrapper around it, so
+                // the caller reads the error code off it.
+                if (response instanceof DefaultResponse dr) {
+                    dr.setThrowable(rejection);
+                }
+                return CompletableFuture.completedFuture(response);
+            }
+            if (ExceptionUtils.isBizException(unwrap(throwable)) || attempt >= maxRetries) {
                 return CompletableFuture.completedFuture(response);
             }
             log.warn("FailoverCluster callAsync failed, retrying: {}", request, throwable);

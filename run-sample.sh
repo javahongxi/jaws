@@ -59,6 +59,8 @@ RAFTX_CONSUMER_MODULE="jaws-samples/jaws-sample-raftx-consumer"
 STORE_MODULE="jaws-samples/jaws-sample-store"
 # Official kafka-clients demos + benchmark against a locally started Kafka.
 KAFKA_MODULE="jaws-samples/jaws-sample-kafka"
+# Traffic governance demo: flow rule, circuit breaker, hot rule clear.
+SENTINEL_MODULE="jaws-samples/jaws-sample-sentinel"
 
 INJVM_MAIN="org.hongxi.jaws.sample.injvm.InjvmRpcDemo"
 PROVIDER_MAIN="org.hongxi.jaws.sample.zk.provider.ZkProvider"
@@ -111,6 +113,7 @@ KAFKA_SHARE_CONSUMER_MAIN="org.hongxi.jaws.sample.kafka.KafkaShareConsumerMain"
 KAFKA_TX_PRODUCER_MAIN="org.hongxi.jaws.sample.kafka.KafkaTxProducerMain"
 KAFKA_TX_CONSUMER_MAIN="org.hongxi.jaws.sample.kafka.KafkaTxConsumerMain"
 KAFKA_BENCH_MAIN="org.hongxi.jaws.sample.kafka.KafkaBenchmark"
+SENTINEL_MAIN="org.hongxi.jaws.sample.sentinel.SentinelDemo"
 
 usage() {
     cat <<'EOF'
@@ -131,6 +134,8 @@ usage() {
     run [port]         One-shot ZK sample: start provider -> run consumer -> stop provider
     nacos [port]       One-shot Nacos sample (requires Nacos at 127.0.0.1:8848)
     netty [port]       One-shot Netty direct-connect sample (no registry required)
+    sentinel [port]    One-shot traffic governance demo: flow rule, circuit breaker, hot rule clear
+                       (no registry required, default port 10010)
     http2 [port]       One-shot HTTP/2 direct-connect sample (incl. Server Streaming, no registry required)
     wire [port]        One-shot Wire (gRPC wire format) direct-connect sample (no registry required, default port 50051)
     interop [--keepalive]  Run all wire-interop demos (GrpcCallWireDemo, WireHealthDemo, ManagedChannelDemo, WireGoAwayDemo, WireCallGrpcDemo)
@@ -344,6 +349,11 @@ build_classpath() {
     # Include jaws-store classes if the module depends on it
     if grep -q '<artifactId>jaws-store</artifactId>' "$module/pom.xml" 2>/dev/null; then
         project_cp="$project_cp:jaws-store/target/classes"
+    fi
+    # Include jaws-extensions classes if the module depends on it; its optional
+    # third-party dependencies come in through the resolved dependency list.
+    if grep -q '<artifactId>jaws-extensions</artifactId>' "$module/pom.xml" 2>/dev/null; then
+        project_cp="$project_cp:jaws-extensions/target/classes"
     fi
     # The native harbor registry leg needs its SPI classes and the harbor client
     # (jaws-harbor) on the path; it does not touch nacos-client at all.
@@ -617,6 +627,30 @@ cmd_run_http2() {
 cmd_run_wire() {
     run_pair "wire" "$WIRE_PROVIDER_MODULE" "$WIRE_PROVIDER_MAIN" "$WIRE_CONSUMER_MODULE" "$WIRE_CONSUMER_MAIN" \
         50051 "" "${1:-}"
+}
+
+cmd_sentinel() {
+    local port="${1:-10010}"
+
+    ensure_built
+    local cp
+    cp=$(build_classpath "$SENTINEL_MODULE")
+
+    # Same guard as run_pair: a provider left behind by an earlier run would make
+    # this demo fail on bind with nothing pointing at the real cause.
+    local holder
+    holder=$(port_holder_pid "$port")
+    if [ -n "$holder" ]; then
+        echo "Port $port is already held by PID $holder." >&2
+        echo "Stop it first:  kill $holder     (or: ./run-sample.sh stop)" >&2
+        exit 1
+    fi
+
+    echo "=== Traffic governance demo (sentinel) ==="
+    echo "port=$port"
+    echo ""
+    # Provider and consumer run in one JVM: the demo ends the process itself.
+    java -cp "$cp:$SENTINEL_MODULE/target/classes" -Dport="$port" "$SENTINEL_MAIN"
 }
 
 cmd_run_adaptive() {
@@ -2231,6 +2265,7 @@ case "${1:-}" in
     run)           cmd_run "${2:-}" ;;
     nacos)         cmd_run_nacos "${2:-}" ;;
     netty)         cmd_run_netty "${2:-}" ;;
+    sentinel)      cmd_sentinel "${2:-}" ;;
     http2)         cmd_run_http2 "${2:-}" ;;
     wire)          cmd_run_wire "${2:-}" ;;
     interop)       shift; cmd_wire_interop "$@" ;;

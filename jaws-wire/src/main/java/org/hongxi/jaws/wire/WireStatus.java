@@ -19,6 +19,9 @@ import org.hongxi.jaws.exception.JawsServiceException;
  *   <li>Connection / transport failures → UNAVAILABLE (14) — retryable</li>
  *   <li>{@code SERVICE_NOT_FOUND} (40101) / {@code SERVICE_METHOD_NOT_FOUND} (40102)
  *       / unknown path → NOT_FOUND (5)</li>
+ *   <li>{@code SERVICE_GOVERNANCE_REJECT} (40005) → RESOURCE_EXHAUSTED (8) — a traffic
+ *       governance rule refused the call, and the reverse mapping restores that error
+ *       code so a failover cluster knows not to retry it</li>
  *   <li>Unsupported feature / method → UNIMPLEMENTED (12)</li>
  *   <li>{@link JawsBizException} → UNKNOWN (2) — business logic outcome, not a transport fault</li>
  *   <li>Everything else → INTERNAL (13)</li>
@@ -57,6 +60,9 @@ public final class WireStatus {
         if (jse != null && (jse.getErrorCode() == JawsErrorCode.SERVICE_METHOD_NOT_FOUND
                 || jse.getErrorCode() == JawsErrorCode.SERVICE_NOT_FOUND)) {
             return WireConstants.STATUS_NOT_FOUND;
+        }
+        if (jse != null && jse.getErrorCode() == JawsErrorCode.SERVICE_GOVERNANCE_REJECT) {
+            return WireConstants.STATUS_RESOURCE_EXHAUSTED;
         }
         if (isConnectivityFailure(e)) {
             return WireConstants.STATUS_UNAVAILABLE;
@@ -143,6 +149,12 @@ public final class WireStatus {
         if (isRetryable(grpcStatus)) {
             return new StatusException("gRPC " + name + " (retryable): " + detail,
                     JawsErrorCode.SERVICE_DEFAULT, grpcStatus, statusDetails);
+        }
+        if (grpcStatus == WireConstants.STATUS_RESOURCE_EXHAUSTED) {
+            // Restore the governance error code the server mapped onto this status,
+            // so a failover cluster skips the retry this refusal must not get.
+            return new StatusException("gRPC " + name + ": " + detail,
+                    JawsErrorCode.SERVICE_GOVERNANCE_REJECT, grpcStatus, statusDetails);
         }
         return new StatusException("gRPC " + name + ": " + detail, grpcStatus, statusDetails);
     }

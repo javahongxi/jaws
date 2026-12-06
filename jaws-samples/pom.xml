@@ -55,6 +55,7 @@
         <module>jaws-sample-raftx-consumer</module>
         <module>jaws-sample-store</module>
         <module>jaws-sample-kafka</module>
+        <module>jaws-sample-sentinel</module>
     </modules>
 
     <properties>

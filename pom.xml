@@ -46,6 +46,7 @@
         <netty.version>4.2.20.Final</netty.version>
         <protobuf.version>4.36.1</protobuf.version>
         <protostuff.version>1.8.0</protostuff.version>
+        <sentinel.version>1.8.10</sentinel.version>
         <slf4j.version>2.0.20</slf4j.version>
         <snakeyaml.version>2.7</snakeyaml.version>
         <zookeeper.version>3.9.5</zookeeper.version>
@@ -179,6 +180,17 @@
                 <groupId>io.micrometer</groupId>
                 <artifactId>micrometer-tracing-bridge-otel</artifactId>
                 <version>${micrometer-tracing.version}</version>
+            </dependency>
+
+            <!-- Sentinel core only: it has no compile-scope dependency of its own,
+                 so the governance extensions stay free of transitive jars. The
+                 dashboard, transport and datasource modules are deliberately not
+                 managed here — rules reach sentinel-core through jaws' own
+                 DynamicConfiguration instead. -->
+            <dependency>
+                <groupId>com.alibaba.csp</groupId>
+                <artifactId>sentinel-core</artifactId>
+                <version>${sentinel.version}</version>
             </dependency>
 
             <dependency>

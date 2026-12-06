@@ -32,6 +32,15 @@
             <artifactId>micrometer-tracing</artifactId>
             <optional>true</optional>
         </dependency>
+
+        <!-- Sentinel core for traffic governance (optional). Core alone carries no
+             transitive dependency; rules are loaded from DynamicConfiguration by
+             SentinelRuleLoader, so no datasource or transport module is needed. -->
+        <dependency>
+            <groupId>com.alibaba.csp</groupId>
+            <artifactId>sentinel-core</artifactId>
+            <optional>true</optional>
+        </dependency>
     </dependencies>
 
 </project>

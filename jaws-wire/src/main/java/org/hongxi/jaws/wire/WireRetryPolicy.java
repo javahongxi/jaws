@@ -2,6 +2,7 @@ package org.hongxi.jaws.wire;
 
 import org.hongxi.jaws.common.UrlParam;
 import org.hongxi.jaws.exception.JawsBizException;
+import org.hongxi.jaws.exception.JawsErrorCode;
 import org.hongxi.jaws.rpc.URL;
 
 import java.util.Random;
@@ -23,6 +24,11 @@ import java.util.Set;
  * Retryable gRPC status codes follow the gRPC retry spec (gRFC A6):
  * {@code UNAVAILABLE}, {@code RESOURCE_EXHAUSTED}. Connection-level failures
  * (channel not active, stream write failure) are also retryable.
+ * <p>
+ * One {@code RESOURCE_EXHAUSTED} answer is excluded: a traffic governance refusal
+ * ({@link JawsErrorCode#SERVICE_GOVERNANCE_REJECT}), which {@link WireStatus} maps
+ * onto that status. The rule shed the call on purpose, so retrying it here would
+ * multiply the pressure the rule exists to shed.
  *
  * @author shenhongxi
  * @see <a href="https://github.com/grpc/proposal/blob/master/A6-client-retries.md">gRFC A6</a>
@@ -140,6 +146,10 @@ public final class WireRetryPolicy {
         for (Throwable status = cause; status != null;
                 status = status.getCause() == status ? null : status.getCause()) {
             if (status instanceof StatusException statusFailure) {
+                if (statusFailure.getErrorCode() == JawsErrorCode.SERVICE_GOVERNANCE_REJECT) {
+                    // Deliberate refusal, not a "busy, try again later" answer
+                    return false;
+                }
                 return isRetryableStatus(statusFailure.getGrpcStatus());
             }
         }
