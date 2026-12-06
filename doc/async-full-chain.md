@@ -510,6 +510,26 @@ return responseFuture;
 
 一句话：**去程是"投递任务"，回程是"完成 future"**。去程业务线程不等待——这正是 §0 里那次 +34% 异步化改造的点：原来对 `writeAndFlush` 的 future 调 `awaitUninterruptibly`，业务线程先等字节落 socket 再等响应，阻塞两次；改成投完即走后才挣来那笔跃迁。
 
+### 6.3 收敛层的分野：`call()` 里 join 塌缩、`callStream()` 透传不收敛
+
+§6.1 把 Cluster 称作"同步分水岭"，那这条分水岭到底落在哪一行？§1 已讲过 jaws 协议的消费端代理按方法返回类型把调用分成三条道——同步、`CompletableFuture` 异步、`StreamSource` 流式，三条道走的是同一套 Cluster / Filter / Reference 收敛层。把它们各自在收敛层的结局并排，分野就显形了。
+
+**先划清一个易误读点**：分野不是"同步 IO vs 异步 IO"。三种模式的 IO 全都异步——`callAsync` 发出即返回尚未完成的 future，`callStream` 发出即返回一个 `StreamSource`，没有哪一种在 IO 线程上同步等字节。真正的分野是**收敛层要不要把这个"未完成载体"等成一个确定的返回值**：
+
+- **同步 unary（`invoke()` → `cluster.call()`）**：Cluster 经 LoadBalance 选出的 reference 其实是 filter 链包装出来的 `FilterReferenceWrapper`，它的 `call()` 末尾对 filter 返回的 `CompletableFuture<Response>` 调 `.join()`——这一刀就是塌缩点，异步 future 被拉平成确定 `Response`，往上 Cluster 的同步 for 循环、代理返回业务值都站在"已经同步"的世界里。（若 filter 被动态关闭、`call()` 直连裸 reference，塌缩点退到 `AbstractReference.call()` 里那句 `response instanceof DefaultResponseFuture → new DefaultResponse(response)`——语义不变，都是"等 pending future 完成"。）
+- **异步 unary（`invokeAsync()` → `cluster.callAsync()`）**：`FilterReferenceWrapper.callAsync()` 直接返回 `filter.filter(...)`、**不 join**；下游 `AbstractReference.callAsync()` 也只挂 `whenComplete` 做统计、链式回传。这条路上没有任何塌缩点，future 一路裸奔到业务代码手里——这才是端到端异步。
+- **流式（`invokeStream()` → `cluster.callStream()`）**：`FilterReferenceWrapper.callStream()` 只是 `return original.callStream(...)`，把 `StreamSource` 原样透传，同样不 join、不物化。响应项何时到、逐条跑在哪条线程（IO 线程就地投递），交给用户 `subscribe` 的回调，框架不代为"等齐"。
+
+三者并排：
+
+| 返回类型 | Cluster 入口 | 收敛层动作 | 有无塌缩点 |
+|---|---|---|---|
+| 同步值（如 `String`） | `call()` | 末尾 `.join()`（或 `call()` 内物化） | **有**：future → Response |
+| `CompletableFuture` | `callAsync()` | 直接返回 future | 无：透传到用户 |
+| `StreamSource` | `callStream()` | 直接返回 Source | 无：透传到用户 |
+
+于是"同步 vs 异步"的消费端分野，精确到代码就是**那一次 `.join()` / 物化**：走 `call()` 的 unary 在收敛层把异步拉平成同步值，走 `callAsync()` / `callStream()` 的把"未完成"原样交给上层。`call()` 与 `callStream()` 的差别从来不是"底层 IO 同步还是异步"，而是"要不要替调用方在 Reference / Filter 层等出一个确定的返回值"。也正因如此，这三条道是否都可达，取决于接口被允许声明哪些返回类型——jaws 协议三种返回类型都能写，三条路全通。
+
 ## 7. 容错层：FailbackRegistry 异步重试
 
 异步不仅体现在单次调用上，也体现在容错上——但 jaws 把"异步重试"收敛到了**注册中心层**这一处。`FailbackRegistry` 是所有具体注册中心（ZooKeeper / Nacos）的基类，给 register/unregister/subscribe/unsubscribe 加了失败补偿语义：失败的操作入队，由一个后台守护线程按固定周期重试；发现（lookup）在注册中心不可达时降级到上一次成功的结果。
