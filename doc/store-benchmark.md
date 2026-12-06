@@ -65,11 +65,34 @@
 
 也就是说，极限由"单线程 memcpy 进 mmap + 锁交接开销"决定。这与 RocketMQ 同构——它的 CommitLog 写路径同样以 putMessageLock（或自旋锁）串行 append，单 broker 百万级 TPS 的口径来自同一条缝。想再往上只剩两路：多 master 分片横向扩（store.md §7.1，压测对象是单实例）或把锁段改无锁 ring buffer 预分配（复杂度陡增，超出实践模块定位）。
 
-## 5. 尾延迟税：1G 滚动时锁内 warmUp
+## 5. 尾延迟税：1G 滚动 warmUp（锁内 → 后台预建）
 
-唯一可见的延迟毛刺与吞吐损失有一个精确归因：**commitlog 文件滚动的瞬间，新文件的 `warmUp`（逐页触写 + `force(false)`）在全局锁内执行**（本组数据测于后台预建落地前——当时只有首个文件把预热挪到了启动期，滚动时仍在锁内新建）。1G 文件的触页+写回在 NVMe 上也要几百毫秒到秒级，实测 max put 延迟 0.7~2.4s 全部与滚动时刻对齐；每档 `stalls`（>10ms 的 put）16~758 次。run2 的少量 `OS_PAGE_CACHE_BUSY` 拒写即由此触发：持锁越过 1s 后，失速探针（§3.2）把排队者批量弹回——探针本身按设计工作，但根因是预热占锁。
+**修复前形态（§3 那批 run 的数据）**：唯一可见的延迟毛刺与吞吐损失有一个精确归因——**commitlog 滚动的瞬间，新文件的 `warmUp`（逐页触写 + `force(false)`）在全局锁内执行**（当时只有首个文件把预热挪到启动期，滚动仍锁内新建）。1G 触页+写回在 NVMe 上要几百毫秒到秒级，实测 max put 延迟 0.7~2.4s 全部与滚动时刻对齐，每档 `stalls`（>10ms 的 put）16~758 次；run2 的少量 `OS_PAGE_CACHE_BUSY` 拒写即由此触发：持锁越过 1s 后失速探针（§3.2）把排队者批量弹回——探针按设计工作，但根因是预热占锁。
 
-> **已修复（本文数值为修复前实测，复测待补）**：现已对齐 RocketMQ 的 `AllocateMappedFileService` 落地后台预建——[AllocateMappedFileService](../jaws-store/src/main/java/org/hongxi/jaws/store/AllocateMappedFileService.java) 在写锁外提前建好并 warmUp 下一个 1G 文件，滚动时直接摘用（机制见 [store.md §3.3](store.md)），把本节的锁内 warmUp 移出写路径。**本节表中 max/stalls 仍是旧实现读数，尚未按新实现重跑证实降幅**；预期收益是滚动对齐的 0.7~2.4s 毛刺与 ±10% 自由跑波动收敛，具体数字以复跑为准。关掉开关 `commitlogPreallocateEnabled=false` 即回到本节描述的旧形态。
+**修复后复测（本文对齐 RocketMQ `AllocateMappedFileService` 落地后台预建，机制见 [store.md §3.3](store.md)）**。同一台 Apple M2、默认阶梯 `STEPS=50000,100000,200000,400000,0` 一轮 + `STEPS=0` 自由跑一轮，`commitlogPreallocateEnabled` 现默认 true：
+
+| 档位              | 修复前 max / stalls | 修复后 max / stalls | 拒写     |
+|-------------------|---------------------|---------------------|----------|
+| 50k               | 0.7~2.4s / 16~758   | **25.4ms / 14**     | 0        |
+| 100k              | 0.7~2.4s / 16~758   | **11.2ms / 8**      | 0        |
+| 200k              | 0.7~2.4s / 16~758   | **12.6ms / 16**     | 0        |
+| 400k              | 0.7~2.4s / 16~758   | **5.4ms / 0**       | 0        |
+| 自由跑（run A/B） | 0.7~2.4s / 16~758   | **2524 / 1214ms · 514 / 378** | 0 |
+
+三点结论：
+
+1. **锁内 warmUp 彻底移出写路径，且拒写消失**：两轮里没有任何一个 1G 文件由生产者线程创建（非 allocator 线程的 1G 建文件计数为 0），27 次滚动全部 `Adopted` 后台预建好的后继；修复前 run2 的 `OS_PAGE_CACHE_BUSY` 批量弹回，这两轮全程 `rejected=0`。
+2. **非饱和段尾刺塌缩**：限档 50k~400k 的 max put 从「每档都夹一段与滚动对齐的 0.7~2.4s」降到 25.4/11.2/12.6/**5.4ms**，stalls 降到 14/8/16/**0**。滚动间隔（限档下 ≥ 数秒）远大于暖机耗时（~2s），写者到达时后台早已暖好、摘用即走，不再占写锁。
+3. **但绝对写天花板（自由跑 ~2.3~2.7M/s）毛刺未抹平**：max 仍 1.2~2.5s、stalls 378~514，与修复前同量级——只是换了机制。`tryPreallocateNext` 在**整个 warmUp 期间持有 `createLock`**（`new MappedFile` 含逐页触写+force 圈在锁内），而滚动走 `getLastMappedFile`/`rollNextFile` 又要抢同一把 `createLock`，且这段发生在 `putMessageLock` 之内。天花板下 1G 填充间隔（~1.9~2.3s）≈ 单次暖机耗时（~2~2.5s），**只预建一个不足以留出提前量**：写者到点时后台常还没暖完，只能阻塞到暖完那一刻才摘用——日志里每条 `Adopted` 的时间戳与对应 `Pre-allocated` 完成时间戳落在同一毫秒，即此阻塞的直接证据。
+
+**残留与后续**：当前落地形态在正常/限档负载下已达效（尾刺塌缩、拒写归零），唯一残留是饱和写天花板——`createLock` 里的暖机把「锁内 warmUp」换成了「等后台 warmUp 完成」，而两者耗时在极限速率下几乎相等，无处躲。要真正抹平，需让 successor 在滚动到来前就已暖好，三条路都超出「对齐 RocketMQ 单个预建」这一步、留作后续：① 预建深度 >1（让 ≥1 个暖好的文件排队备用）；② 降低单次 warmUp 成本（更大触页粒度 / 调整 `force` 策略）；③ 不把 warmUp 圈进 `createLock`（需给滚动一个「暖机中」的等待语义，避免重复建文件）。关开关 `commitlogPreallocateEnabled=false` 即回到本文描述的修复前形态。
+
+复跑（本轮数据即取自这两条命令，`STORE_PATH` 开局自动清空）：
+
+```bash
+./run-sample.sh bench-store                 # 默认阶梯 50k~400k + 自由跑
+STEPS=0 ./run-sample.sh bench-store         # 仅自由跑，专看天花板 max/stalls
+```
 
 ## 6. 压测的产出之一：抓出一个写侧真竞态
 
