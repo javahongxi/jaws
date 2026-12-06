@@ -4,6 +4,7 @@ import org.hongxi.jaws.common.JawsConstants;
 import org.hongxi.jaws.common.UrlParam;
 import org.hongxi.jaws.common.extension.ExtensionLoader;
 import org.hongxi.jaws.common.util.NetUtils;
+import org.hongxi.jaws.common.util.RpcUtils;
 import org.hongxi.jaws.exception.JawsErrorCode;
 import org.hongxi.jaws.exception.JawsFrameworkException;
 import org.hongxi.jaws.common.lifecycle.ShutdownHook;
@@ -88,6 +89,14 @@ public class ServiceConfig<T> extends InterfaceConfig {
      * Whether this service has been exported
      */
     private final AtomicBoolean exported = new AtomicBoolean(false);
+
+    /**
+     * Whether this exported service is currently registered with its registries.
+     * Toggled by the operational {@link #online()}/{@link #offline()} controls
+     * without tearing down the exporters, so a provider can be taken out of and
+     * returned to traffic rotation while its port stays open.
+     */
+    private final AtomicBoolean online = new AtomicBoolean(false);
 
     /**
      * Exporters for this service, used to manage the service lifecycle
@@ -471,9 +480,13 @@ public class ServiceConfig<T> extends InterfaceConfig {
 
     private void afterExport() {
         exported.set(true);
+        online.set(true);
         for (Exporter<T> ep : exporters) {
             EXPORTED_SERVICES.add(ep.getProvider().getUrl().getIdentity());
         }
+        // Publish into the process-wide index so operational views (QoS) can
+        // enumerate this service and address it by its service key.
+        ServiceStore.register(getServiceKey(), this);
         // Register JVM shutdown hook to trigger graceful shutdown.
         // Priority 10: service unexport must run BEFORE registry close (default 20),
         // so that deregister requests are sent while the naming client is still alive.
@@ -482,6 +495,8 @@ public class ServiceConfig<T> extends InterfaceConfig {
 
     private void afterUnexport() {
         exported.set(false);
+        online.set(false);
+        ServiceStore.unregister(getServiceKey(), this);
         for (Exporter<T> ep : exporters) {
             EXPORTED_SERVICES.remove(ep.getProvider().getUrl().getIdentity());
         }
@@ -514,6 +529,91 @@ public class ServiceConfig<T> extends InterfaceConfig {
 
     public List<Exporter<T>> getExporters() {
         return Collections.unmodifiableList(exporters);
+    }
+
+    /**
+     * @return whether this exported service is currently registered with its
+     * registries; false once {@link #offline()} has withdrawn it and before
+     * {@link #online()} lands it again
+     */
+    public boolean isOnline() {
+        return online.get();
+    }
+
+    /**
+     * The service coordinate this config is indexed under in {@link ServiceStore},
+     * the same group/interface/version key consumers use to look the service up.
+     *
+     * @return the service key, derived from an exporter URL when present
+     */
+    public String getServiceKey() {
+        if (!exporters.isEmpty()) {
+            return RpcUtils.getServiceKey(exporters.get(0).getUrl());
+        }
+        return RpcUtils.getServiceKey(
+                getGroup() != null ? getGroup() : UrlParam.Identity.GROUP.value(),
+                interfaceClass.getName(),
+                getVersion() != null ? getVersion() : UrlParam.Identity.VERSION.value());
+    }
+
+    /**
+     * Take this exported service out of traffic rotation: deregister its URLs
+     * from every configured registry so consumers drop its addresses, while the
+     * exporters and their listening ports stay alive and it remains reachable
+     * point-to-point. Reversible via {@link #online()}. No-op unless the service
+     * is exported and currently online.
+     */
+    public synchronized void offline() {
+        if (!exported.get() || !online.compareAndSet(true, false)) {
+            return;
+        }
+        List<URL> interfaceRegistries = registryUrlsByMode(registryUrls, false);
+        List<URL> instanceRegistries = registryUrlsByMode(registryUrls, true);
+        for (Exporter<T> exporter : exporters) {
+            unRegister(interfaceRegistries, exporter.getUrl());
+        }
+        // For application-level registration only withdraw the instance URLs
+        // this config registered; the shared metadata stays intact so online()
+        // can land the exact same URL back without recomputing a revision.
+        for (URL appUrl : registeredAppUrls) {
+            unRegister(instanceRegistries, appUrl);
+        }
+        log.info("Service offline: {}", getServiceKey());
+    }
+
+    /**
+     * Return a service taken out by {@link #offline()} to traffic rotation:
+     * re-register its current URLs with every configured registry. No-op unless
+     * the service is exported and currently offline.
+     */
+    public synchronized void online() {
+        if (!exported.get() || !online.compareAndSet(false, true)) {
+            return;
+        }
+        List<URL> interfaceRegistries = registryUrlsByMode(registryUrls, false);
+        List<URL> instanceRegistries = registryUrlsByMode(registryUrls, true);
+        for (Exporter<T> exporter : exporters) {
+            registerToRegistries(interfaceRegistries, exporter.getUrl());
+        }
+        for (URL appUrl : registeredAppUrls) {
+            registerToRegistries(instanceRegistries, appUrl);
+        }
+        log.info("Service online: {}", getServiceKey());
+    }
+
+    /**
+     * Re-land an already-built service URL on the given registries, without the
+     * export-time warm-up timestamp mutation {@link #register} performs: an
+     * {@link #online()} toggle republishes the exact URL {@link #offline()} withdrew.
+     */
+    private void registerToRegistries(List<URL> registries, URL serviceUrl) {
+        for (URL url : registries) {
+            try {
+                getRegistry(url).register(serviceUrl);
+            } catch (Exception e) {
+                log.warn("Failed to re-register service url: {}", url, e);
+            }
+        }
     }
 
     public String getToken() {

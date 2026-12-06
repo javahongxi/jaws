@@ -82,6 +82,9 @@ public final class QosServer {
     /** Activation key under which QosCommand extensions declare themselves. */
     static final String QOS_KEY = "qos";
 
+    /** Query parameter a write command must carry with value {@code true} to run. */
+    static final String CONFIRM_PARAM = "confirm";
+
     private static volatile QosServer current;
 
     /** The routing table of the running (or last built) server, for the help command. */
@@ -291,6 +294,13 @@ public final class QosServer {
                 respond(ctx.channel(), HttpResponseStatus.NOT_FOUND,
                         "404 Unknown command: /" + name + "\nRun 'curl http://" + host + ":" + port
                                 + "/help' for the command list\n");
+                return;
+            }
+            // A state-changing command must be explicitly confirmed, so a probe
+            // or a browser prefetch cannot take a provider out of rotation.
+            if (!command.readOnly() && !"true".equalsIgnoreCase(params.get(CONFIRM_PARAM))) {
+                respond(ctx.channel(), HttpResponseStatus.BAD_REQUEST,
+                        "400 Command /" + name + " changes state; re-send with " + CONFIRM_PARAM + "=true\n");
                 return;
             }
 

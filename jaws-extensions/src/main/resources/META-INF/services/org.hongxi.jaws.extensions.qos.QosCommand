@@ -4,3 +4,6 @@ org.hongxi.jaws.extensions.qos.ProvidersCommand
 org.hongxi.jaws.extensions.qos.ThreadPoolCommand
 org.hongxi.jaws.extensions.qos.GovernanceCommand
 org.hongxi.jaws.extensions.qos.ConfigCommand
+org.hongxi.jaws.extensions.qos.ExportedCommand
+org.hongxi.jaws.extensions.qos.OnlineCommand
+org.hongxi.jaws.extensions.qos.OfflineCommand

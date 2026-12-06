@@ -8,6 +8,9 @@ import org.hongxi.jaws.rpc.URL;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -65,6 +68,17 @@ public abstract class AbstractRegistryFactory implements RegistryFactory {
     }
 
     protected abstract Registry createRegistry(URL url);
+
+    /**
+     * Read-side view of every cached registry in this JVM, regardless of which
+     * factory created it. Lets operational tooling (and tests) enumerate live
+     * registrations without holding the original registry URL.
+     *
+     * @return an immutable snapshot of the cached registries
+     */
+    public static Collection<Registry> getRegistries() {
+        return Collections.unmodifiableCollection(new ArrayList<>(registries.values()));
+    }
 
     /**
      * Try to load and initialize a remote DynamicConfiguration matching the registry type.
