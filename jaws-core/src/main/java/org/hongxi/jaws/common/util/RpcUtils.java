@@ -25,7 +25,7 @@ public final class RpcUtils {
         return getServiceKey(url.getGroup(), url.getPath(), url.getVersion());
     }
 
-    private static String getServiceKey(String group, String interfaceName, String version) {
+    public static String getServiceKey(String group, String interfaceName, String version) {
         return group + JawsConstants.PATH_SEPARATOR + interfaceName + JawsConstants.PATH_SEPARATOR + version;
     }
 

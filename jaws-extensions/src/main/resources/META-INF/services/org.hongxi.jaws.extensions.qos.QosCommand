@@ -1,0 +1,6 @@
+org.hongxi.jaws.extensions.qos.HelpCommand
+org.hongxi.jaws.extensions.qos.VersionCommand
+org.hongxi.jaws.extensions.qos.ProvidersCommand
+org.hongxi.jaws.extensions.qos.ThreadPoolCommand
+org.hongxi.jaws.extensions.qos.GovernanceCommand
+org.hongxi.jaws.extensions.qos.ConfigCommand

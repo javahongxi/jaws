@@ -12,6 +12,7 @@ import org.hongxi.jaws.common.UrlParam;
 import org.hongxi.jaws.common.threadpool.AbortPolicyWithStats;
 import org.hongxi.jaws.common.threadpool.DefaultThreadFactory;
 import org.hongxi.jaws.common.threadpool.EagerThreadPoolExecutor;
+import org.hongxi.jaws.common.threadpool.ThreadPoolIndex;
 import org.hongxi.jaws.rpc.URL;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -56,6 +57,8 @@ public abstract class AbstractNettyServer implements Server {
     protected volatile io.netty.channel.Channel serverChannel;
     protected volatile ChannelState state = ChannelState.UNINIT;
     protected ExecutorService serverExecutor;
+    /** Name the business pool is published under in {@link ThreadPoolIndex}; null once closed. */
+    private String poolName;
 
     /** Tracks in-flight business requests for graceful shutdown draining. */
     protected final AtomicInteger inflightRequests = new AtomicInteger(0);
@@ -101,6 +104,10 @@ public abstract class AbstractNettyServer implements Server {
                 new AbortPolicyWithStats(serverName + "-" + url.getHostPort()));
         executor.prestartAllCoreThreads();
         serverExecutor = executor;
+        // Publish the live pool for operational views (QoS) under the same name
+        // the threads and the rejection log carry.
+        poolName = serverName + "-" + url.getHostPort();
+        ThreadPoolIndex.register(poolName, executor);
         maxConnections = url.getIntParameter(UrlParam.Server.MAX_CONNECTIONS);
 
         // Non-daemon event loops keep the JVM alive after main() exits.
@@ -209,6 +216,7 @@ public abstract class AbstractNettyServer implements Server {
             }
             closeConnections();
             if (serverExecutor != null) {
+                unregisterPool();
                 serverExecutor.shutdown();
                 serverExecutor = null;
             }
@@ -236,8 +244,16 @@ public abstract class AbstractNettyServer implements Server {
         }
         closeConnections();
         if (serverExecutor != null) {
+            unregisterPool();
             serverExecutor.shutdownNow();
             serverExecutor = null;
+        }
+    }
+
+    private void unregisterPool() {
+        if (poolName != null) {
+            ThreadPoolIndex.unregister(poolName);
+            poolName = null;
         }
     }
 

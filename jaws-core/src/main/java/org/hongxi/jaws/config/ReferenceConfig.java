@@ -7,6 +7,7 @@ import org.hongxi.jaws.cluster.ConsumerCoordinator;
 import org.hongxi.jaws.common.JawsConstants;
 import org.hongxi.jaws.common.UrlParam;
 import org.hongxi.jaws.common.extension.ExtensionLoader;
+import org.hongxi.jaws.common.util.RpcUtils;
 import org.hongxi.jaws.exception.JawsFrameworkException;
 import org.hongxi.jaws.proxy.ProxyFactory;
 import org.hongxi.jaws.rpc.GenericService;
@@ -16,6 +17,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -53,6 +55,15 @@ public class ReferenceConfig<T> extends InterfaceConfig {
      * The flag whether the ReferenceConfig has been initialized
      */
     private final AtomicBoolean initialized = new AtomicBoolean(false);
+
+    /**
+     * Consumer-side cluster index for read-only operational views (QoS):
+     * service key (group/interface/version) to one cluster per configured
+     * protocol. An entry lives from {@code initRef()} until {@code destroy()},
+     * exactly the window in which its provider addresses are worth listing;
+     * a second reference of the same service key replaces the first entry.
+     */
+    private static final Map<String, List<Cluster<?>>> REFERENCED_CLUSTERS = new ConcurrentHashMap<>();
 
     /**
      * ConsumerCoordinator instances for each protocol, responsible for registry subscription,
@@ -138,6 +149,7 @@ public class ReferenceConfig<T> extends InterfaceConfig {
         ProxyFactory proxyFactory = ExtensionLoader.getExtensionLoader(ProxyFactory.class).getExtension(proxyType);
         ref = proxyFactory.getProxy(interfaceClass, clusters);
 
+        REFERENCED_CLUSTERS.put(RpcUtils.getServiceKey(getGroup(), path, getVersion()), new ArrayList<>(clusters));
         initialized.set(true);
     }
 
@@ -180,8 +192,21 @@ public class ReferenceConfig<T> extends InterfaceConfig {
                 consumerCoordinator.destroy();
             }
         }
+        if (interfaceClass != null) {
+            String path = StringUtils.isBlank(serviceInterface) ? interfaceClass.getName() : serviceInterface;
+            REFERENCED_CLUSTERS.remove(RpcUtils.getServiceKey(getGroup(), path, getVersion()));
+        }
         ref = null;
         initialized.set(false);
+    }
+
+    /**
+     * The live index of referenced services, for read-only operational views.
+     *
+     * @return service key to consumer clusters; managed by refer and destroy only
+     */
+    public static Map<String, List<Cluster<?>>> referencedClusters() {
+        return REFERENCED_CLUSTERS;
     }
 
     public Class<?> getInterface() {
