@@ -10,7 +10,7 @@
     <modelVersion>4.0.0</modelVersion>
 
     <artifactId>jaws-observability-spring-boot-starter</artifactId>
-    <description>Spring Boot starter for Jaws observability (metrics + tracing)</description>
+    <description>Spring Boot starter for Jaws observability (metrics + tracing + traffic governance meters)</description>
 
     <dependencies>
         <dependency>
@@ -25,6 +25,14 @@
             <groupId>org.hongxi</groupId>
             <artifactId>jaws-extensions</artifactId>
             <version>${project.version}</version>
+        </dependency>
+
+        <!-- sentinel-core is optional inside jaws-extensions, so a starter that promises the
+             governance filter has to ask for it explicitly. Core alone carries no transitive
+             dependency: no datasource, no transport, no dashboard. -->
+        <dependency>
+            <groupId>com.alibaba.csp</groupId>
+            <artifactId>sentinel-core</artifactId>
         </dependency>
 
         <!--spring boot 4.x-->

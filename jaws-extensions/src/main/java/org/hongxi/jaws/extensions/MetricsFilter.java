@@ -52,7 +52,8 @@ public class MetricsFilter implements Filter {
 
     /**
      * Set the global MeterRegistry. Must be called before the filter is used.
-     * Typically called during application startup.
+     * Typically called during application startup. Traffic governance meters are a separate
+     * concern and are bound through {@link GovernanceMetrics#bind(MeterRegistry)}.
      *
      * @param registry the MeterRegistry to use for recording metrics
      */

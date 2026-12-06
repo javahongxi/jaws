@@ -5,6 +5,7 @@ import com.alibaba.csp.sentinel.EntryType;
 import com.alibaba.csp.sentinel.SphU;
 import com.alibaba.csp.sentinel.Tracer;
 import com.alibaba.csp.sentinel.slots.block.BlockException;
+import org.hongxi.jaws.extensions.GovernanceMonitor;
 import org.hongxi.jaws.exception.JawsErrorCode;
 import org.hongxi.jaws.exception.JawsServiceException;
 import org.hongxi.jaws.rpc.Caller;
@@ -26,6 +27,11 @@ import java.util.concurrent.CompletableFuture;
  * {@link Tracer#traceEntry} before the exit, which is what the exception-ratio
  * and exception-count circuit breakers count. With no rule loaded the call
  * bypasses Sentinel entirely, leaving sentinel-core uninitialized.
+ * <p>
+ * Observability rides the same path: the first governed call publishes
+ * {@link SentinelStatistics} through {@link GovernanceMonitor}, and a refusal is reported
+ * there with the rule type that caused it, so counts reach the meters without this class
+ * naming a metrics type.
  */
 final class SentinelGuard {
 
@@ -41,13 +47,18 @@ final class SentinelGuard {
         EntryType entryType = caller instanceof Provider ? EntryType.IN : EntryType.OUT;
         AsyncEntry entry;
         try {
+            // Rules are loaded, so the engine is about to be consulted: publish what it knows
+            // for the metrics layer, and register the circuit observer that keeps it current.
+            SentinelStatistics.ensurePublished();
             entry = SphU.asyncEntry(resource, entryType, 1);
         } catch (BlockException e) {
             // Debug rather than warn: under a real limit this fires per rejected
             // call, and Sentinel's own metric log already accounts for the blocks.
             // The dedicated error code tells a failover cluster this refusal is
             // deliberate, so it must not spend a retry on it.
+            String ruleType = SentinelStatistics.ruleTypeOf(e.getRule());
             log.debug("Blocked by sentinel: resource={}, rule={}", resource, e.getRule());
+            GovernanceMonitor.refused(resource, ruleType);
             return CompletableFuture.failedFuture(new JawsServiceException(
                     "Request blocked by sentinel: resource=" + resource + ", rule=" + e.getRule(),
                     JawsErrorCode.SERVICE_GOVERNANCE_REJECT));

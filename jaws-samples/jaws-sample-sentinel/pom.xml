@@ -31,6 +31,13 @@
             <groupId>com.alibaba.csp</groupId>
             <artifactId>sentinel-core</artifactId>
         </dependency>
+
+        <!-- micrometer-core is optional inside jaws-extensions too; the demo binds a
+             local registry to it and prints the governance meters back. -->
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-core</artifactId>
+        </dependency>
     </dependencies>
 
 </project>

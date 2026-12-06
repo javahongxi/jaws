@@ -34,7 +34,7 @@ jaws-stream-api → jaws-core → jaws-wire → jaws-wire-proto
 | `jaws-harbor`             | ~11.7k 手码  | 兼容 nacos-client 的轻量级注册中心与配置中心（服务端）：临时实例走 Distro AP，持久实例与配置走自研 Raft CP                                      | 注册发现/配置 |
 | `jaws-store`              | ~6.0k        | RocketMQ 风格存储引擎实践模块，以长轮询、高并发异步发送等 MQ 负载对 jaws 协议做高吞吐实战验证                                                   | 配套验证      |
 | `jaws-spring-boot`        | 聚合 + ~1.7k | 两个 starter：声明式接入 + 可观测装配                                                                                                           | 集成          |
-| `jaws-extensions`         | ~1.1k        | 指标 / 链路追踪 Filter                                                                                                                          | 集成          |
+| `jaws-extensions`         | ~1.6k        | 指标 / 链路追踪 / Sentinel 流量治理 Filter                                                                                                      | 集成          |
 | `jaws-samples`            | 示例         | 一键实跑矩阵，含双向互操作与压测                                                                                                                | 验证          |
 
 ## 3. jaws-core 的六层骨架

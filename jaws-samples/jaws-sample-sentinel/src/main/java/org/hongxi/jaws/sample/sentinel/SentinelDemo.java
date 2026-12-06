@@ -1,5 +1,11 @@
 package org.hongxi.jaws.sample.sentinel;
 
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.Gauge;
+import io.micrometer.core.instrument.Meter;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Tag;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.hongxi.jaws.common.JawsConstants;
 import org.hongxi.jaws.config.ProtocolConfig;
 import org.hongxi.jaws.config.ReferenceConfig;
@@ -7,8 +13,12 @@ import org.hongxi.jaws.config.ServiceConfig;
 import org.hongxi.jaws.configcenter.DynamicConfigurationUtils;
 import org.hongxi.jaws.exception.JawsAbstractException;
 import org.hongxi.jaws.exception.JawsErrorCode;
+import org.hongxi.jaws.extensions.GovernanceMetrics;
 import org.hongxi.jaws.extensions.sentinel.SentinelRuleLoader;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.function.Supplier;
 
 /**
@@ -23,25 +33,38 @@ import java.util.function.Supplier;
  *   <li>an exception-ratio degrade rule opens a circuit breaker</li>
  *   <li>a blank document clears the rules, so the same process is unprotected again</li>
  * </ol>
+ * Each scenario ends by printing the governance meters a scraper would read, so
+ * what the rules did and what they report are shown side by side. A Spring Boot
+ * application gets that binding from the observability starter; this demo does it
+ * by hand against a {@link SimpleMeterRegistry}.
+ * <p>
  * Both sides share one Sentinel rule set and one statistic here because they
  * live in the same JVM; in production the provider and the consumer are separate
  * processes, each loading the same document from the config center and counting
  * on its own.
  *
  * <p>Typical scenario: run this demo to see a governance refusal arrive with
- * error code {@link JawsErrorCode#SERVICE_GOVERNANCE_REJECT} and to confirm a
- * failover cluster spends no retry on it.
+ * error code {@link JawsErrorCode#SERVICE_GOVERNANCE_REJECT}, to confirm a
+ * failover cluster spends no retry on it, and to see which rule type shed the
+ * traffic and which resource is broken in the published meters.
  */
 public class SentinelDemo {
 
     private static final int PORT = Integer.parseInt(System.getProperty("port", "10010"));
     private static final String SERIALIZATION = System.getProperty("serialization", "fastjson2");
     private static final int RETRIES = 2;
+    /** Only the governance meters are printed here; the RPC ones are another demo's subject. */
+    private static final String GOVERNANCE_PREFIX = "jaws.rpc.governance.";
+
+    /** Bound once up front, so refusals from every scenario land in the same registry. */
+    private static final MeterRegistry METERS = new SimpleMeterRegistry();
 
     public static void main(String[] args) {
         GovernanceServiceImpl impl = new GovernanceServiceImpl();
         export(impl);
         GovernanceService service = refer();
+        // What the observability starter does with the actuator registry.
+        GovernanceMetrics.bind(METERS);
         System.out.println("Provider and consumer are up on port " + PORT
                 + ", consumer retries=" + RETRIES + "\n");
 
@@ -69,7 +92,8 @@ public class SentinelDemo {
         System.out.printf("passed=%d, refused by governance=%d, business method ran %d times%n",
                 tally.passed, tally.refused, impl.greetCount());
         System.out.println("The business method ran exactly as often as a call was let through:");
-        System.out.println("retries=" + RETRIES + " is configured, yet a refusal is never retried.\n");
+        System.out.println("retries=" + RETRIES + " is configured, yet a refusal is never retried.");
+        printGovernanceMeters();
     }
 
     private static void degradeRuleDemo(GovernanceService service, GovernanceServiceImpl impl) {
@@ -88,7 +112,8 @@ public class SentinelDemo {
         System.out.printf("business failures=%d, refused by governance=%d, business method ran %d times%n",
                 tally.failed, tally.refused, impl.failCount());
         System.out.println("Once the ratio trips, the breaker sheds the calls and they come back with");
-        System.out.println("the governance error code instead of a business exception.\n");
+        System.out.println("the governance error code instead of a business exception.");
+        printGovernanceMeters();
     }
 
     private static void hotUpdateDemo(GovernanceService service, GovernanceServiceImpl impl) {
@@ -103,6 +128,46 @@ public class SentinelDemo {
         System.out.printf("passed=%d, refused by governance=%d, business method ran %d times in total%n",
                 tally.passed, tally.refused, impl.greetCount());
         System.out.println("A blank document is an explicit clear, so the running process is unprotected again.");
+        System.out.println("The rule gauges fall to zero while the refusal counters keep their history,");
+        System.out.println("because a counter accumulates and a gauge reports what is held right now.");
+        printGovernanceMeters();
+    }
+
+    /**
+     * Print every governance meter the registry holds, name and tags first. This is what a
+     * scraper would read, not what the demo tallied locally, so the two can be compared.
+     */
+    private static void printGovernanceMeters() {
+        List<String> lines = new ArrayList<>();
+        for (Meter meter : METERS.getMeters()) {
+            if (!meter.getId().getName().startsWith(GOVERNANCE_PREFIX)) {
+                continue;
+            }
+            lines.add("  " + meter.getId().getName() + tags(meter.getId().getTags())
+                    + " = " + String.format("%.0f", value(meter)));
+        }
+        Collections.sort(lines);
+        System.out.println("governance meters:");
+        lines.forEach(System.out::println);
+        System.out.println();
+    }
+
+    private static String tags(List<Tag> tags) {
+        List<String> parts = new ArrayList<>(tags.size());
+        for (Tag tag : tags) {
+            parts.add(tag.getKey() + "=" + tag.getValue());
+        }
+        return "{" + String.join(",", parts) + "}";
+    }
+
+    private static double value(Meter meter) {
+        if (meter instanceof Counter counter) {
+            return counter.count();
+        }
+        if (meter instanceof Gauge gauge) {
+            return gauge.value();
+        }
+        return Double.NaN;
     }
 
     /**

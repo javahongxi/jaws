@@ -131,7 +131,7 @@ if (connectionState == ConnectionState.RECONNECTED) {
 | **重连恢复** | SDK 内部处理，应用层无感 | 应用层监听 `RECONNECTED` 手动恢复 |
 | **消费者感知** | 不记录消费者信息 | 创建 CLIENT 临时节点标记消费者 |
 | **配置中心** | 原生 ConfigService 支持 | 用节点 data 模拟，需自建路径规范 |
-| **代码复杂度** | 较低（`NacosRegistry` 约 185 行），API 更高级 | 较高（`ZookeeperRegistry` 约 308 行），需手动管理节点生命周期 |
+| **代码复杂度** | 较低（`NacosRegistry` 约 235 行），API 更高级 | 较高（`ZookeeperRegistry` 约 368 行），需手动管理节点生命周期 |
 
 简而言之：**Nacos 实现更简洁**，因为 Nacos SDK 封装了更多服务注册的高层语义；**ZooKeeper 实现更底层**，需要手动处理节点创建/删除、会话重连、消费者标记等细节，但控制粒度也更细。
 

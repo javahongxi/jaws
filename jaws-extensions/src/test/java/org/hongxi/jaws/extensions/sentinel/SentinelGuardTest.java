@@ -3,6 +3,7 @@ package org.hongxi.jaws.extensions.sentinel;
 import org.hongxi.jaws.configcenter.DynamicConfigurationUtils;
 import org.hongxi.jaws.exception.JawsErrorCode;
 import org.hongxi.jaws.exception.JawsServiceException;
+import org.hongxi.jaws.extensions.GovernanceMonitor;
 import org.hongxi.jaws.rpc.Caller;
 import org.hongxi.jaws.rpc.DefaultRequest;
 import org.hongxi.jaws.rpc.DefaultResponse;
@@ -14,7 +15,10 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -23,6 +27,7 @@ import java.util.function.Supplier;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /**
@@ -42,6 +47,7 @@ class SentinelGuardTest {
     void clearRules() {
         // A blank scope is an explicit clear, so the next case starts without rules.
         DynamicConfigurationUtils.removeConfig(SentinelRuleLoader.GLOBAL_RULES_KEY);
+        GovernanceMonitor.reset();
     }
 
     /* ==================== stubs ==================== */
@@ -260,5 +266,56 @@ class SentinelGuardTest {
         DefaultResponse response = new DefaultResponse();
         response.setThrowable(throwable);
         return response;
+    }
+
+    /**
+     * A refusal is only actionable once it is visible: the guard reports it to the metrics seam
+     * with the resource that was refused and the type of rule that refused it, and reading a
+     * governed service publishes the statistics those reports are counted against.
+     */
+    @Test
+    void refusedCallIsReportedWithTheFlowRuleThatRefusedIt() {
+        String iface = "com.example.ReportedService";
+        publish("""
+                {"flow": [{"resource": "%s:ping", "count": 1}]}
+                """.formatted(iface));
+        List<String> reports = new ArrayList<>();
+        GovernanceMonitor.attach((resource, ruleType) -> reports.add(resource + "/" + ruleType));
+        StubCaller caller = new StubCaller();
+
+        guard.filter(caller, request(iface, "ping")).join();
+        assertThrows(CompletionException.class,
+                () -> guard.filter(caller, request(iface, "ping")).join());
+
+        // Only the refusal is reported; the accepted call before it costs the seam nothing.
+        assertEquals(Collections.singletonList(iface + ":ping/flow"), reports);
+        assertNotNull(GovernanceMonitor.source(),
+                "a service under governance publishes what its rules hold");
+    }
+
+    /**
+     * Telling a rate limit from a failing dependency is the question an operator asks first, so
+     * a call the circuit broke must arrive as a degrade refusal rather than another flow hit.
+     */
+    @Test
+    void brokenCircuitIsReportedAsADegradeRefusal() {
+        String iface = "com.example.ReportedDegradeService";
+        publish("""
+                {"degrade": [{"resource": "%s:ping", "grade": "EXCEPTION_RATIO", "count": 0.5,
+                              "minRequestAmount": 1, "statIntervalMs": 10000, "timeWindow": 10}]}
+                """.formatted(iface));
+        List<String> reports = new ArrayList<>();
+        GovernanceMonitor.attach((resource, ruleType) -> reports.add(resource + "/" + ruleType));
+        StubCaller caller = new StubCaller();
+        caller.answer = () -> CompletableFuture.failedFuture(new IllegalStateException("boom"));
+
+        assertThrows(CompletionException.class,
+                () -> guard.filter(caller, request(iface, "ping")).join());
+        assertThrows(CompletionException.class,
+                () -> guard.filter(caller, request(iface, "ping")).join());
+
+        // The first call failed on the dependency and was never refused, so only the refusal
+        // that the open circuit produced is reported.
+        assertEquals(Collections.singletonList(iface + ":ping/degrade"), reports);
     }
 }

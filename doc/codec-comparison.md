@@ -182,7 +182,7 @@ Jaws 的编解码路径**优于** Dubbo：
 6. **序列化链路闭环** — 编码从 URL 配置取序列化方式写入 flag → 解码从 flag 提取 serializationId → handler 拷贝到 response → encodeResponse 使用 response 上的 serializationNumber，全链路一致
 7. **OOM 保护** — NettyDecoder 有 `maxContentLength` 检查，超大消息跳过并对 request 返回错误响应；NettyChannelHandler 有线程池拒绝策略
 8. **编码降级** — NettyDecoder 在 OOM 拦截时，若消息为 request，会调用 `JawsCodec.encode()` 构造错误响应返回对端，避免对端超时等待
-9. **代码简洁** — JawsCodec 整体约 360 行，逻辑直白易读，没有复杂的继承体系
+9. **代码简洁** — JawsCodec 整体约 400 行，逻辑直白易读，没有复杂的继承体系
 10. **心跳/事件支持** — flag bit 2 作为 event 标记，`NettyDecoder` 识别后直接消费不进业务线程池；`HeartbeatHandler` + `IdleStateHandler` 实现双向心跳检测，可选配置启用
 
 ## 六、可改进空间
