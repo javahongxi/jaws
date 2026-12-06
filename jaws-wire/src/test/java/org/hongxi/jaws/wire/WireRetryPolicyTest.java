@@ -1,6 +1,7 @@
 package org.hongxi.jaws.wire;
 
 import org.hongxi.jaws.exception.JawsBizException;
+import org.hongxi.jaws.exception.JawsErrorCode;
 import org.hongxi.jaws.exception.JawsServiceException;
 import org.junit.jupiter.api.Test;
 
@@ -112,6 +113,34 @@ class WireRetryPolicyTest {
         assertFalse(WireRetryPolicy.isRetryableFailure(new IOException("request failed",
                 new StatusException("gRPC PERMISSION_DENIED",
                         WireConstants.STATUS_PERMISSION_DENIED, null))));
+    }
+
+    /**
+     * RESOURCE_EXHAUSTED sits in the retryable set because it usually reads as "busy, ask
+     * someone else", but when the payload is the framework's own governance refusal the call
+     * was shed on purpose. The error code outranks the status here, otherwise retries would
+     * multiply the pressure the rule exists to shed.
+     */
+    @Test
+    void governanceRefusalIsNotRetriedAlthoughItsStatusIsRetryable() {
+        assertFalse(WireRetryPolicy.isRetryableFailure(new StatusException(
+                "gRPC RESOURCE_EXHAUSTED: blocked by sentinel",
+                JawsErrorCode.SERVICE_GOVERNANCE_REJECT,
+                WireConstants.STATUS_RESOURCE_EXHAUSTED, null)),
+                "a deliberate refusal must not be retried");
+    }
+
+    /**
+     * The refusal is judged wherever it hides in the chain: a client that reports a failed
+     * write wraps the decoded status in an IOException, and the transport wording alone would
+     * otherwise look retryable.
+     */
+    @Test
+    void governanceRefusalUnderATransportWrapperIsStillSkipped() {
+        assertFalse(WireRetryPolicy.isRetryableFailure(new IOException("request failed",
+                new StatusException("gRPC RESOURCE_EXHAUSTED: blocked by sentinel",
+                        JawsErrorCode.SERVICE_GOVERNANCE_REJECT,
+                        WireConstants.STATUS_RESOURCE_EXHAUSTED, null))));
     }
 
     @Test

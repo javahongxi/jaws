@@ -5,6 +5,7 @@ import org.hongxi.jaws.exception.JawsBizException;
 import org.hongxi.jaws.exception.JawsErrorCode;
 import org.hongxi.jaws.exception.JawsServiceException;
 import org.hongxi.jaws.rpc.DefaultRequest;
+import org.hongxi.jaws.rpc.DefaultResponse;
 import org.hongxi.jaws.rpc.Reference;
 import org.hongxi.jaws.rpc.Request;
 import org.hongxi.jaws.rpc.Response;
@@ -18,6 +19,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -72,6 +75,7 @@ class FailoverClusterTest {
         private final AtomicInteger callCount = new AtomicInteger(0);
         private final List<Response> responses = new ArrayList<>();
         private final List<RuntimeException> exceptions = new ArrayList<>();
+        private final List<Throwable> asyncFailures = new ArrayList<>();
         private boolean asyncMode = false;
 
         StubReference(URL url) { this.url = url; }
@@ -79,12 +83,22 @@ class FailoverClusterTest {
         StubReference thenReturn(Response response) {
             responses.add(response);
             exceptions.add(null);
+            asyncFailures.add(null);
             return this;
         }
 
         StubReference thenThrow(RuntimeException ex) {
             responses.add(null);
             exceptions.add(ex);
+            asyncFailures.add(null);
+            return this;
+        }
+
+        /** Make the n-th callAsync complete exceptionally instead of returning a response. */
+        StubReference thenFailAsync(Throwable failure) {
+            responses.add(null);
+            exceptions.add(null);
+            asyncFailures.add(failure);
             return this;
         }
 
@@ -111,7 +125,7 @@ class FailoverClusterTest {
             if (idx < exceptions.size() && exceptions.get(idx) != null) {
                 throw exceptions.get(idx);
             }
-            if (idx < responses.size()) {
+            if (idx < responses.size() && responses.get(idx) != null) {
                 return responses.get(idx);
             }
             return new StubResponse();
@@ -120,6 +134,9 @@ class FailoverClusterTest {
         @Override
         public CompletableFuture<Response> callAsync(Request request) {
             int idx = callCount.getAndIncrement();
+            if (idx < asyncFailures.size() && asyncFailures.get(idx) != null) {
+                return CompletableFuture.failedFuture(asyncFailures.get(idx));
+            }
             if (asyncMode) {
                 // In async mode, return completedFuture with throwable instead of throwing
                 Response resp;
@@ -494,5 +511,186 @@ class FailoverClusterTest {
         assertEquals(1, ref2.getCallCount());
     }
 
+    /* ==================== governance refusal and unwrapping ==================== */
 
+    /**
+     * A refusal the rule issued on purpose must not be retried, and the caller must
+     * still read the governance error code off what it catches — a filter chain
+     * hands the cluster the {@link CompletionException} around the refusal, so
+     * judging the wrapper alone would both retry it and hide the code.
+     */
+    @Test
+    void governanceRejectionInsideCompletionExceptionIsNotRetried() {
+        URL url = urlWithRetries(2);
+        JawsServiceException rejection = new JawsServiceException(
+                "Request blocked by sentinel", JawsErrorCode.SERVICE_GOVERNANCE_REJECT);
+        StubReference ref = new StubReference(url)
+                .thenThrow(new CompletionException(rejection))
+                .thenReturn(new StubResponse("should-not-be-reached"));
+        StubLoadBalance lb = new StubLoadBalance(ref);
+        FailoverCluster<String> cluster = newCluster(url, lb);
+
+        JawsServiceException thrown = assertThrows(JawsServiceException.class,
+                () -> cluster.call(new StubRequest()));
+
+        assertSame(rejection, thrown);
+        assertEquals(JawsErrorCode.SERVICE_GOVERNANCE_REJECT, thrown.getErrorCode());
+        assertEquals(1, ref.getCallCount(), "a deliberate refusal must not be retried");
+    }
+
+    /**
+     * The other wrapping a refusal arrives in: a provider-side refusal comes back
+     * through the transport, which nests it under a plain "process request failed"
+     * RuntimeException that no unwrapping of future plumbing can remove.
+     */
+    @Test
+    void governanceRejectionUnderTransportWrapperIsNotRetried() {
+        URL url = urlWithRetries(2);
+        JawsServiceException rejection = new JawsServiceException(
+                "Request blocked by sentinel", JawsErrorCode.SERVICE_GOVERNANCE_REJECT);
+        StubReference ref = new StubReference(url)
+                .thenThrow(new RuntimeException("process request failed: ...", rejection))
+                .thenReturn(new StubResponse("should-not-be-reached"));
+        StubLoadBalance lb = new StubLoadBalance(ref);
+        FailoverCluster<String> cluster = newCluster(url, lb);
+
+        JawsServiceException thrown = assertThrows(JawsServiceException.class,
+                () -> cluster.call(new StubRequest()));
+
+        assertSame(rejection, thrown, "the refusal itself is surfaced, not its wrapper");
+        assertEquals(1, ref.getCallCount());
+    }
+
+    /**
+     * The regression the unwrapping exists for: a business exception reaches the
+     * cluster as {@code CompletionException(JawsBizException)} because the filter
+     * chain joins the future. Untreated, it looks like a transport fault and every
+     * call would run the business method once per retry.
+     */
+    @Test
+    void bizExceptionInsideCompletionExceptionIsNotRetriedAndKeepsItsType() {
+        URL url = urlWithRetries(2);
+        JawsBizException bizEx = new JawsBizException("provider call failed",
+                new IllegalStateException("business rule"));
+        StubReference ref = new StubReference(url)
+                .thenThrow(new CompletionException(bizEx))
+                .thenReturn(new StubResponse("should-not-be-reached"));
+        StubLoadBalance lb = new StubLoadBalance(ref);
+        FailoverCluster<String> cluster = newCluster(url, lb);
+
+        JawsBizException thrown = assertThrows(JawsBizException.class,
+                () -> cluster.call(new StubRequest()));
+
+        assertSame(bizEx, thrown, "the unwrapped business exception is what the caller sees");
+        assertEquals(1, ref.getCallCount());
+    }
+
+    /** Unwrapping must not swallow the retry the transient fault still deserves. */
+    @Test
+    void transientFaultInsideCompletionExceptionIsStillRetried() {
+        URL url = urlWithRetries(2);
+        StubReference ref = new StubReference(url)
+                .thenThrow(new CompletionException(new RuntimeException("connection reset")))
+                .thenReturn(new StubResponse("recovered"));
+        StubLoadBalance lb = new StubLoadBalance(ref);
+        FailoverCluster<String> cluster = newCluster(url, lb);
+
+        Response result = cluster.call(new StubRequest());
+
+        assertEquals("recovered", result.getValue());
+        assertEquals(2, ref.getCallCount());
+    }
+
+    /**
+     * Async mirror of the refusal case: the error response completes normally, so
+     * the classification happens on the response throwable rather than in the
+     * catch block.
+     */
+    @Test
+    void callAsyncGovernanceRejectionInErrorResponseIsNotRetried() {
+        URL url = urlWithRetries(2);
+        JawsServiceException rejection = new JawsServiceException(
+                "Request blocked by sentinel", JawsErrorCode.SERVICE_GOVERNANCE_REJECT);
+        StubReference ref = new StubReference(url)
+                .asyncMode()
+                .thenReturn(new StubResponse(null, rejection))
+                .thenReturn(new StubResponse("should-not-be-reached"));
+        StubLoadBalance lb = new StubLoadBalance(ref);
+        StubRequest request = new StubRequest();
+        FailoverCluster<String> cluster = newCluster(url, lb);
+
+        Response result = cluster.callAsync(request).join();
+
+        assertSame(rejection, result.getThrowable());
+        assertEquals(1, ref.getCallCount(), "a deliberate refusal must not be retried");
+    }
+
+    /**
+     * When the refusal is buried under a wrapper, the response is rewritten to carry
+     * the refusal itself: a caller that inspects {@code getThrowable()} must be able
+     * to read the error code without walking the cause chain.
+     */
+    @Test
+    void callAsyncGovernanceRejectionSurfaceIsTheRefusalItself() {
+        URL url = urlWithRetries(2);
+        JawsServiceException rejection = new JawsServiceException(
+                "Request blocked by sentinel", JawsErrorCode.SERVICE_GOVERNANCE_REJECT);
+        DefaultResponse wrapped = new DefaultResponse();
+        wrapped.setThrowable(new RuntimeException("process request failed: ...", rejection));
+        StubReference ref = new StubReference(url)
+                .asyncMode()
+                .thenReturn(wrapped)
+                .thenReturn(new StubResponse("should-not-be-reached"));
+        StubLoadBalance lb = new StubLoadBalance(ref);
+        StubRequest request = new StubRequest();
+        FailoverCluster<String> cluster = newCluster(url, lb);
+
+        Response result = cluster.callAsync(request).join();
+
+        assertSame(rejection, result.getThrowable(),
+                "the wrapper is replaced so the error code is readable at the top");
+        assertEquals(1, ref.getCallCount());
+    }
+
+    /**
+     * An asynchronously completed business exception keeps exceptional completion:
+     * it reaches the caller as a failure rather than an error response, and it is
+     * never retried.
+     */
+    @Test
+    void callAsyncBizExceptionInsideCompletionExceptionIsNotRetried() {
+        URL url = urlWithRetries(2);
+        JawsBizException bizEx = new JawsBizException("provider call failed");
+        StubReference ref = new StubReference(url)
+                .asyncMode()
+                .thenFailAsync(new CompletionException(bizEx))
+                .thenReturn(new StubResponse("should-not-be-reached"));
+        StubLoadBalance lb = new StubLoadBalance(ref);
+        StubRequest request = new StubRequest();
+        FailoverCluster<String> cluster = newCluster(url, lb);
+
+        CompletionException thrown = assertThrows(CompletionException.class,
+                () -> cluster.callAsync(request).join());
+
+        assertSame(bizEx, thrown.getCause(), "the unwrapped business exception propagates");
+        assertEquals(1, ref.getCallCount());
+    }
+
+    /** {@link ExecutionException} is the other plumbing the unwrap has to strip. */
+    @Test
+    void callAsyncTransientFaultInsideExecutionExceptionIsRetried() {
+        URL url = urlWithRetries(2);
+        StubReference ref = new StubReference(url)
+                .asyncMode()
+                .thenFailAsync(new ExecutionException("io", new RuntimeException("connection reset")))
+                .thenReturn(new StubResponse("recovered"));
+        StubLoadBalance lb = new StubLoadBalance(ref);
+        StubRequest request = new StubRequest();
+        FailoverCluster<String> cluster = newCluster(url, lb);
+
+        Response result = cluster.callAsync(request).join();
+
+        assertEquals("recovered", result.getValue());
+        assertEquals(2, ref.getCallCount());
+    }
 }

@@ -116,4 +116,52 @@ class WireStatusTest {
         }
         throw new AssertionError("expected CompletionException");
     }
+
+    /**
+     * A refusal the peer's traffic rules issued on purpose travels as RESOURCE_EXHAUSTED
+     * and decodes back carrying the dedicated error code, so the consumer can tell "this
+     * call was shed" from "the peer is busy" without parsing message text.
+     */
+    @Test
+    void governanceRejectMapsToResourceExhaustedAndBack() {
+        JawsServiceException refusal = new JawsServiceException("Request blocked by sentinel",
+                JawsErrorCode.SERVICE_GOVERNANCE_REJECT);
+
+        int status = WireStatus.fromThrowable(refusal);
+        StatusException decoded = (StatusException) WireStatus.toException(
+                status, "Request blocked by sentinel");
+
+        assertEquals(WireConstants.STATUS_RESOURCE_EXHAUSTED, status);
+        assertEquals(WireConstants.STATUS_RESOURCE_EXHAUSTED, decoded.getGrpcStatus());
+        assertEquals(JawsErrorCode.SERVICE_GOVERNANCE_REJECT, decoded.getErrorCode());
+    }
+
+    /**
+     * The provider refuses before the frame is written, so what reaches the mapping is the
+     * transport wrapper around the refusal; the error code is read by walking the cause chain
+     * rather than by inspecting the top exception alone.
+     */
+    @Test
+    void governanceRejectUnderTransportWrapperStillMaps() {
+        JawsServiceException refusal = new JawsServiceException("Request blocked by sentinel",
+                JawsErrorCode.SERVICE_GOVERNANCE_REJECT);
+
+        assertEquals(WireConstants.STATUS_RESOURCE_EXHAUSTED,
+                WireStatus.fromThrowable(new RuntimeException("process request failed: ...", refusal)));
+    }
+
+    /**
+     * RESOURCE_EXHAUSTED is the only signal the wire carries for a refusal, so a peer that
+     * exhausted its own quota decodes the same way. That costs such a call its retry, the
+     * cheaper mistake: retrying a deliberate refusal multiplies the pressure the rule set
+     * out to shed.
+     */
+    @Test
+    void resourceExhaustedDecodesToGovernanceReject() {
+        StatusException decoded = (StatusException) WireStatus.toException(
+                WireConstants.STATUS_RESOURCE_EXHAUSTED, "peer quota exhausted");
+
+        assertEquals(JawsErrorCode.SERVICE_GOVERNANCE_REJECT, decoded.getErrorCode());
+        assertTrue(decoded.getMessage().contains("RESOURCE_EXHAUSTED"));
+    }
 }

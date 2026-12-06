@@ -41,10 +41,13 @@ import java.util.List;
  * </pre>
  * Enum-valued fields accept either the name or the sentinel-core constant.
  * Thresholds that a rule cannot work without ({@code count}, {@code timeWindow},
- * {@code slowRatioThreshold} in slow-request mode) must be present; optional
- * fields keep the sentinel-core defaults. A rule that fails validation is
- * dropped with a warning instead of failing the whole document, so one typo
- * cannot silently disable every other rule in the same scope.
+ * {@code slowRatioThreshold} in slow-request mode) must be present; the other
+ * fields keep the sentinel-core defaults, so a warm-up period or a queueing
+ * budget may be omitted (10 seconds and 500 milliseconds respectively) while a
+ * non-positive value stated on purpose is dropped, since it would shape nothing.
+ * A rule that fails validation is dropped with a warning instead of failing the
+ * whole document, so one typo cannot silently disable every other rule in the
+ * same scope.
  */
 final class SentinelRules {
 
