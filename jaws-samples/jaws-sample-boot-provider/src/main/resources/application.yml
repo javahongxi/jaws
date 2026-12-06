@@ -13,6 +13,10 @@ jaws:
   registry:
     address: nacos://127.0.0.1:8848
     register-mode: instance
+  qos:
+    enabled: true
+    # host: 127.0.0.1   # default; a management port is best bound to loopback only
+    # port: 22222        # default; 0 binds an ephemeral port
 
 management:
   otlp:
