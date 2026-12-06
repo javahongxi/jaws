@@ -66,11 +66,14 @@ public abstract class AbstractHttp2Server extends AbstractNettyServer {
     }
 
     /**
-     * Package-private view of one tracked connection channel, for tests.
+     * View of one tracked connection channel, for tests that must kill the TCP
+     * connection itself instead of closing the server politely. Protected so a
+     * subclass in another package can hand it to its own tests without widening
+     * the public API.
      *
      * @return an active connection channel, or null if none was opened yet
      */
-    io.netty.channel.Channel firstConnectionChannel() {
+    protected io.netty.channel.Channel firstConnectionChannel() {
         return connectionChannels.isEmpty() ? null : connectionChannels.iterator().next();
     }
 

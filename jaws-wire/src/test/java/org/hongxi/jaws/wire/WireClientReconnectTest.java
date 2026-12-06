@@ -1,5 +1,6 @@
 package org.hongxi.jaws.wire;
 
+import io.netty.channel.Channel;
 import org.hongxi.jaws.exception.JawsAbstractException;
 import org.hongxi.jaws.rpc.DefaultRequest;
 import org.hongxi.jaws.rpc.Request;
@@ -41,6 +42,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *       {@link JawsAbstractException} rather than a bare {@link NullPointerException}
  *       escaping the transport layer.</li>
  * </ul>
+ * The death is staged by force-closing the server-side connection channel, which
+ * skips the pipeline and therefore writes no GOAWAY — the client sees a socket
+ * that simply went away. {@code server.close()} on its own would not do: it
+ * closes tracked connections through the pipeline, where
+ * {@code Http2ConnectionHandler} writes a GOAWAY first and sends the client into
+ * its proactive reconnect, a different recovery path from the lazy one pinned here.
+ * <p>
  * The peer is a real {@link WireServer} whose built-in {@code grpc.health.v1.Health}
  * service is the call target, restarted on the same port: the client's identity IS
  * that port, so a different port would answer a different question.
@@ -102,6 +110,27 @@ class WireClientReconnectTest {
                 .getValue();
     }
 
+    /**
+     * Kill the peer the way a crash does: the server-side connection channel is
+     * force-closed, which skips the pipeline entirely, so no GOAWAY is written and
+     * the client has nothing to react to — it can only discover the loss on its
+     * next call. {@code server.close()} alone would not do, because it closes
+     * tracked connections through the pipeline.
+     */
+    private static void killPeerSilently(WireServer server) {
+        Channel connection = server.firstTrackedConnection();
+        if (connection == null) {
+            throw new AssertionError("the server never tracked the client's connection; "
+                    + "this test no longer reproduces the scenario it pins");
+        }
+        // closeForcibly() asserts it runs on the channel's own event loop.
+        connection.eventLoop().submit(() -> connection.unsafe().closeForcibly())
+                .awaitUninterruptibly();
+        // The listener goes too, so a reconnect attempted during the outage has
+        // nothing to dial and has to fail by name.
+        server.close();
+    }
+
     /** Poll until the client has observed that its peer connection is gone. */
     private static void awaitUnavailable(WireClient client) {
         long deadline = System.currentTimeMillis() + 5_000;
@@ -128,7 +157,7 @@ class WireClientReconnectTest {
 
         assertEquals(ServingStatus.SERVING, check(client).getStatus());
 
-        server.close();
+        killPeerSilently(server);
         awaitUnavailable(client);
         WireServer revived = startServer(port);
         try {
@@ -149,7 +178,7 @@ class WireClientReconnectTest {
         WireClient client = openClient(port);
         check(client);
 
-        server.close();
+        killPeerSilently(server);
         awaitUnavailable(client);
 
         // During the outage the call must fail fast and by name — not hang, and not

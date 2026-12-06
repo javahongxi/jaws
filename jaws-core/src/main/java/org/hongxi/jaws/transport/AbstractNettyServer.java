@@ -185,7 +185,8 @@ public abstract class AbstractNettyServer implements Server {
     /**
      * Hook to release protocol-specific connection resources during
      * {@link #close(int)} and failure cleanup, e.g. tracked connection
-     * channels of an HTTP/2 server.
+     * channels of an HTTP/2 server. Called before the event loops are shut
+     * down, so the close it issues still reaches a live executor.
      */
     protected void closeConnections() {
         // no-op by default
@@ -206,6 +207,12 @@ public abstract class AbstractNettyServer implements Server {
                 serverChannel.close().syncUninterruptibly();
                 serverChannel = null;
             }
+            // Tracked connections go first, while their event loops can still
+            // run the close: once shutdownGracefully has terminated them every
+            // task submitted to them is rejected, so a close issued from here
+            // on never lands — it only logs a RejectedExecutionException and
+            // leaves the peer holding a socket that will never see a FIN.
+            closeConnections();
             if (bossGroup != null) {
                 bossGroup.shutdownGracefully(0, waitMs, TimeUnit.MILLISECONDS).syncUninterruptibly();
                 bossGroup = null;
@@ -214,7 +221,6 @@ public abstract class AbstractNettyServer implements Server {
                 workerGroup.shutdownGracefully(0, waitMs, TimeUnit.MILLISECONDS).syncUninterruptibly();
                 workerGroup = null;
             }
-            closeConnections();
             if (serverExecutor != null) {
                 unregisterPool();
                 serverExecutor.shutdown();
@@ -234,6 +240,9 @@ public abstract class AbstractNettyServer implements Server {
             serverChannel.close();
             serverChannel = null;
         }
+        // Same ordering as close(int): the connections must be closed while
+        // their event loops are still able to run the task.
+        closeConnections();
         if (bossGroup != null) {
             bossGroup.shutdownGracefully();
             bossGroup = null;
@@ -242,7 +251,6 @@ public abstract class AbstractNettyServer implements Server {
             workerGroup.shutdownGracefully();
             workerGroup = null;
         }
-        closeConnections();
         if (serverExecutor != null) {
             unregisterPool();
             serverExecutor.shutdownNow();

@@ -1,6 +1,7 @@
 package org.hongxi.jaws.wire;
 
 import com.google.protobuf.Descriptors;
+import io.netty.channel.Channel;
 import io.netty.channel.ChannelPipeline;
 import org.hongxi.jaws.common.UrlParam;
 import org.hongxi.jaws.rpc.URL;
@@ -185,6 +186,18 @@ public class WireServer extends AbstractHttp2Server {
      */
     WireReflectionService getReflectionService() {
         return reflectionService;
+    }
+
+    /**
+     * Package-private view of one tracked connection channel, for tests that must
+     * kill the TCP connection itself instead of closing the server politely: a
+     * forced close skips the pipeline, so no GOAWAY is written and the peer sees
+     * a silent death.
+     *
+     * @return an active connection channel, or null if none was opened yet
+     */
+    Channel firstTrackedConnection() {
+        return super.firstConnectionChannel();
     }
 
     /**
