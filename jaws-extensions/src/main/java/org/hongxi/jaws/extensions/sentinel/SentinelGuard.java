@@ -4,7 +4,10 @@ import com.alibaba.csp.sentinel.AsyncEntry;
 import com.alibaba.csp.sentinel.EntryType;
 import com.alibaba.csp.sentinel.SphU;
 import com.alibaba.csp.sentinel.Tracer;
+import com.alibaba.csp.sentinel.context.ContextUtil;
 import com.alibaba.csp.sentinel.slots.block.BlockException;
+import org.hongxi.jaws.common.JawsConstants;
+import org.hongxi.jaws.common.UrlParam;
 import org.hongxi.jaws.extensions.GovernanceMonitor;
 import org.hongxi.jaws.exception.JawsErrorCode;
 import org.hongxi.jaws.exception.JawsServiceException;
@@ -32,10 +35,22 @@ import java.util.concurrent.CompletableFuture;
  * {@link SentinelStatistics} through {@link GovernanceMonitor}, and a refusal is reported
  * there with the rule type that caused it, so counts reach the meters without this class
  * naming a metrics type.
+ * <p>
+ * An inbound call also names its caller to the engine, so a rule can be scoped to one
+ * consumer application — see {@link #originOf(Request)}.
  */
 final class SentinelGuard {
 
     private static final Logger log = LoggerFactory.getLogger(SentinelGuard.class);
+
+    /**
+     * Name of the Sentinel context opened around an inbound entry. One fixed name on purpose:
+     * contexts live in a global map capped at {@code Constants.MAX_CONTEXT_NAME_SIZE}, and past
+     * that cap Sentinel stops checking rules in the new context altogether. A single name also
+     * keeps every call on one statistics node per resource, so scoping by caller adds origin
+     * nodes without splitting the totals the unscoped rules read.
+     */
+    private static final String CONTEXT_NAME = JawsConstants.FRAMEWORK_NAME;
 
     CompletableFuture<Response> filter(Caller<?> caller, Request request) {
         SentinelRuleLoader.ensureWatched(request.getInterfaceName());
@@ -44,13 +59,27 @@ final class SentinelGuard {
         }
 
         String resource = resourceName(request);
-        EntryType entryType = caller instanceof Provider ? EntryType.IN : EntryType.OUT;
+        // Only inbound traffic carries a caller to name: for an outbound entry the caller is
+        // this process itself, and Sentinel reads the origin at the entrance of the chain.
+        boolean inbound = caller instanceof Provider;
+        EntryType entryType = inbound ? EntryType.IN : EntryType.OUT;
         AsyncEntry entry;
         try {
             // Rules are loaded, so the engine is about to be consulted: publish what it knows
             // for the metrics layer, and register the circuit observer that keeps it current.
             SentinelStatistics.ensurePublished();
-            entry = SphU.asyncEntry(resource, entryType, 1);
+            if (inbound) {
+                ContextUtil.enter(CONTEXT_NAME, originOf(request));
+            }
+            try {
+                entry = SphU.asyncEntry(resource, entryType, 1);
+            } finally {
+                if (inbound) {
+                    // The async entry has already detached itself from this thread's context,
+                    // so the context is spent here: what it selects lives on the entry.
+                    ContextUtil.exit();
+                }
+            }
         } catch (BlockException e) {
             // Debug rather than warn: under a real limit this fires per rejected
             // call, and Sentinel's own metric log already accounts for the blocks.
@@ -86,6 +115,24 @@ final class SentinelGuard {
      */
     static String resourceName(Request request) {
         return request.getInterfaceName() + ":" + request.getMethodName();
+    }
+
+    /**
+     * The application name a rule's {@code limitApp} is matched against.
+     * <p>
+     * No protocol change was needed: the consumer side stamps its own {@code application}
+     * onto every request as an attachment, and the transports carry attachments through, so
+     * the identity is already on the request when the provider filter chain runs. A caller
+     * that does not name itself — an unconfigured application, a hand-built request, a
+     * non-Jaws client — reads as no origin at all: resource level rules still apply to it,
+     * caller scoped ones cannot, which is how Sentinel treats an empty origin everywhere.
+     *
+     * @param request the inbound RPC request
+     * @return the caller application name, or the empty string when it carries none
+     */
+    static String originOf(Request request) {
+        String application = request.getAttachments().get(UrlParam.Identity.APPLICATION.getName());
+        return application != null ? application : "";
     }
 
     private static Throwable errorOf(Response response, Throwable throwable) {

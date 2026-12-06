@@ -90,7 +90,11 @@ observability starter 已经带上 sentinel-core；只想治理不想上报指�
 至少给一个，全不写的条目被丢弃。
 
 **authority**（黑白名单）：必填 `resource` 与 `limitApp`（逗号分隔的来源应用），`strategy` 取
-`WHITE`（默认，只放行列出的来源）/ `BLACK`。
+`WHITE`（默认，只放行列出的来源）/ `BLACK`。来源应用就是调用方自报的 `application`（消费端
+`ReferenceConfig.setApplication`，不配则取默认值 `jaws`），它本来就在每个请求的 attachment
+里，所以这条能力不需要改协议；flow / degrade 的 `limitApp` 也按同一个值匹配。只在 provider
+侧生效（origin 只在链路入口读），不带身份的调用——非 Jaws 客户端、手造请求——落进“无 origin”
+这一档：黑白名单直接放行，`limitApp` 非 `default` 的规则也不命中，只有资源级规则管得着它。
 
 ### 拒绝语义：专用错误码 40005
 

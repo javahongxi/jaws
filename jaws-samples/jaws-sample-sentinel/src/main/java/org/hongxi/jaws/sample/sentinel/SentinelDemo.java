@@ -26,12 +26,13 @@ import java.util.function.Supplier;
  * rules published through {@code DynamicConfiguration} and enforced by the
  * Sentinel filter in jaws-extensions.
  * <p>
- * Three scenarios run in sequence, each publishing its own rule document to the
+ * Four scenarios run in sequence, each publishing its own rule document to the
  * config center key {@link SentinelRuleLoader#GLOBAL_RULES_KEY}:
  * <ol>
  *   <li>a QPS flow rule throttles a burst of calls</li>
  *   <li>an exception-ratio degrade rule opens a circuit breaker</li>
  *   <li>a blank document clears the rules, so the same process is unprotected again</li>
+ *   <li>an authority rule allows or turns away the caller by application name</li>
  * </ol>
  * Each scenario ends by printing the governance meters a scraper would read, so
  * what the rules did and what they report are shown side by side. A Spring Boot
@@ -71,9 +72,10 @@ public class SentinelDemo {
         flowRuleDemo(service, impl);
         degradeRuleDemo(service, impl);
         hotUpdateDemo(service, impl);
+        callerRuleDemo(service, impl);
 
         // The exported provider keeps non-daemon Netty threads alive, so the demo
-        // ends the JVM itself once the three scenarios have run.
+        // ends the JVM itself once the four scenarios have run.
         System.exit(0);
     }
 
@@ -130,6 +132,46 @@ public class SentinelDemo {
         System.out.println("A blank document is an explicit clear, so the running process is unprotected again.");
         System.out.println("The rule gauges fall to zero while the refusal counters keep their history,");
         System.out.println("because a counter accumulates and a gauge reports what is held right now.");
+        printGovernanceMeters();
+    }
+
+    /**
+     * Governance aimed at one caller rather than at the resource: the consumer's application
+     * name rides on the request as an attachment, so a rule can name it. This is the part that
+     * crosses the wire, since only the provider side sees the caller.
+     */
+    private static void callerRuleDemo(GovernanceService service, GovernanceServiceImpl impl) {
+        String resource = resource("greet");
+        publish("""
+                { "authority": [ { "resource": "%s", "limitApp": "some-other-app", "strategy": "WHITE" } ] }
+                """.formatted(resource));
+        System.out.println("--- 4. authority rule: whitelist that does not name this caller ---");
+
+        Tally tally = new Tally();
+        for (int i = 1; i <= 3; i++) {
+            String label = "call " + i;
+            tally.record(label, () -> service.greet("lily"));
+        }
+        System.out.printf("passed=%d, refused by governance=%d, business method ran %d times in total%n",
+                tally.passed, tally.refused, impl.greetCount());
+        System.out.println("The caller is sample-sentinel-consumer, which the list does not carry, so");
+        System.out.println("the provider turns every call away before the business method sees it.");
+        printGovernanceMeters();
+
+        publish("""
+                { "authority": [ { "resource": "%s", "limitApp": "sample-sentinel-consumer", "strategy": "WHITE" } ] }
+                """.formatted(resource));
+        System.out.println("--- 4b. the same rule, now naming that caller ---");
+
+        tally = new Tally();
+        for (int i = 1; i <= 3; i++) {
+            String label = "call " + i;
+            tally.record(label, () -> service.greet("lily"));
+        }
+        System.out.printf("passed=%d, refused by governance=%d, business method ran %d times in total%n",
+                tally.passed, tally.refused, impl.greetCount());
+        System.out.println("Same resource, same rule type, only the name differs: the identity that");
+        System.out.println("arrived over the wire is what the rule was matched against.");
         printGovernanceMeters();
     }
 

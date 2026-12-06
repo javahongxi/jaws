@@ -80,7 +80,7 @@ local 模式的拉取链路（源码核实于 `dubbo-registry-api`）：
 | **限流/熔断/降级**    | 已支持：`jaws-extensions` 内置 Sentinel 四规则（详见下）                          | 内置 TPS 限流 + Sentinel 适配层（同一套规则引擎）            | **持平**   |
 | **规则下发**          | 走框架自己的 `DynamicConfiguration`，零 datasource                                | 适配层不含规则加载，需自备 Sentinel datasource               | **持平**   |
 | **治理可观测**        | 规则数 / 拒绝数 / 熔断状态三个 meter                                              | 靠 Sentinel 控制台与 transport 上报                          | **持平**   |
-| **按调用方治理**      | 不支持：入口未传 origin，空 origin 直接放行                                       | origin = 调用方应用名，黑白名单与来源限流可用                | **差距大** |
+| **按调用方治理**      | 已支持：origin 取调用方自报的 application，黑白名单与来源限流可用                 | origin = 调用方应用名，黑白名单与来源限流可用                | **持平**   |
 | **治理运维面**        | 不支持：只引 sentinel-core 单 jar                                                 | 复用 Sentinel 完整生态（控制台、集群流控、热点参数）         | 中等差距   |
 
 ### Sentinel 流量治理实现
@@ -90,14 +90,15 @@ Jaws 把 Sentinel 当**规则引擎**而不是**生态**来集成：只引 `sent
 - **两层 Filter**：SPI 文件里列的是 `SentinelFilter`，类中不出现任何 Sentinel 类型——jaws 的 `ExtensionLoader` 会强制初始化列表中每个类，一个带 Sentinel 类型的类会让没引 sentinel-core 的使用者直接启动失败；探测到 `SphU` 在 classpath 才委托 `SentinelGuard`，探测失败只 WARN 一次并永久直通（Dubbo 的 adapter 本身就是独立 jar，没引就不存在这一层）
 - **异步 entry**：`SphU.asyncEntry` 而非同步 entry，exit 落在完成调用的那个线程上，业务异常先 `Tracer.traceEntry` 再 exit——这是异常比例/异常数熔断能统计到东西的前提，也是治理与全链路异步共存的必要条件（Dubbo 同步 Filter 链不存在这个约束）
 - **资源名** `接口全限定名:方法名`；adapter 用的是 `接口:方法(参数类型,...)`，所以 Dubbo 侧能对重载方法分别限流，Jaws 侧重载共用一个资源；规则里的 `regex` 字段可用资源名正则匹配
+- **按调用方治理**：provider 侧建 entry 之前 `ContextUtil.enter("jaws", origin)`，origin 读请求 attachment 里的 `application`——消费端 `ReferenceInvoker` 本来就把自家应用名写在每个请求上（与标签路由同一条通道），协议零改动；context 名固定为一个而非按资源命名，因为 `contextNameNodeMap` 有 `MAX_CONTEXT_NAME_SIZE` 上限，超出后新 context 里**完全不做规则检查**；entry 建好立刻 `ContextUtil.exit()`（asyncEntry 已把自己从线程 context 上摘下来，统计挂在 entry 上）。consumer 侧不开 context，与 adapter 一致：origin 只在链路入口生效，`limitApp` 类规则在出向不命中
 - **规则下发**：一份 JSON 同时描述 flow / degrade / system / authority 四类，key 为 `jaws.sentinel.rules`（全局）与 `jaws.sentinel.rules.<接口名>`（服务级），每次变更把作用域并集整体重推，空串即清空；`clusterMode: true` 的规则会被忽略并 WARN（未引 sentinel-cluster）
 - **拒绝语义**：抛 `SERVICE_GOVERNANCE_REJECT`（40005），`FailoverCluster` 与 wire 传输层都识别它、不花重试；wire 侧映射为 `RESOURCE_EXHAUSTED`
 - **零规则零开销**：没有规则加载时直接旁路，Sentinel 引擎不被初始化
 - **指标**：`jaws.rpc.governance.rules`（各类型规则数 gauge）、`.refused`（按规则类型打 tag 的拒绝 counter）、`.circuit-open`（熔断状态 gauge，由引擎的状态变更回调驱动），见 [observability](observability.md)
 
-**两处真实缺口**（别把上表的“持平”读成全部对齐）：
+**两处要留意**（上表的“持平”说的是机制对齐，不是覆盖面一致）：
 
-1. **origin 未传**——入口写的是 `SphU.asyncEntry(resource, entryType, 1)`，不带 origin，也不调 `ContextUtil.enter`，于是 context 的 origin 为空；而 `AuthorityRuleChecker.passCheck` 对空 origin 直接放行。结果是 **authority 黑白名单、以及 `limitApp` 非 `default` 的 flow/degrade 规则形同虚设**，只有资源级默认限流真正生效。adapter 则由 `DubboAppContextFilter` 把 `remote.application` 写成 origin，这一面是完整的；补齐需要先把调用方身份带到 entry 上（目前 provider 侧没有这条通道）
+1. **origin 是调用方自报的**——`application` 由消费端写下、经 codec 原样传递，provider 只是读回来；没配 `application` 的消费端（取默认值 `jaws`）、手造请求与 gRPC 直连客户端都不带身份，而 `AuthorityRuleChecker` 对空 origin 直接放行，`limitApp` 非 `default` 的 flow/degrade 也选不到节点。它回答的是“谁在调”，不是“能不能调”——鉴权仍归 `TokenAuthFilter`，别把安全边界压在这一个 attachment 上
 2. **无运维面**——没有控制台、没有集群流控（token server）、没有热点参数限流；规则只能从配置中心下发，实时数据只能靠上面三个 meter
 
 ### 标签路由实现
@@ -179,7 +180,7 @@ Dubbo 3.3 将 REST 重新定位为 Triple 协议之上的访问层（Triple REST
 ## 九、差距最大的 Top 5 领域
 
 1. **序列化协议丰富度** — Jaws 3 种（fastjson2/hessian2/protostuff），Dubbo 10+ 种（含 protobuf、kryo 等更多高性能选项）
-2. **流量治理运维面** — 限流/熔断/降级机制已对齐（`jaws-extensions` 内置 Sentinel 四规则 + 治理指标），但缺可视化规则编辑与实时监控的控制台、缺集群流控（token server）与热点参数限流；另有一面缺口：入口未传 origin，黑白名单与按调用方维度的规则当前不生效（见第三节）
+2. **流量治理运维面** — 限流/熔断/降级机制与按调用方维度均已对齐（`jaws-extensions` 内置 Sentinel 四规则 + 治理指标 + origin 走请求自带的 application 身份），但缺可视化规则编辑与实时监控的控制台、缺集群流控（token server）与热点参数限流（见第三节）
 3. **应用级服务发现** — 已落地 local 元数据模式最小切片，但缺 remote 元数据中心、双注册迁移、mapping CAS/热更新与文件缓存，大规模场景下与 Dubbo 完整双模型仍有差距（详见[应用级服务发现](app-level-discovery.md)）
 4. **生态与运维工具** — 缺少 Admin 控制台、缺少 IDL 代码生成、SPI 扩展点数量有限
 5. **单向调用** — 协议 header 中无 ONEWAY 标志位，不支持纯单向调用（Dubbo 支持）
@@ -194,4 +195,4 @@ Dubbo 3.3 将 REST 重新定位为 Triple 协议之上的访问层（Triple REST
 
 ## 总结
 
-Jaws 在**核心 RPC 链路**（协议、编解码、零拷贝、心跳、优雅停机、异步调用）上已与 Dubbo **基本持平**，在**标签路由/灰度发布**、**多注册中心**、**HTTP/2 传输（含三种流式）**、**Adaptive 单端口多协议**、**gRPC 线格式兼容（含三种流式互通）**、**注解驱动 REST 路由（Spring Web + JAX-RS 双体系）**能力上已补齐。通过 `jaws-wire` 模块支持标准 gRPC 线格式与 protobuf 序列化，兼容 grpcurl 等标准工具，且无 grpc-java 依赖。**流量治理不再是缺口**：`jaws-extensions` 把 Sentinel 四规则内置到 Filter 链，规则走自家配置中心热更新，拒绝不花重试，并配了治理指标，比 Dubbo 的适配层少一层依赖；剩余差距在**运维面**（控制台、集群流控、热点参数）与**按调用方治理**（origin 未传）。但在**生态广度**（序列化种类、注册中心种类、运维工具）上差距仍大。这些差距本质上是 Dubbo 多年社区积累的结果。
+Jaws 在**核心 RPC 链路**（协议、编解码、零拷贝、心跳、优雅停机、异步调用）上已与 Dubbo **基本持平**，在**标签路由/灰度发布**、**多注册中心**、**HTTP/2 传输（含三种流式）**、**Adaptive 单端口多协议**、**gRPC 线格式兼容（含三种流式互通）**、**注解驱动 REST 路由（Spring Web + JAX-RS 双体系）**能力上已补齐。通过 `jaws-wire` 模块支持标准 gRPC 线格式与 protobuf 序列化，兼容 grpcurl 等标准工具，且无 grpc-java 依赖。**流量治理不再是缺口**：`jaws-extensions` 把 Sentinel 四规则内置到 Filter 链，规则走自家配置中心热更新，拒绝不花重试，并配了治理指标，比 Dubbo 的适配层少一层依赖；剩余差距在**运维面**（控制台、集群流控、热点参数）。但在**生态广度**（序列化种类、注册中心种类、运维工具）上差距仍大。这些差距本质上是 Dubbo 多年社区积累的结果。

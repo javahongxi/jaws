@@ -1,5 +1,7 @@
 package org.hongxi.jaws.extensions.sentinel;
 
+import com.alibaba.csp.sentinel.context.ContextUtil;
+import org.hongxi.jaws.common.UrlParam;
 import org.hongxi.jaws.configcenter.DynamicConfigurationUtils;
 import org.hongxi.jaws.exception.JawsErrorCode;
 import org.hongxi.jaws.exception.JawsServiceException;
@@ -28,6 +30,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /**
@@ -85,9 +88,17 @@ class SentinelGuardTest {
     }
 
     private static Request request(String interfaceName, String methodName) {
+        return request(interfaceName, methodName, null);
+    }
+
+    /** The consumer side carries its application name along, the way the real call chain does. */
+    private static Request request(String interfaceName, String methodName, String application) {
         DefaultRequest request = new DefaultRequest();
         request.setInterfaceName(interfaceName);
         request.setMethodName(methodName);
+        if (application != null) {
+            request.setAttachment(UrlParam.Identity.APPLICATION.getName(), application);
+        }
         return request;
     }
 
@@ -163,6 +174,90 @@ class SentinelGuardTest {
         assertEquals(JawsErrorCode.SERVICE_GOVERNANCE_REJECT,
                 ((JawsServiceException) refused.getCause()).getErrorCode());
         assertEquals(1, provider.calls.get());
+    }
+
+    /**
+     * Rules that name a caller are written against the application the consumer carries on the
+     * request, so reading that attachment back is the whole of what the guard adds: a caller
+     * that never identified itself stays in the bucket Sentinel has no origin for.
+     */
+    @Test
+    void callerIdentityIsReadFromTheApplicationAttachment() {
+        assertEquals("app-a", SentinelGuard.originOf(request("com.example.OriginService", "ping", "app-a")));
+        assertEquals("", SentinelGuard.originOf(request("com.example.OriginService", "ping")));
+    }
+
+    /** A whitelist refuses the callers it does not list, and only those. */
+    @Test
+    void authorityWhitelistRefusesACallerOutsideTheList() {
+        String iface = "com.example.AuthorityService";
+        publish("""
+                {"authority": [{"resource": "%s:ping", "limitApp": "app-a", "strategy": "WHITE"}]}
+                """.formatted(iface));
+        StubProvider provider = new StubProvider();
+
+        assertEquals("ok", guard.filter(provider, request(iface, "ping", "app-a")).join().getValue());
+        CompletionException refused = assertThrows(CompletionException.class,
+                () -> guard.filter(provider, request(iface, "ping", "app-b")).join());
+
+        assertEquals(JawsErrorCode.SERVICE_GOVERNANCE_REJECT,
+                ((JawsServiceException) refused.getCause()).getErrorCode());
+        assertEquals(1, provider.calls.get(), "a caller off the whitelist must not reach the transport");
+    }
+
+    /** A blacklist stops the caller it names while the rest keep their traffic. */
+    @Test
+    void authorityBlacklistRefusesOnlyTheCallerItNames() {
+        String iface = "com.example.BlacklistService";
+        publish("""
+                {"authority": [{"resource": "%s:ping", "limitApp": "app-noisy", "strategy": "BLACK"}]}
+                """.formatted(iface));
+        StubProvider provider = new StubProvider();
+
+        CompletionException refused = assertThrows(CompletionException.class,
+                () -> guard.filter(provider, request(iface, "ping", "app-noisy")).join());
+
+        assertEquals(JawsErrorCode.SERVICE_GOVERNANCE_REJECT,
+                ((JawsServiceException) refused.getCause()).getErrorCode());
+        assertEquals("ok", guard.filter(provider, request(iface, "ping", "app-quiet")).join().getValue());
+    }
+
+    /**
+     * A rate limit aimed at one caller counts that caller's traffic alone, which is what lets an
+     * operator cap a noisy consumer without spending the quota of the quiet ones on the same
+     * resource: a rule whose limitApp does not match selects no node and simply does not apply.
+     */
+    @Test
+    void flowRuleScopedToACallerLeavesTheOthersAlone() {
+        String iface = "com.example.OriginFlowService";
+        publish("""
+                {"flow": [{"resource": "%s:ping", "count": 1, "limitApp": "app-a"}]}
+                """.formatted(iface));
+        StubProvider provider = new StubProvider();
+
+        guard.filter(provider, request(iface, "ping", "app-a")).join();
+        assertThrows(CompletionException.class,
+                () -> guard.filter(provider, request(iface, "ping", "app-a")).join());
+        assertEquals("ok", guard.filter(provider, request(iface, "ping", "app-b")).join().getValue());
+    }
+
+    /**
+     * The caller name reaches Sentinel through a thread local context, and that context has to
+     * be gone once the entry is open: left behind it would hand the next call on this thread to
+     * the previous caller, which is exactly the wrong traffic to count it against.
+     */
+    @Test
+    void callerContextDoesNotOutliveTheEntry() {
+        String iface = "com.example.ContextService";
+        publish("""
+                {"flow": [{"resource": "%s:ping", "count": 100}]}
+                """.formatted(iface));
+        StubProvider provider = new StubProvider();
+
+        guard.filter(provider, request(iface, "ping", "app-a")).join();
+
+        assertNull(ContextUtil.getContext());
+        assertEquals("ok", guard.filter(provider, request(iface, "ping", "app-b")).join().getValue());
     }
 
     /**
