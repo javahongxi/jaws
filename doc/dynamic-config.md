@@ -6,11 +6,11 @@
 
 优先级从高到低：
 
-| 层级     | Key 格式                                              | 示例                                                     |
-|----------|-------------------------------------------------------|----------------------------------------------------------|
-| 方法级   | `jaws.<feature>.<interfaceName>.<methodName>`         | `jaws.requestTimeout.com.example.DemoService.sayHello`   |
-| 服务级   | `jaws.<feature>.<interfaceName>`                      | `jaws.retries.com.example.DemoService`                   |
-| 全局     | `jaws.<feature>`                                      | `jaws.requestTimeout`                                    |
+| 层级     | Key 格式                                              | 示例                                                               |
+|----------|-------------------------------------------------------|--------------------------------------------------------------------|
+| 方法级   | `jaws.<feature>.<interfaceName>.<methodName>`         | `jaws.requestTimeout.org.hongxi.jaws.sample.api.DemoService.hello` |
+| 服务级   | `jaws.<feature>.<interfaceName>`                      | `jaws.retries.org.hongxi.jaws.sample.api.DemoService`              |
+| 全局     | `jaws.<feature>`                                      | `jaws.requestTimeout`                                              |
 
 上层配置作为默认值，下层配置覆盖上层。
 
@@ -118,10 +118,10 @@ curl -X POST 'http://<harbor-host>:<grpcPort+10>/api/config?key=jaws.requestTime
 jaws.requestTimeout = 500
 
 # 某个服务的超时 1000ms
-jaws.requestTimeout.com.example.OrderService = 1000
+jaws.requestTimeout.org.hongxi.jaws.sample.api.OrderService = 1000
 
 # 某个方法的超时 2000ms
-jaws.requestTimeout.com.example.OrderService.createOrder = 2000
+jaws.requestTimeout.org.hongxi.jaws.sample.api.OrderService.createOrder = 2000
 
 # 禁用 Token 鉴权 Filter
 jaws.filter.tokenAuth.enabled = false

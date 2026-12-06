@@ -33,7 +33,7 @@ public final class DynamicConfigurationKeys {
      * Build service-level request timeout key.
      *
      * @param interfaceName the service interface name
-     * @return key like "jaws.requestTimeout.com.example.DemoService"
+     * @return key like "jaws.requestTimeout.org.hongxi.jaws.sample.api.DemoService"
      */
     public static String requestTimeout(String interfaceName) {
         return "jaws.requestTimeout." + interfaceName;
@@ -44,7 +44,7 @@ public final class DynamicConfigurationKeys {
      *
      * @param interfaceName the service interface name
      * @param methodName    the method name
-     * @return key like "jaws.requestTimeout.com.example.DemoService.sayHello"
+     * @return key like "jaws.requestTimeout.org.hongxi.jaws.sample.api.DemoService.hello"
      */
     public static String requestTimeout(String interfaceName, String methodName) {
         return "jaws.requestTimeout." + interfaceName + "." + methodName;
@@ -54,7 +54,7 @@ public final class DynamicConfigurationKeys {
      * Build service-level retries key.
      *
      * @param interfaceName the service interface name
-     * @return key like "jaws.retries.com.example.DemoService"
+     * @return key like "jaws.retries.org.hongxi.jaws.sample.api.DemoService"
      */
     public static String retries(String interfaceName) {
         return "jaws.retries." + interfaceName;
@@ -65,7 +65,7 @@ public final class DynamicConfigurationKeys {
      *
      * @param interfaceName the service interface name
      * @param methodName    the method name
-     * @return key like "jaws.retries.com.example.DemoService.sayHello"
+     * @return key like "jaws.retries.org.hongxi.jaws.sample.api.DemoService.hello"
      */
     public static String retries(String interfaceName, String methodName) {
         return "jaws.retries." + interfaceName + "." + methodName;
@@ -88,7 +88,7 @@ public final class DynamicConfigurationKeys {
      *
      * @param filterName    the SPI filter name
      * @param interfaceName the service interface name
-     * @return key like "jaws.filter.tokenAuth.com.example.DemoService.enabled"
+     * @return key like "jaws.filter.tokenAuth.org.hongxi.jaws.sample.api.DemoService.enabled"
      */
     public static String filterEnabled(String filterName, String interfaceName) {
         return "jaws.filter." + filterName + "." + interfaceName + ".enabled";
@@ -103,7 +103,7 @@ public final class DynamicConfigurationKeys {
      * Build service-level routing rule key.
      *
      * @param interfaceName the service interface name
-     * @return key like "jaws.route.rule.com.example.DemoService"
+     * @return key like "jaws.route.rule.org.hongxi.jaws.sample.api.DemoService"
      */
     public static String routeRule(String interfaceName) {
         return "jaws.route.rule." + interfaceName;
@@ -113,7 +113,7 @@ public final class DynamicConfigurationKeys {
      * Build service-level routing rule weight key.
      *
      * @param interfaceName the service interface name
-     * @return key like "jaws.route.weight.com.example.DemoService"
+     * @return key like "jaws.route.weight.com.hongxi.jaws.sample.api.DemoService"
      */
     public static String routeWeight(String interfaceName) {
         return "jaws.route.weight." + interfaceName;

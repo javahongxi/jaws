@@ -10,10 +10,10 @@ package org.hongxi.jaws.rpc;
  * <pre>{@code
  * ReferenceConfig<GenericService> ref = new ReferenceConfig<>();
  * ref.setInterface(GenericService.class);
- * ref.setServiceInterface("com.example.DemoService");
+ * ref.setServiceInterface("org.hongxi.jaws.sample.api.DemoService");
  * ref.setGeneric(true);
  * GenericService service = ref.getRef();
- * Object result = service.$invoke("sayHello",
+ * Object result = service.$invoke("hello",
  *     new String[]{"java.lang.String"},
  *     new Object[]{"world"});
  * }</pre>
@@ -23,9 +23,9 @@ package org.hongxi.jaws.rpc;
  * Map<String, Object> user = new HashMap<>();
  * user.put("name", "john");
  * user.put("age", 25);
- * service.$invoke("createUser",
- *     new String[]{"com.example.User"},
- *     new Object[]{user});
+ * service.$invoke("rename",
+ *     new String[]{"org.hongxi.jaws.sample.api.model.User", "java.lang.String"},
+ *     new Object[]{user, "jack"});
  * }</pre>
  * <p>
  * Created by shenhongxi on 2026/7/18.

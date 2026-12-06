@@ -36,8 +36,9 @@ observability starter 已经带上 sentinel-core；只想治理不想上报指�
 
 ### 资源与入口
 
-资源名固定为 `接口全名:方法名`（如 `com.example.DemoService:sayHello`），与写在规则里的 `resource`
-一一对应。同一份 `SentinelGuard` 服务两端：provider 侧开 `IN` 入口保护自身，consumer 侧开 `OUT`
+资源名固定为 `接口全名:方法名`，与写在规则里的 `resource` 一一对应，例如
+`org.hongxi.jaws.sample.sentinel.GovernanceService:greet`（`jaws-sample-sentinel` 的服务接口）。
+同一份 `SentinelGuard` 服务两端：provider 侧开 `IN` 入口保护自身，consumer 侧开 `OUT`
 入口保护自己对依赖的调用。埋点用 `asyncEntry`，出口在响应完成时按完成线程执行，全链路异步不打断。
 
 ### 规则下发：两个配置 key
@@ -61,16 +62,17 @@ observability starter 已经带上 sentinel-core；只想治理不想上报指�
 ```json
 {
   "flow": [
-    { "resource": "com.example.DemoService:sayHello", "grade": "QPS", "count": 100,
-      "controlBehavior": "WARM_UP", "warmUpPeriodSec": 10 }
+    { "resource": "org.hongxi.jaws.sample.sentinel.GovernanceService:greet",
+      "grade": "QPS", "count": 100, "controlBehavior": "WARM_UP", "warmUpPeriodSec": 10 }
   ],
   "degrade": [
-    { "resource": "com.example.DemoService:sayHello", "grade": "SLOW_REQUEST_RATIO",
-      "count": 200, "slowRatioThreshold": 0.5, "timeWindow": 10 }
+    { "resource": "org.hongxi.jaws.sample.sentinel.GovernanceService:fail",
+      "grade": "EXCEPTION_RATIO", "count": 0.5, "timeWindow": 10 }
   ],
   "system": [ { "qps": 2000, "maxThread": 500, "highestCpuUsage": 0.8 } ],
   "authority": [
-    { "resource": "com.example.DemoService:sayHello", "limitApp": "app-a,app-b", "strategy": "WHITE" }
+    { "resource": "org.hongxi.jaws.sample.sentinel.GovernanceService:greet",
+      "limitApp": "sample-sentinel-consumer", "strategy": "WHITE" }
   ]
 }
 ```
@@ -89,11 +91,11 @@ observability starter 已经带上 sentinel-core；只想治理不想上报指�
 **system**（自适应保护）：`qps` / `avgRt` / `maxThread` / `highestSystemLoad` / `highestCpuUsage`
 至少给一个，全不写的条目被丢弃。
 
-**authority**（黑白名单）：必填 `resource` 与 `limitApp`（逗号分隔的来源应用），`strategy` 取
+**authority**（黑白名单）：必填 `resource` 与 `limitApp`（逗号分隔的多个来源应用），`strategy` 取
 `WHITE`（默认，只放行列出的来源）/ `BLACK`。来源应用就是调用方自报的 `application`（消费端
 `ReferenceConfig.setApplication`，不配则取默认值 `jaws`），它本来就在每个请求的 attachment
 里，所以这条能力不需要改协议；flow / degrade 的 `limitApp` 也按同一个值匹配。只在 provider
-侧生效（origin 只在链路入口读），不带身份的调用——非 Jaws 客户端、手造请求——落进“无 origin”
+侧生效（origin 只在链路入口读），不带身份的调用——非 Jaws 客户端、手造请求——落进"无 origin"
 这一档：黑白名单直接放行，`limitApp` 非 `default` 的规则也不命中，只有资源级规则管得着它。
 
 ### 拒绝语义：专用错误码 40005
@@ -112,8 +114,9 @@ observability starter 已经带上 sentinel-core；只想治理不想上报指�
 ./run-sample.sh sentinel
 ```
 
-三段演示依次展示 QPS 限流削峰、异常比例触发熔断、以及清空配置后立刻恢复放行；每段结尾打一遍
-治理仪表（`jaws.rpc.governance.*`），把“规则干了什么”与“规则上报了什么”对在一起看。
+四段演示依次展示 QPS 限流削峰、异常比例触发熔断、清空配置后立刻恢复放行，以及按调用方身份
+（origin）走黑白名单——后者把规则里的 `limitApp` 改成消费端应用名再跑一遍；每段结尾打一遍
+治理仪表（`jaws.rpc.governance.*`），把"规则干了什么"与"规则上报了什么"对在一起看。
 
 ## 治理指标
 
@@ -128,7 +131,7 @@ observability starter 已经带上 sentinel-core；只想治理不想上报指�
 
 `rules` 全为 0 与 `refused` 为 0 是两回事：前者说明规则从未下发，后者说明下发了但没命中，这是两类
 不同的事故。熔断状态取自 sentinel-core 自己的 `EventObserverRegistry` 回调而非轮询，规则被撤回时
-该资源的记录会被惰性剔除（撤回规则不会触发“熔断关闭”回调）；每次状态跳变打一行 info 日志。
+该资源的记录会被惰性剔除（撤回规则不会触发"熔断关闭"回调）；每次状态跳变打一行 info 日志。
 
 按资源打的标签数量有上限（64 个资源），超出后拒绝数汇入同一个 `service="*", method="*"` 的溢出
 计数器——一个配置写错的服务不能靠拒绝数量把注册表撑爆。

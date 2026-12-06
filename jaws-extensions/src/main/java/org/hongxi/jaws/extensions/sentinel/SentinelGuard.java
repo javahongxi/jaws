@@ -111,7 +111,7 @@ final class SentinelGuard {
      * Build the Sentinel resource name of a request.
      *
      * @param request the RPC request
-     * @return resource name like "com.example.DemoService:sayHello"
+     * @return resource name like "org.hongxi.jaws.sample.sentinel.GovernanceService:greet"
      */
     static String resourceName(Request request) {
         return request.getInterfaceName() + ":" + request.getMethodName();

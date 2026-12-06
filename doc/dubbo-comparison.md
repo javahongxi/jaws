@@ -96,9 +96,9 @@ Jaws 把 Sentinel 当**规则引擎**而不是**生态**来集成：只引 `sent
 - **零规则零开销**：没有规则加载时直接旁路，Sentinel 引擎不被初始化
 - **指标**：`jaws.rpc.governance.rules`（各类型规则数 gauge）、`.refused`（按规则类型打 tag 的拒绝 counter）、`.circuit-open`（熔断状态 gauge，由引擎的状态变更回调驱动），见 [observability](observability.md)
 
-**两处要留意**（上表的“持平”说的是机制对齐，不是覆盖面一致）：
+**两处要留意**（上表的"持平"说的是机制对齐，不是覆盖面一致）：
 
-1. **origin 是调用方自报的**——`application` 由消费端写下、经 codec 原样传递，provider 只是读回来；没配 `application` 的消费端（取默认值 `jaws`）、手造请求与 gRPC 直连客户端都不带身份，而 `AuthorityRuleChecker` 对空 origin 直接放行，`limitApp` 非 `default` 的 flow/degrade 也选不到节点。它回答的是“谁在调”，不是“能不能调”——鉴权仍归 `TokenAuthFilter`，别把安全边界压在这一个 attachment 上
+1. **origin 是调用方自报的**——`application` 由消费端写下、经 codec 原样传递，provider 只是读回来；没配 `application` 的消费端（取默认值 `jaws`）、手造请求与 gRPC 直连客户端都不带身份，而 `AuthorityRuleChecker` 对空 origin 直接放行，`limitApp` 非 `default` 的 flow/degrade 也选不到节点。它回答的是"谁在调"，不是"能不能调"——鉴权仍归 `TokenAuthFilter`，别把安全边界压在这一个 attachment 上
 2. **无运维面**——没有控制台、没有集群流控（token server）、没有热点参数限流；规则只能从配置中心下发，实时数据只能靠上面三个 meter
 
 ### 标签路由实现

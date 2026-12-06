@@ -42,8 +42,8 @@ import java.util.function.Consumer;
  * is currently running. Blank content, in contrast, is an explicit clear.
  * <p>
  * Typical scenario: an operator publishes a flow rule for
- * {@code com.example.DemoService:sayHello} to the config center, and every node
- * running this extension picks it up through its own config listen within one
+ * {@code org.hongxi.jaws.sample.sentinel.GovernanceService:greet} to the config center, and every
+ * node running this extension picks it up through its own config listen within one
  * push, with no Sentinel dashboard or transport module in the picture.
  */
 public final class SentinelRuleLoader {
@@ -81,7 +81,7 @@ public final class SentinelRuleLoader {
      * Build the configuration key holding the rules of one service interface.
      *
      * @param interfaceName the service interface name
-     * @return key like "jaws.sentinel.rules.com.example.DemoService"
+     * @return key like "jaws.sentinel.rules.org.hongxi.jaws.sample.sentinel.GovernanceService"
      */
     public static String serviceRulesKey(String interfaceName) {
         return GLOBAL_RULES_KEY + "." + interfaceName;

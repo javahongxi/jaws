@@ -25,17 +25,17 @@ import java.util.List;
  * <pre>
  * {
  *   "flow": [
- *     { "resource": "com.example.DemoService:sayHello", "grade": "QPS", "count": 100,
- *       "controlBehavior": "WARM_UP", "warmUpPeriodSec": 10 }
+ *     { "resource": "org.hongxi.jaws.sample.sentinel.GovernanceService:greet",
+ *       "grade": "QPS", "count": 100, "controlBehavior": "WARM_UP", "warmUpPeriodSec": 10 }
  *   ],
  *   "degrade": [
- *     { "resource": "com.example.DemoService:sayHello", "grade": "SLOW_REQUEST_RATIO",
- *       "count": 200, "slowRatioThreshold": 0.5, "timeWindow": 10 }
+ *     { "resource": "org.hongxi.jaws.sample.sentinel.GovernanceService:fail",
+ *       "grade": "EXCEPTION_RATIO", "count": 0.5, "timeWindow": 10 }
  *   ],
  *   "system": [ { "qps": 2000, "maxThread": 500, "highestCpuUsage": 0.8 } ],
  *   "authority": [
- *     { "resource": "com.example.DemoService:sayHello", "limitApp": "app-a,app-b",
- *       "strategy": "WHITE" }
+ *     { "resource": "org.hongxi.jaws.sample.sentinel.GovernanceService:greet",
+ *       "limitApp": "sample-sentinel-consumer", "strategy": "WHITE" }
  *   ]
  * }
  * </pre>
