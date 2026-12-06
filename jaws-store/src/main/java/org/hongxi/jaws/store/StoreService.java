@@ -5,13 +5,22 @@ import java.util.concurrent.CompletableFuture;
 
 /**
  * The store's RPC contract, carried by the jaws protocol. Every method is
- * future-based end to end: the provider never blocks a business thread, and
- * the long-polling pull may stay pending for seconds — a load shape ordinary
- * RPC benchmarks never exercise.
+ * future-typed, but only three of them do asynchronous work on the provider:
+ * {@link #putAsync} and {@link #putBatchAsync} hand their durability barrier to
+ * the flush thread, and {@link #pullAsync} may stay pending for seconds — a load
+ * shape ordinary RPC benchmarks never exercise. Their fast paths still answer
+ * inline (async flush, a pull that has something to return or is refused).
  *
- * <p>The three offset methods never suspend the way a pull does: two carry a
- * group's consumption progress, one reports a queue's tail. Each is a map lookup
- * or an atomic read, answered inline without parking a worker.
+ * <p>The other seven never suspend and never leave the calling worker: the three
+ * offset methods — two carrying a group's consumption progress, one reporting a
+ * queue's tail — plus the three lease methods and {@link #brokerInfoAsync}, which
+ * answers a constant. Each is a map lookup or an atomic read, so the future
+ * returned is already complete and no second pool hop is paid for it.
+ *
+ * <p>The uniform signature is kept anyway because the future earns its keep on
+ * the client side, not the provider's: offset queries go out one round trip per
+ * broker rather than per queue, and lease renewals and offset commits are fired
+ * without parking the pump thread.
  *
  * <p>The three lease methods back ordered consumption only. A queue's exclusivity
  * is not a blanket server-side invariant: concurrent consumption runs the way
@@ -26,7 +35,7 @@ import java.util.concurrent.CompletableFuture;
  * instances per group.
  *
  * <p>Client-side send semantics (sync/async/oneway) are layered on top by
- * StoreProducer; the wire contract stays uniformly async.
+ * StoreProducer; the wire contract stays uniformly future-typed.
  */
 public interface StoreService {
 
