@@ -121,6 +121,16 @@ RocketMQ 的消费读路径是两跳：`queueOffset × 20` 读 CQ 拿到 `physic
 
 为什么不用 sendfile：一次 pull 要聚合多个不连续的物理段，`GetMessageResult` 是切片集合，只能逐段写；Kafka 的 partition 日志天然连续，才吃得到 sendfile 的红利（成因篇 §2.2 已把这个口径核实清楚）。
 
+两跳的粒度并不对称——**索引是批量取的，消息是逐条取的**。`DefaultMessageStore.getMessage` 先用 `consumeQueue.getIndexBuffer(offset)` 一次拿回一整段 20B 单元（mmap 切片，零拷贝），随后在循环里逐单元读出 `(phyOffset, size, tagsCode)`，对每一条各调一次 `commitLog.getMessage(phyOffset, size)` → `findMappedFileByOffset` + `selectMappedBuffer` + `MessageDecoder.decode`。为什么 CommitLog 侧做不到"一次批量取一段"：
+
+- **混写使"逻辑相邻 ⇒ 物理相邻"不成立**。同一条队列相邻的两条消息在 CommitLog 里物理上并不相邻，中间隔着其他 topic/queue 的消息，还可能跨 1G 文件边界。批量连续读需要一个连续的目标区间，而混写日志给不出这样一个区间，只能由索引逐条给出 `(phyOffset, size)` 分别寻址。Kafka 的 partition 日志物理有序，才有一整段可读。
+- **逐条语义省不掉**。CommitLog 记录自带 `TOTALSIZE / MAGICCODE / BODYCRC / QUEUEOFFSET / PHYSICALOFFSET / STORETIMESTAMP / PROPERTIES / BODY` 等字段，`MessageDecoder.decode` 天然以条为单位；即便把相邻记录合并成一次切片，解码仍要逐条切分。
+- **成本主要不在寻址**。`selectMappedBuffer` 只是 mmap 视图，不拷贝；热路径上 `findMappedFileByOffset` 只是取文件列表加取模。真正的开销在 decode：body 要拷成堆 `byte[]`，topic/tag 要建 `String`，properties 要建 map。所以"合并寻址"的收益上限只是省掉每条的定位与切片创建，省不掉解码。
+
+逐条读也有补偿：**过滤下推到索引层**。CQ 单元里带 `tagsCode`，`messageFilter.isMatchedByConsumeQueue(tagsCode, cqExtUnit)` 在索引层就能判定，被过滤掉的消息根本不会碰 CommitLog——代价是 CQ 必须每条都存这 8B，与 §3.4 的定长索引结论一致。
+
+最后一个维度是**broker 是否解码**：Kafka 的 broker 完全不解码，`FileRecords` 的区间从头到尾是原始 RecordBatch 字节，batch 边界与记录边界交给客户端解析；RocketMQ 必须逐条解码成 `MessageExt` 才能组装 `GetMessageResult`。这也是两边读路径形态不同的原因之一。
+
 ### 4.3 读放大对照
 
 | 维度 | Kafka | RocketMQ |
@@ -129,6 +139,8 @@ RocketMQ 的消费读路径是两跳：`queueOffset × 20` 读 CQ 拿到 `physic
 | 额外读放大 | 最坏多扫 `index.interval.bytes`（4 KiB） | 每条多读 20B CQ；CQ 页缓存命中时成本极低 |
 | 网络传输 | sendfile（page cache → socket） | mmap 切片直写（默认先 heap 拷贝） |
 | 读并行单位 | partition（一个 consumer 一个分区） | queue（一个队列一个拉取泵） |
+| broker 是否解码 | 不解码，直送原始 RecordBatch 字节 | 逐条解码成 `MessageExt` |
+| 能否一次取多条 | 能，物理连续，一次 `slice` | 不能，同队列相邻消息物理不相邻，只能逐条寻址 |
 
 ## 5. 保留与 compaction：删段 vs 键级压缩
 
@@ -151,6 +163,7 @@ RocketMQ 只有按时间与磁盘水位的删除阶梯（`fileReservedTime=72h`�
 | 多 topic 写行为 | 多分区多文件并发写，可能退化为随机写 | 始终一条顺序写 | 成因篇 §1.1 |
 | 清理 | 按时间/容量删段 + key compaction | 按时间/磁盘水位删文件，无 compaction | 刷盘篇 §6 |
 | 位点存储 | compacted topic `__consumer_offsets` | broker 内存 map + JSON 快照 | 消费篇 §3 |
+| broker 读侧解码 | 不解码，sendfile 直送原始 batch 字节 | 逐条解码成 `MessageExt` 后组装响应 | 本文 §4.2 |
 
 ## 7. 验收问题（读完必须能答）
 
@@ -163,3 +176,4 @@ RocketMQ 只有按时间与磁盘水位的删除阶梯（`fileReservedTime=72h`�
 7. RocketMQ 的 IndexFile 服务什么查询？它和消费路径什么关系？（按 key/messageId 查消息；旁路，不在消费路径）
 8. 两种系统各自的写放大构成是什么？（Kafka 日志 + 0.2% 稀疏索引；RocketMQ 日志 + 20B/条 CQ + 可选 IndexFile）
 9. Kafka 的 compaction 与 RocketMQ 的删除策略本质区别是什么？（按 key 重写保留最后一条 vs 只按时间/水位删整文件）
+10. 为什么 RocketMQ 不能像 Kafka 那样一次从 CommitLog 批量取多条消息？（CommitLog 全局混写，同队列相邻消息物理不相邻；且 decode 是逐条语义）
