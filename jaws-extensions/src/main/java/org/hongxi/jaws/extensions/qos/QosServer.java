@@ -56,7 +56,8 @@ import java.util.concurrent.TimeUnit;
  *   <li>Command execution hops to a single worker thread; the event loops only
  *       parse HTTP and write the response back. Boss and worker groups are
  *       daemon, so the endpoint never keeps the JVM alive on its own.</li>
- *   <li>Commands are read-only views; routing is a flat name lookup, unknown
+ *   <li>Most commands are read-only views; the few that change state are gated
+ *       behind {@code confirm=true}. Routing is a flat name lookup, unknown
  *       paths answer 404 with a pointer to the help page.</li>
  * </ul>
  * <p>

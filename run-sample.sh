@@ -21,6 +21,7 @@ cd "$SCRIPT_DIR"
 MVN="./mvnw"
 BENCHMARK_MODULE="jaws-samples/jaws-sample-benchmark"
 INJVM_MODULE="jaws-samples/jaws-sample-injvm"
+QOS_MODULE="jaws-samples/jaws-sample-qos"
 PROVIDER_MODULE="jaws-samples/jaws-sample-zk-provider"
 CONSUMER_MODULE="jaws-samples/jaws-sample-zk-consumer"
 NACOS_PROVIDER_MODULE="jaws-samples/jaws-sample-nacos-provider"
@@ -63,6 +64,7 @@ KAFKA_MODULE="jaws-samples/jaws-sample-kafka"
 SENTINEL_MODULE="jaws-samples/jaws-sample-sentinel"
 
 INJVM_MAIN="org.hongxi.jaws.sample.injvm.InjvmRpcDemo"
+QOS_MAIN="org.hongxi.jaws.sample.qos.QosDemo"
 PROVIDER_MAIN="org.hongxi.jaws.sample.zk.provider.ZkProvider"
 CONSUMER_MAIN="org.hongxi.jaws.sample.zk.consumer.ZkConsumer"
 BENCHMARK_MAIN="org.hongxi.jaws.sample.benchmark.JawsBenchmark"
@@ -125,6 +127,8 @@ usage() {
   Commands:
     build              Build the project
     injvm              Run InjvmRpcDemo (injvm protocol, no ZK required)
+    qos [port]         Run QosDemo: a live QoS management endpoint (no ZK required)
+                       port defaults to 22222; Ctrl-C to stop
     provider [port]    Start ZkProvider (requires ZK at 127.0.0.1:2181)
                        port defaults to 10000, set to -1 for auto-allocation starting from 10000
     provider-bg [port] Start Provider in background, PID/log distinguished by port (e.g. .provider-10000.pid)
@@ -375,6 +379,17 @@ cmd_injvm() {
     echo "Running InjvmRpcDemo..."
     echo "--------------------------------------------"
     $MVN exec:java -pl "$INJVM_MODULE" -Dexec.mainClass="$INJVM_MAIN" -q
+}
+
+cmd_qos() {
+    ensure_built
+    local port="${1:-22222}"
+    echo "Running QosDemo (QoS endpoint on http://127.0.0.1:$port, Ctrl-C to stop)..."
+    echo "--------------------------------------------"
+    $MVN exec:java -pl "$QOS_MODULE" \
+        -Dexec.mainClass="$QOS_MAIN" \
+        -Djaws.qos.port="$port" \
+        -q
 }
 
 cmd_provider() {
@@ -2258,6 +2273,7 @@ cmd_bench_kafka() {
 case "${1:-}" in
     build)       cmd_build ;;
     injvm)       cmd_injvm ;;
+    qos)         cmd_qos "${2:-}" ;;
     provider)    cmd_provider "${2:-}" ;;
     provider-bg) cmd_provider_bg "${2:-}" ;;
     consumer)    cmd_consumer ;;

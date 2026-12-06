@@ -10,6 +10,8 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
 import jakarta.annotation.PostConstruct;
@@ -65,6 +67,27 @@ public class JawsObservabilityAutoConfiguration {
         public void init() {
             TracingFilter.setTracer(tracer);
             TracingFilter.setPropagator(propagator);
+        }
+    }
+
+    /**
+     * QoS management endpoint. Bound only when {@code jaws.qos.enabled=true}:
+     * the socket stays closed and nothing is instantiated otherwise, matching the
+     * endpoint's own off-by-default contract. {@code host} and {@code port} come
+     * from {@link QosProperties}.
+     * <p>
+     * Typical scenario: an operator sets {@code jaws.qos.enabled=true} in a
+     * provider deployment and reaches {@code /help}, {@code /exported},
+     * {@code /logger} etc. over HTTP without touching application code.
+     */
+    @Configuration
+    @EnableConfigurationProperties(QosProperties.class)
+    @ConditionalOnProperty(prefix = QosProperties.PREFIX, name = "enabled", havingValue = "true")
+    static class QosConfiguration {
+
+        @Bean
+        QosServerLifecycle qosServerLifecycle(QosProperties properties) {
+            return new QosServerLifecycle(properties);
         }
     }
 

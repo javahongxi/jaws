@@ -7,3 +7,5 @@ org.hongxi.jaws.extensions.qos.ConfigCommand
 org.hongxi.jaws.extensions.qos.ExportedCommand
 org.hongxi.jaws.extensions.qos.OnlineCommand
 org.hongxi.jaws.extensions.qos.OfflineCommand
+org.hongxi.jaws.extensions.qos.LoggersCommand
+org.hongxi.jaws.extensions.qos.LoggerCommand

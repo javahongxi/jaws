@@ -19,6 +19,7 @@
         <module>jaws-sample-nacos-consumer</module>
         <module>jaws-sample-api</module>
         <module>jaws-sample-injvm</module>
+        <module>jaws-sample-qos</module>
         <module>jaws-sample-benchmark</module>
         <module>jaws-sample-boot-provider</module>
         <module>jaws-sample-boot-consumer</module>
