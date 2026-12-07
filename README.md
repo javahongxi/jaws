@@ -4,8 +4,6 @@
 [![Java](https://img.shields.io/badge/Java-17+-orange.svg)](https://adoptium.net/zh-CN/temurin/releases)
 ![CI](https://github.com/javahongxi/jaws/actions/workflows/ci.yml/badge.svg)
 
-![Jaws 一核三翼模块结构：core 居中，wire 协议面、harbor 控制面、store 应用面](jaws.jpg)
-
 > 取名自《大白鲨》(*Jaws*)——**J**ava **A**sync **W**ire **S**ervice：Java 生态、异步调用、线级协议、服务治理，四个词正是一个 RPC 框架的四层解剖。
 
 Jaws 是一个**核心 3 万余行、可以从头读到尾**的轻量级 RPC 框架。它用约 Dubbo 核心骨架 1/7 的代码量，完整实现了一个工业级 RPC 的核心机制，支持 Netty TCP 与 HTTP/2 多传输、gRPC 线格式对等互通、三种流式调用、应用级服务发现、自适应负载均衡与高可用容错，实测约 14 万 QPS；另自带兼容 nacos-client 的轻量级注册与配置中心 Harbor，无需外部依赖即可跑通全链路。目标是成为 **RPC 骨架的标杆**——读完 Jaws 源码，再去读 Dubbo 会快很多。
