@@ -16,7 +16,7 @@
 
 | 内核 | 对标物 | jaws 里的实现 | 亲手写到的深度 |
 |------|--------|---------------|----------------|
-| RPC 框架 | Dubbo | `jaws-core` | 六层骨架 + SPI 扩展 + 集群容错，全链路异步 |
+| RPC 框架 | Dubbo | `jaws-core` | 七层骨架 + SPI 扩展 + 集群容错，全链路异步 |
 | 线级协议 | gRPC | `jaws-wire` | HTTP/2 帧 → gRPC 线格式，**零 grpc-java 依赖** |
 | 注册中心 | Nacos | `jaws-harbor` | 手写 Nacos gRPC 协议，真 nacos-client 直连跑通 |
 | 消息存储 | RocketMQ | `jaws-store` | mmap CommitLog + ConsumeQueue + 组提交 + 长轮询 |
@@ -25,7 +25,7 @@
 
 ---
 
-## 🧩 内核一：Dubbo 的形状——六层骨架，约 1/7 代码量
+## 🧩 内核一：Dubbo 的形状——七层骨架，约 1/7 代码量
 
 jaws-core 的定位是 **RPC 骨架的标杆**：用约 Dubbo 核心骨架 1/7 的代码量，把工业级 RPC 的核心机制各实现一遍——
 
@@ -33,9 +33,10 @@ jaws-core 的定位是 **RPC 骨架的标杆**：用约 Dubbo 核心骨架 1/7 �
 org/hongxi/jaws/
 ├── transport/      # 连接与字节收发（netty / http2 / http / adaptive 四种传输）
 ├── protocol/       # 线级协议（jaws 二进制协议）+ 序列化 SPI
-├── proxy/          # 接口调用 → Invocation 的代理装配
+├── filter/         # 套在 Caller 上的调用拦截链（refer/export 时逐层包装）
 ├── cluster/        # directory + router 链 + 六种负载均衡 + 三种容错
-├── registry/       # ZooKeeper / Nacos / Harbor 三腿注册发现
+├── proxy/          # 把 Cluster 包成用户接口的代理装配（接口调用 → Request）
+├── registry/       # ZooKeeper / Nacos / Harbor 三腿服务发现
 └── config/         # ServiceConfig / ReferenceConfig 声明式编排
 ```
 
@@ -136,7 +137,7 @@ jaws-core（RPC 骨架：Dubbo 的形状）
 git clone https://github.com/javahongxi/jaws.git && cd jaws
 ./run-sample.sh build
 
-./run-sample.sh netty      # Dubbo 的形状：六层骨架最小闭环
+./run-sample.sh netty      # Dubbo 的形状：七层骨架最小闭环
 ./run-sample.sh http2      # HTTP/2 传输 + Server Streaming
 ./run-sample.sh wire       # gRPC 的线：自研线格式直连，兼容 grpcurl
 ./run-sample.sh interop    # grpc-java ↔ jaws-wire 双向互操作
@@ -167,7 +168,7 @@ git clone https://github.com/javahongxi/jaws.git && cd jaws
 
 回看四个内核，换来的不是四份轮子，而是四种"被逼迫"：
 
-- Dubbo 的形状逼你把 RPC 的六层切面**做薄且做对**，薄到能读完，对到能跑 14 万 QPS；
+- Dubbo 的形状逼你把 RPC 的七层切面**做薄且做对**，薄到能读完，对到能跑 14 万 QPS；
 - gRPC 的线逼你回答"每一字节到底长什么样"，并让第三方工具来验收；
 - Nacos 的协议逼你伺候一个**有状态的、会 keepalive、会重连、会重发**的真实客户端——协议栈的所有边角都被压上台面；
 - RocketMQ 的存储逼你在高并发下与竞态正面相遇，并且只有压测才能把它逼出来。

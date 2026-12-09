@@ -12,12 +12,12 @@ Jaws 是一个**核心 3 万余行、可以从头读到尾**的轻量级 RPC 框
 
 RPC 核心由 **jaws-core → jaws-wire** 两个模块构成；**jaws-harbor** 与 **jaws-store** 是基于核心链的配套验证件：
 
-| 定位       | 模块          | 职责                                                                                                                                                           |
-|------------|---------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| RPC 核心   | `jaws-core`   | RPC 骨架六层（传输 → 协议/序列化 → 代理 → 集群 → 注册发现 → 配置）与 SPI 扩展机制；jaws 协议支持 Netty TCP 与 HTTP/2 传输，亦支持 HTTP/1.1 REST 与单端口自适应 |
-| RPC 核心   | `jaws-wire`   | 基于 core 的基础设施，零 grpc-java 依赖手写 gRPC 线格式，与原生 gRPC 双向互通，支持一元及三种流式调用                                                          |
-| 配套验证件 | `jaws-harbor` | 基于 wire 实现兼容 nacos-client 的轻量级注册中心与配置中心：临时实例走 Distro AP，持久实例与配置走自研 Raft CP；以真实 nacos-client 负载验证 wire 协议兼容性   |
-| 配套验证件 | `jaws-store`  | RocketMQ 风格存储引擎实践模块，以长轮询、高并发异步发送等 MQ 负载对 jaws 协议做高吞吐和全链路异步实战验证                                                      |
+| 定位       | 模块          | 职责                                                                                                                                                                    |
+|------------|---------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| RPC 核心   | `jaws-core`   | RPC 骨架七层（传输 → 协议/序列化 → 过滤链 → 集群 → 代理 → 服务发现 → 配置）与 SPI 扩展机制；jaws 协议支持 Netty TCP 与 HTTP/2 传输，亦支持 HTTP/1.1 REST 与单端口自适应 |
+| RPC 核心   | `jaws-wire`   | 基于 core 的基础设施，零 grpc-java 依赖手写 gRPC 线格式，与原生 gRPC 双向互通，支持一元及三种流式调用                                                                   |
+| 配套验证件 | `jaws-harbor` | 基于 wire 实现兼容 nacos-client 的轻量级注册中心与配置中心：临时实例走 Distro AP，持久实例与配置走自研 Raft CP；以真实 nacos-client 负载验证 wire 协议兼容性            |
+| 配套验证件 | `jaws-store`  | RocketMQ 风格存储引擎实践模块，以长轮询、高并发异步发送等 MQ 负载对 jaws 协议做高吞吐和全链路异步实战验证                                                               |
 
 ## 特性
 
@@ -218,9 +218,9 @@ public class MyRunner implements CommandLineRunner {
 
 | 主题                                                | 说明                                                       |
 |-----------------------------------------------------|------------------------------------------------------------|
-| [架构总览](doc/architecture.md)                     | Maven 模块地图 + core 六层骨架 + 门面口径                  |
+| [架构总览](doc/architecture.md)                     | Maven 模块地图 + core 七层骨架 + 门面口径                  |
 | [与 Dubbo 对比](doc/dubbo-comparison.md)            | 八个维度的系统性能力对比                                   |
-| [全链路异步](doc/async-full-chain.md)               | 一根 CompletableFuture 贯穿七层                            |
+| [全链路异步](doc/async-full-chain.md)               | 一根 CompletableFuture 贯穿调用时序七段                    |
 | [编解码设计](doc/codec-comparison.md)               | Jaws 与 Dubbo 编解码架构对比分析                           |
 | [Netty 解码器解读](doc/jaws-decoder.md)             | 半包/粘包定帧机制与手写解码器的取舍                        |
 | [HTTP/2 与裸 TCP 对比](doc/http2-vs-tcp.md)         | 帧结构 / 关联机制 / HPACK / HTTP/1.1 明文                  |

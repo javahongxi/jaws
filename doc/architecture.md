@@ -1,4 +1,4 @@
-# Jaws 架构总览：模块地图与六层骨架
+# Jaws 架构总览：模块地图与七层骨架
 
 > 这是读 Jaws 源码的**第一站**：先讲清 12 个 Maven 模块各自负责什么、`jaws-core` 内部怎么分层、以及贯穿全框架的几条设计主张。每个专题再深入哪一层，文末有文档地图。**模块边界就是设计取舍留下的物理证据**——看懂了切分，就看懂了它为什么"约 Dubbo 核心骨架 1/7 代码量"。
 
@@ -25,7 +25,7 @@ jaws-stream-api → jaws-core → jaws-wire → jaws-wire-proto
 | 模块                      | 手码规模     | 职责                                                                                                                                            | 层            |
 |---------------------------|--------------|-------------------------------------------------------------------------------------------------------------------------------------------------|---------------|
 | `jaws-stream-api`         | ~110 行      | 流式收发的中立契约（push-only）                                                                                                                 | 契约          |
-| `jaws-core`               | ~22.4k       | RPC 骨架六层 + 扩展机制                                                                                                                         | 骨架          |
+| `jaws-core`               | ~22.4k       | RPC 骨架七层 + 扩展机制                                                                                                                         | 骨架          |
 | `jaws-wire`               | ~10.9k       | 零 grpc-java 的 gRPC 线格式实现                                                                                                                 | 对外协议      |
 | `jaws-wire-proto`         | 生成码       | protoc 生成物（health/reflection/rpc.Status）隔离                                                                                               | 对外协议      |
 | `jaws-registry-zookeeper` | ~830         | Registry SPI 的 ZooKeeper 实现（Curator）+ `ZookeeperDynamicConfiguration` 配置 SPI                                                             | 注册发现/配置 |
@@ -37,20 +37,21 @@ jaws-stream-api → jaws-core → jaws-wire → jaws-wire-proto
 | `jaws-extensions`         | ~3.2k        | 指标 / 链路追踪 / Sentinel 流量治理 Filter                                                                                                      | 集成          |
 | `jaws-samples`            | 示例         | 一键实跑矩阵，含双向互操作与压测                                                                                                                | 验证          |
 
-## 3. jaws-core 的六层骨架
+## 3. jaws-core 的七层骨架
 
 `jaws-core` 的包目录本身就是分层图，从最底"收发字节"往上：
 
-| 层          | 包                                               | 干什么                                    | 关键类 / 深入文档                                                                                                                                                                     |
-|-------------|--------------------------------------------------|-------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| 传输        | `transport/{netty,http,http2,adaptive}`          | 连接与字节收发；四种协议单端口自适应分诊  | `TransportResolver`、`ProtocolDetectionHandler`；[wire-grpc-compat](wire-grpc-compat.md)、[netty-performance](netty-performance.md)                                                   |
-| 协议/序列化 | `protocol/jaws`、`serialization`                 | 16 字节二进制头、3 种序列化 SPI           | `JawsCodec`；[codec-comparison](codec-comparison.md)                                                                                                                                  |
-| 代理        | `proxy`                                          | 接口调用 → `Request`；泛化                | `JdkProxyFactory`、`GenericInvocationHandler`；[generic-invocation](generic-invocation.md)                                                                                            |
-| 集群        | `cluster/{directory,router,loadbalance,support}` | 选址、路由链、6 种 LB、3 种容错、预热     | `AdaptiveLoadBalance`(P2C)、`RouterChain`；[warm-up](warm-up.md)                                                                                                                      |
-| 注册发现    | `registry`                                       | Registry SPI + 失败补偿                   | `FailbackRegistry`；[registry-comparison](registry-comparison.md)、[harbor-vs-nacos](harbor-vs-nacos.md)                                                                              |
-| 配置/过滤器 | `config`、`filter`                               | 声明式编排、Filter 链、动态配置、优雅停机 | `ServiceConfig`、`FilterChainBuilder`；[dynamic-config](dynamic-config.md)、[graceful-shutdown](graceful-shutdown.md)、[observability](observability.md)、[token-auth](token-auth.md) |
+| 层          | 包                                               | 干什么                                   | 关键类 / 深入文档                                                                                                                   |
+|-------------|--------------------------------------------------|------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------|
+| 传输        | `transport/{netty,http,http2,adaptive}`          | 连接与字节收发；四种协议单端口自适应分诊 | `TransportResolver`、`ProtocolDetectionHandler`；[wire-grpc-compat](wire-grpc-compat.md)、[netty-performance](netty-performance.md) |
+| 协议/序列化 | `protocol/jaws`、`serialization`                 | 16 字节二进制头、3 种序列化 SPI          | `JawsCodec`；[codec-comparison](codec-comparison.md)                                                                                |
+| 过滤链      | `filter`                                         | 调用拦截链，refer/export 时逐层包装      | `ProtocolFilterWrapper`、`FilterChainBuilder`；[observability](observability.md)、[token-auth](token-auth.md)                       |
+| 集群        | `cluster/{directory,router,loadbalance,support}` | 选址、路由链、6 种 LB、3 种容错、预热    | `AdaptiveLoadBalance`(P2C)、`RouterChain`；[warm-up](warm-up.md)                                                                    |
+| 代理        | `proxy`                                          | 把 `Cluster` 包成用户接口；泛化          | `JdkProxyFactory`、`GenericInvocationHandler`；[generic-invocation](generic-invocation.md)                                          |
+| 服务发现    | `registry`                                       | Registry SPI + 失败补偿                  | `FailbackRegistry`；[registry-comparison](registry-comparison.md)、[harbor-vs-nacos](harbor-vs-nacos.md)                            |
+| 配置        | `config`                                         | 声明式编排、优雅停机                     | `ServiceConfig`、`ReferenceConfig`；[graceful-shutdown](graceful-shutdown.md)                                                       |
 
-贯穿各层的抽象在 `rpc` 包：`Protocol` / `Caller` / `Request` / `Response`——`Caller` 统一消费端与 provider 端的调用抽象（`Reference` / `Provider` 各为其一端实现，对标 Dubbo 的 `Invoker`）。全框架的异步是一根贯穿七层的 `CompletableFuture` 线（七层是按一次调用的时序切片，与上表的六层静态分层非一一对应：传输层按请求/响应方向算两段，provider 侧业务执行独立成层），见 [async-full-chain](async-full-chain.md)。
+贯穿各层的抽象在 `rpc` 包：`Protocol` / `Caller` / `Request` / `Response`——`Caller` 统一消费端与 provider 端的调用抽象（`Reference` / `Provider` 各为其一端实现，对标 Dubbo 的 `Invoker`）；上表的过滤链正是套在 `Caller` 上的装饰器（消费端在集群选址之后、真实发包之前，provider 端在 dispatch 之后、反射调业务之前）。全框架的异步是一根贯穿调用时序七段的 `CompletableFuture` 线（这七段是按一次调用的时序切片，与上表的七层静态分层非一一对应：传输层按请求/响应方向算两段，provider 侧业务执行独立成层），见 [async-full-chain](async-full-chain.md)。
 
 ## 4. 两种协议、三处"对外咬合"
 
@@ -73,7 +74,7 @@ Jaws 名字里的 "Jaws（咬合）" 有纵横两义：纵向是 core 仿 Dubbo 
 
 | 想深入                                            | 去这篇                                                                     |
 |---------------------------------------------------|----------------------------------------------------------------------------|
-| 全链路异步（七层）                                | [async-full-chain.md](async-full-chain.md)                                 |
+| 全链路异步（调用时序七段）                        | [async-full-chain.md](async-full-chain.md)                                 |
 | gRPC 线格式与互通                                 | [wire-grpc-compat.md](wire-grpc-compat.md)                                 |
 | 编解码 / 协议头                                   | [codec-comparison.md](codec-comparison.md)                                 |
 | 内置注册中心 ↔ Nacos                              | [harbor-vs-nacos.md](harbor-vs-nacos.md)                                   |
