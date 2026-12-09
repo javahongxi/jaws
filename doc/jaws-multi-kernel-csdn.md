@@ -31,12 +31,12 @@ jaws-core 的定位是 **RPC 骨架的标杆**：用约 Dubbo 核心骨架 1/7 �
 
 ```
 org/hongxi/jaws/
-├── transport/      # 连接与字节收发（netty / http2 / http / adaptive 四种传输）
-├── protocol/       # 线级协议（jaws 二进制协议）+ 序列化 SPI
+├── transport/      # 连接与字节收发（netty / http2 / http / adaptive 四种传输）+ 编解码与序列化 SPI
+├── protocol/       # export/refer 端点装配（jaws / Injvm），绑定传输层 Server/Client
 ├── filter/         # 套在 Caller 上的调用拦截链（refer/export 时逐层包装）
 ├── cluster/        # directory + router 链 + 六种负载均衡 + 三种容错
-├── proxy/          # 把 Cluster 包成用户接口的代理装配（接口调用 → Request）
 ├── registry/       # ZooKeeper / Nacos / Harbor 三腿服务发现
+├── proxy/          # 把 Cluster 包成用户接口的代理装配（接口调用 → Request）
 └── config/         # ServiceConfig / ReferenceConfig 声明式编排
 ```
 
