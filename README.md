@@ -19,6 +19,8 @@ RPC 核心由 **jaws-core → jaws-wire** 两个模块构成；**jaws-harbor** �
 | 配套验证件 | `jaws-harbor` | 基于 wire 实现兼容 nacos-client 的轻量级注册中心与配置中心：临时实例走 Distro AP，持久实例与配置走自研 Raft CP；以真实 nacos-client 负载验证 wire 协议兼容性            |
 | 配套验证件 | `jaws-store`  | RocketMQ 风格存储引擎实践模块，以长轮询、高并发异步发送等 MQ 负载对 jaws 协议做高吞吐和全链路异步实战验证                                                               |
 
+关于四模块“一核三翼”的解读见项目根目录下的 jaws.jpg。
+
 ## 特性
 
 - **双协议支持** — 提供两种协议：以 Java 接口即契约的 jaws 协议，和以 IDL 为契约、对等 gRPC 的 wire 协议
