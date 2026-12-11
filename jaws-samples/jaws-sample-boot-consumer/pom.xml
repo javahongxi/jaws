@@ -6,7 +6,7 @@
     <parent>
         <groupId>org.hongxi</groupId>
         <artifactId>jaws-samples</artifactId>
-        <version>1.0.0</version>
+        <version>1.0.1-SNAPSHOT</version>
     </parent>
 
     <artifactId>jaws-sample-boot-consumer</artifactId>
