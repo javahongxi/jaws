@@ -3,6 +3,7 @@
 ![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)
 [![Java](https://img.shields.io/badge/Java-17+-orange.svg)](https://adoptium.net/zh-CN/temurin/releases)
 ![CI](https://github.com/javahongxi/jaws/actions/workflows/ci.yml/badge.svg)
+[![Maven Central](https://img.shields.io/maven-central/v/org.hongxi/jaws-core.svg?label=Maven%20Central)](https://central.sonatype.com/artifact/org.hongxi/jaws-core)
 
 > 取名自《大白鲨》(*Jaws*)——**J**ava **A**sync **W**ire **S**ervice：Java 生态、异步调用、线级协议、服务治理，四个词正是一个 RPC 框架的四层解剖。
 
@@ -139,7 +140,13 @@ public interface DemoService {
 
 **Maven 依赖：**
 
+Jaws 已发布到 Maven 中央仓库，groupId 为 `org.hongxi`，当前正式版 `1.0.0`，下文的 `${jaws.version}` 即指该版本。
+
 ```xml
+<properties>
+    <jaws.version>1.0.0</jaws.version>
+</properties>
+
 <dependency>
     <groupId>org.hongxi</groupId>
     <artifactId>jaws-spring-boot-starter</artifactId>
