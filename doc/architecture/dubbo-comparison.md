@@ -65,7 +65,7 @@ local 模式的拉取链路（源码核实于 `dubbo-registry-api`）：
 - **缓存与去重**：`MetaCacheManager` 为 LRU 默认 100 条 + 本地文件 `.metadata.<registry>`（启动加载、每 60 分钟落盘），put 时重算内容 revision 与 key 比对（内容寻址自校验）；去重粒度即 revision，同 revision 的 N 个实例只拉一次，同应用多接口订阅共享同一 listener
 - **失败兜底**：全部 revision 拉空则本次通知作废（不刷地址），每 10s 重试；部分失败先通知成功部分再挂重试任务
 
-对 Jaws 的启示：差距的本质不是"多一个元数据中心"，而是"naming 轻量指针 + config 内容寻址"的存储模型分层；Jaws 若引入应用级发现，Harbor 的 config 面（Raft 持久化）可天然承担元数据中心角色，但同样要面对 revision 清理问题。Jaws 已按 local 模式落地最小切片（`registerMode=instance` + provider 内存元数据 + config 映射，consumer 无开关自动路由），存储模型、拉取链路、逐项对照与边界清单详见[应用级服务发现](app-level-discovery.md)。
+对 Jaws 的启示：差距的本质不是"多一个元数据中心"，而是"naming 轻量指针 + config 内容寻址"的存储模型分层；Jaws 若引入应用级发现，Harbor 的 config 面（Raft 持久化）可天然承担元数据中心角色，但同样要面对 revision 清理问题。Jaws 已按 local 模式落地最小切片（`registerMode=instance` + provider 内存元数据 + config 映射，consumer 无开关自动路由），存储模型、拉取链路、逐项对照与边界清单详见[应用级服务发现](../registry/app-level-discovery.md)。
 
 ## 三、流量治理
 
@@ -94,7 +94,7 @@ Jaws 把 Sentinel 当**规则引擎**而不是**生态**来集成：只引 `sent
 - **规则下发**：一份 JSON 同时描述 flow / degrade / system / authority 四类，key 为 `jaws.sentinel.rules`（全局）与 `jaws.sentinel.rules.<接口名>`（服务级），每次变更把作用域并集整体重推，空串即清空；`clusterMode: true` 的规则会被忽略并 WARN（未引 sentinel-cluster）
 - **拒绝语义**：抛 `SERVICE_GOVERNANCE_REJECT`（40005），`FailoverCluster` 与 wire 传输层都识别它、不花重试；wire 侧映射为 `RESOURCE_EXHAUSTED`
 - **零规则零开销**：没有规则加载时直接旁路，Sentinel 引擎不被初始化
-- **指标**：`jaws.rpc.governance.rules`（各类型规则数 gauge）、`.refused`（按规则类型打 tag 的拒绝 counter）、`.circuit-open`（熔断状态 gauge，由引擎的状态变更回调驱动），见 [observability](observability.md)
+- **指标**：`jaws.rpc.governance.rules`（各类型规则数 gauge）、`.refused`（按规则类型打 tag 的拒绝 counter）、`.circuit-open`（熔断状态 gauge，由引擎的状态变更回调驱动），见 [observability](../governance/observability.md)
 
 **两处要留意**（上表的"持平"说的是机制对齐，不是覆盖面一致）：
 
@@ -129,7 +129,7 @@ Jaws 已实现标签路由能力：
 | **REST/HTTP**      | 注解驱动 REST 路由（Spring Web + JAX-RS 双注解兼容）                   | 原生 rest 协议（JAX-RS）/ Triple REST（Spring MVC + JAX-RS） | **基本持平**    |
 | **Injvm**          | 支持                                                                   | 支持                                                         | **持平**        |
 | **多协议同时暴露** | 支持同一端口自适应 jaws / HTTP/2 / HTTP/1.1 / TLS（ALPN）四种协议（AdaptiveServer） | 支持同一端口多协议自动路由（Port Unification Server）        | **持平**        |
-| **MCP 桥接**       | 支持（内置 core，接口方法自动注册为工具，Stateless Streamable HTTP，详见 [MCP 支持](mcp.md)） | 支持（Dubbo MCP Server）                                     | **基本持平**  |
+| **MCP 桥接**       | 支持（内置 core，接口方法自动注册为工具，Stateless Streamable HTTP，详见 [MCP 支持](../governance/mcp.md)） | 支持（Dubbo MCP Server）                                     | **基本持平**  |
 
 ### REST 协议架构差异
 
@@ -181,7 +181,7 @@ Dubbo 3.3 将 REST 重新定位为 Triple 协议之上的访问层（Triple REST
 
 1. **序列化协议丰富度** — Jaws 3 种（fastjson2/hessian2/protostuff），Dubbo 10+ 种（含 protobuf、kryo 等更多高性能选项）
 2. **流量治理运维面** — 限流/熔断/降级机制与按调用方维度均已对齐（`jaws-extensions` 内置 Sentinel 四规则 + 治理指标 + origin 走请求自带的 application 身份），但缺可视化规则编辑与实时监控的控制台、缺集群流控（token server）与热点参数限流（见第三节）
-3. **应用级服务发现** — 已落地 local 元数据模式最小切片，但缺 remote 元数据中心、双注册迁移、mapping CAS/热更新与文件缓存，大规模场景下与 Dubbo 完整双模型仍有差距（详见[应用级服务发现](app-level-discovery.md)）
+3. **应用级服务发现** — 已落地 local 元数据模式最小切片，但缺 remote 元数据中心、双注册迁移、mapping CAS/热更新与文件缓存，大规模场景下与 Dubbo 完整双模型仍有差距（详见[应用级服务发现](../registry/app-level-discovery.md)）
 4. **生态与运维工具** — 缺少 Admin 控制台、缺少 IDL 代码生成、SPI 扩展点数量有限
 5. **单向调用** — 协议 header 中无 ONEWAY 标志位，不支持纯单向调用（Dubbo 支持）
 

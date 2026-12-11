@@ -36,7 +36,7 @@ import java.util.stream.Collectors;
  * ({@link #pushToConnection}).  Nacos splits the same responsibilities across a
  * transport module ({@code core/remote/ConnectionManager}) and
  * {@code ConnectionBasedClientManager}; harbor keeps them here precisely because
- * the two maps share one key space — see {@code doc/harbor-vs-nacos.md} §3.9.
+ * the two maps share one key space — see {@code doc/registry/harbor-vs-nacos.md} §3.9.
  *
  * @author shenhongxi
  */

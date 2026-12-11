@@ -29,7 +29,7 @@ import org.hongxi.jaws.sample.app.provider.service.OrderServiceImpl;
  * </pre>
  *
  * <p>Make sure Nacos is running at 127.0.0.1:8848 before starting, then run
- * this provider and {@code AppConsumer}. See doc/app-level-discovery.md.</p>
+ * this provider and {@code AppConsumer}. See doc/registry/app-level-discovery.md.</p>
  */
 public class AppProvider {
 

@@ -30,7 +30,7 @@ import org.hongxi.jaws.sample.app3.provider.service.OrderServiceImpl;
  * </pre>
  *
  * <p>Make sure ZooKeeper is running at 127.0.0.1:2181 before starting, then run
- * this provider and {@code App3Consumer}. See doc/app-level-discovery.md.</p>
+ * this provider and {@code App3Consumer}. See doc/registry/app-level-discovery.md.</p>
  */
 public class App3Provider {
 

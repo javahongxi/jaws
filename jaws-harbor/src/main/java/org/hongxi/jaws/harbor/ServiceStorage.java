@@ -35,7 +35,7 @@ import java.util.function.Consumer;
  *       index covers clients this node holds <em>and</em> replicas replicated from
  *       peers (any node must be able to answer a routing query), while the subscriber
  *       index holds only connections terminating here — see
- *       {@code doc/harbor-vs-nacos.md} §2.5.</li>
+ *       {@code doc/registry/harbor-vs-nacos.md} §2.5.</li>
  * </ul>
  * Reading service instances aggregates from ClientSession publishers via the
  * publisher index — matching Nacos's {@code ServiceStorage.getAllInstancesFromIndex()}.
@@ -58,7 +58,7 @@ public class ServiceStorage {
     /**
      * Subscriber reverse index: service → Set&lt;connectionId&gt;. Shard-local by
      * construction: only connections this node holds are ever added (see
-     * {@code doc/harbor-vs-nacos.md} §2.5).
+     * {@code doc/registry/harbor-vs-nacos.md} §2.5).
      */
     private final Map<ServiceKey, Set<String>> subscriberIndexes = new ConcurrentHashMap<>();
 
@@ -632,7 +632,7 @@ public class ServiceStorage {
      * Read-only view of the connections currently subscribed to a service. The push
      * engine re-reads this at fire time so it always targets the live subscriber set,
      * not a stale one — and only ever this node's connections (shard-local, see
-     * {@code doc/harbor-vs-nacos.md} §2.5).
+     * {@code doc/registry/harbor-vs-nacos.md} §2.5).
      */
     public Set<String> getSubscriberConnections(ServiceKey serviceKey) {
         Set<String> subscribers = subscriberIndexes.get(serviceKey);

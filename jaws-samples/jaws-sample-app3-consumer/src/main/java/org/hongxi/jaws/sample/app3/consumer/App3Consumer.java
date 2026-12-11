@@ -36,7 +36,7 @@ import java.util.Map;
  * </pre>
  *
  * <p>Make sure ZooKeeper is running at 127.0.0.1:2181 and start App3Provider
- * first. See doc/app-level-discovery.md.</p>
+ * first. See doc/registry/app-level-discovery.md.</p>
  */
 public class App3Consumer {
 

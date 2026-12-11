@@ -60,7 +60,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * jaws-harbor using the standard {@code nacos-client} SDK.
  * <p>
  * Multi-node replication of service naming data runs over the Distro AP protocol
- * (see {@code doc/harbor-vs-nacos.md}). Unlike Nacos, which puts the naming face
+ * (see {@code doc/registry/harbor-vs-nacos.md}). Unlike Nacos, which puts the naming face
  * and the cluster face on two servers and two ports, this one answers both on a
  * single port — so the request type is all that tells them apart, and the Distro
  * handlers guard their own entrance instead: a cluster call is served only when

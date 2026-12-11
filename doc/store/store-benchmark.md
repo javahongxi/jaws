@@ -1,6 +1,6 @@
 # jaws-store 内核极限吞吐压测
 
-`store-benchmark.md` 是 jaws-store 吞吐口径的事实源，分两段：§1–§8 绕过 RPC、单 JVM 直驱 `MessageStore` 测引擎本身的天花板（写侧全局锁 + mmap + page cache + 过期回收，链路上没有任何网络与序列化，工具 [StoreBenchmark](../jaws-samples/jaws-sample-store/src/main/java/org/hongxi/jaws/sample/store/StoreBenchmark.java)，`run-sample.sh bench-store`）；§9–§13 走真实的 `StoreProducer → StoreBroker → StoreConsumer` RPC 链路测端到端吞吐（工具 [StorePipelineBenchmark](../jaws-samples/jaws-sample-store/src/main/java/org/hongxi/jaws/sample/store/StorePipelineBenchmark.java)，`run-sample.sh bench-store-rpc`）。与 [benchmark.md](benchmark.md)（通用 RPC 端到端 QPS，约 14 万）和 [store.md §10](store.md)（demo 级 31.9k msg/s，含 RPC 往返）互补；机制细节回链 store.md 对应章节。
+`store-benchmark.md` 是 jaws-store 吞吐口径的事实源，分两段：§1–§8 绕过 RPC、单 JVM 直驱 `MessageStore` 测引擎本身的天花板（写侧全局锁 + mmap + page cache + 过期回收，链路上没有任何网络与序列化，工具 [StoreBenchmark](../../jaws-samples/jaws-sample-store/src/main/java/org/hongxi/jaws/sample/store/StoreBenchmark.java)，`run-sample.sh bench-store`）；§9–§13 走真实的 `StoreProducer → StoreBroker → StoreConsumer` RPC 链路测端到端吞吐（工具 [StorePipelineBenchmark](../../jaws-samples/jaws-sample-store/src/main/java/org/hongxi/jaws/sample/store/StorePipelineBenchmark.java)，`run-sample.sh bench-store-rpc`）。与 [benchmark.md](../performance/benchmark.md)（通用 RPC 端到端 QPS，约 14 万）和 [store.md §10](store.md)（demo 级 31.9k msg/s，含 RPC 往返）互补；机制细节回链 store.md 对应章节。
 
 **先给结论**：本文先后量出四个速率，分属四种口径，不能混用——
 
@@ -11,7 +11,7 @@
 | 单 producer 进程极限             | **≈157k/s**                                 | §13（无 consumer）       | 客户端 1 调用线程 + 1 写 EventLoop 吃满 1 核，broker 未饱和 |
 | broker 纯写墙                    | **≈170k/s**（2 进程吃满）                   | §13（无 consumer）       | 单服务台串行点，加进程只切队不抬顶                          |
 
-三个要点：① **内核 2.6~2.8M 与 RPC 层的 ~21× 差距即 RPC 税**（序列化 + 派发 + 网络往返），量级对齐 [benchmark.md](benchmark.md) 的 ~14 万 QPS。② **~120–130k 是含消费闭环读数**——consumer 同机抢 CPU、且它的 pull/commit/query 与写侧抢同一份额度；摘掉 consumer 后同一 broker 的纯写墙到 **~170k**（高约 30%）。③ `producers` 是**生产者线程/引用数而非连接数**——jaws 客户端按 host:port 共享连接（见 [store.md §7](store.md)），同进程内始终一条 TCP 连接 + 一个写 EventLoop，且**速率不得按线程数均摊**（§13 实测单线程即 157k/s）。下面 §1–§8 讲引擎口径，§9–§13 讲 RPC 口径，每节先给结论再摆数据。
+三个要点：① **内核 2.6~2.8M 与 RPC 层的 ~21× 差距即 RPC 税**（序列化 + 派发 + 网络往返），量级对齐 [benchmark.md](../performance/benchmark.md) 的 ~14 万 QPS。② **~120–130k 是含消费闭环读数**——consumer 同机抢 CPU、且它的 pull/commit/query 与写侧抢同一份额度；摘掉 consumer 后同一 broker 的纯写墙到 **~170k**（高约 30%）。③ `producers` 是**生产者线程/引用数而非连接数**——jaws 客户端按 host:port 共享连接（见 [store.md §7](store.md)），同进程内始终一条 TCP 连接 + 一个写 EventLoop，且**速率不得按线程数均摊**（§13 实测单线程即 157k/s）。下面 §1–§8 讲引擎口径，§9–§13 讲 RPC 口径，每节先给结论再摆数据。
 
 ## 1. 环境与负载形状
 
@@ -52,7 +52,7 @@
 | run C | 16 生产者 / 8 泵，`STEPS=0`     | **2,772,411/s** | 2,767,348/s | 0    | 1054.0ms | 360    | 30 文件 / 32.21GB |
 | run D | 32 生产者 / 8 泵，阶梯 + 自由跑 | **2,644,882/s** | 2,641,799/s | 0    | 1072.9ms | 480    | 32 文件 / 34.36GB |
 
-**极限 ≈ 2.6~2.8M msg/s，四轮均值 2.71M（极差 6.6%）；按每条 205B 折算 commitlog ≈ 501MB/s、含 CQ 索引 ≈ 555MB/s**。run A 的自由跑档比 B/C 低约 6%，落在跨窗口波动内，按 [benchmark.md](benchmark.md) 纪律（多轮报均值极差，单点差值不作结论）不归因。
+**极限 ≈ 2.6~2.8M msg/s，四轮均值 2.71M（极差 6.6%）；按每条 205B 折算 commitlog ≈ 501MB/s、含 CQ 索引 ≈ 555MB/s**。run A 的自由跑档比 B/C 低约 6%，落在跨窗口波动内，按 [benchmark.md](../performance/benchmark.md) 纪律（多轮报均值极差，单点差值不作结论）不归因。
 
 逐档读数（限档每档 30s、自由跑 60s；四轮 `lost` 全档为 0）：
 
@@ -78,7 +78,7 @@
 
 ## 5. 尾延迟：限档毫秒级，天花板仍留秒级毛刺
 
-commitlog 的 1G 文件由 [AllocateMappedFileService](../jaws-store/src/main/java/org/hongxi/jaws/store/AllocateMappedFileService.java) 在写锁外提前建好并 warmUp（逐页触写 + `force(false)`），滚动时 `getLastMappedFile`/`rollNextFile` 走 `createOrAdopt` 直接摘用后继（机制见 [store.md §3.3](store.md)）。四轮的延迟形状：
+commitlog 的 1G 文件由 [AllocateMappedFileService](../../jaws-store/src/main/java/org/hongxi/jaws/store/AllocateMappedFileService.java) 在写锁外提前建好并 warmUp（逐页触写 + `force(false)`），滚动时 `getLastMappedFile`/`rollNextFile` 走 `createOrAdopt` 直接摘用后继（机制见 [store.md §3.3](store.md)）。四轮的延迟形状：
 
 | 档位   | max put（P=16 / P=32） | stalls（>10ms） | 拒写 |
 |--------|------------------------|-----------------|------|
@@ -121,7 +121,7 @@ STEPS=0 ./run-sample.sh bench-store         # 仅自由跑，专看天花板 max
 harness 自身的限制，读数时须知的三件事：
 
 - **parkNanos 发牌天花板 ≈ 540~600k/s**：限档阶梯到这一带出现 `PACER_SHORTFALL` 是压测端定时器精度问题，高档容量数据一律取自自由跑段，不代表引擎在 540k 退化；
-- **泵线程延迟拉取**：消费读的是本地内存位点 + 短轮询，无网络，消费能力读数偏乐观——这是引擎口径压测的题中之义，端到端消费口径见 [benchmark.md](benchmark.md)；
+- **泵线程延迟拉取**：消费读的是本地内存位点 + 短轮询，无网络，消费能力读数偏乐观——这是引擎口径压测的题中之义，端到端消费口径见 [benchmark.md](../performance/benchmark.md)；
 - **跨轮 ±10% 波动不归因**：四轮自由跑极差 6.6%（2.62M~2.80M）；run A 的自由跑档跟在四档限档之后、比 B/C 两轮低约 6%，未做受控实验，不归因。
 
 复跑：默认阶梯 50k~400k + 自由跑（同口径可调 `STEPS`）：
@@ -132,11 +132,11 @@ harness 自身的限制，读数时须知的三件事：
 STEPS=200000,400000,0 MSG_SIZE=256 PRODUCERS=16 ./run-sample.sh bench-store
 ```
 
-参数全集见 [StoreBenchmark](../jaws-samples/jaws-sample-store/src/main/java/org/hongxi/jaws/sample/store/StoreBenchmark.java) 类头与 `run-sample.sh` usage。数据目录 `STORE_PATH`（默认 `/tmp/jaws-store-bench`）开局自动清空，跑完手工删除。
+参数全集见 [StoreBenchmark](../../jaws-samples/jaws-sample-store/src/main/java/org/hongxi/jaws/sample/store/StoreBenchmark.java) 类头与 `run-sample.sh` usage。数据目录 `STORE_PATH`（默认 `/tmp/jaws-store-bench`）开局自动清空，跑完手工删除。
 
 ## 9. RPC 闭环压测（StorePipelineBenchmark）：极限生产下消费跟不跟得上
 
-本节口径与前 8 节**不同**：前文绕过 RPC 直驱内核测引擎天花板，这里走真实的 `StoreProducer → StoreBroker → StoreConsumer` RPC 链路（工具 [StorePipelineBenchmark](../jaws-samples/jaws-sample-store/src/main/java/org/hongxi/jaws/sample/store/StorePipelineBenchmark.java)，`run-sample.sh bench-store-rpc`），回答的是另一个问题——**极限生产下，单个 StoreConsumer 消费端能否跟平**。它与 [benchmark.md](benchmark.md)（RPC 端到端 QPS ~14 万）互补：benchmark.md 测小消息 RPC 往返，本节测存储链路在写读并发下的端到端吞吐与积压行为。
+本节口径与前 8 节**不同**：前文绕过 RPC 直驱内核测引擎天花板，这里走真实的 `StoreProducer → StoreBroker → StoreConsumer` RPC 链路（工具 [StorePipelineBenchmark](../../jaws-samples/jaws-sample-store/src/main/java/org/hongxi/jaws/sample/store/StorePipelineBenchmark.java)，`run-sample.sh bench-store-rpc`），回答的是另一个问题——**极限生产下，单个 StoreConsumer 消费端能否跟平**。它与 [benchmark.md](../performance/benchmark.md)（RPC 端到端 QPS ~14 万）互补：benchmark.md 测小消息 RPC 往返，本节测存储链路在写读并发下的端到端吞吐与积压行为。
 
 **分进程 + 单消费者有序排他模型**。三进程同机（broker → consumer 先 attach → producer），各自独立 JVM，规避同进程 CPU/GC 争抢压低读数。消费侧是**单个 StoreConsumer**，跑在**有序模式（`setOrderly(true)`，StorePipelineBenchmark 默认 `-Dorderly=true`）**——只有该模式下队列租约才生效：一队列只允许一个持有者，排他键是 `group@topic@queueId`（尺度在队列而不在组）；同组第二实例之所以被拒，是因为这台消费者已持有了全部 8 条队列——`claim` 就被 broker 回绝，即便挤进去也会被 pull/commit 围栏（`exclusive=true`）。故并行度只来自队列数，一个消费者订阅全部 8 队列，跑 8 个泵（pumps=queues），全部复用**一条 broker 连接**。（若改用 `-Dorderly=false` 并发模式，则不认领租约、无此围栏，同组第二实例会与服务中的那台重叠读同队列，收敛期 at-least-once；本压测取有序默认是为了读数确定。）这里的"8 个泵"是单个 `StoreConsumer` 的 **1 条 `pumpExecutor` 线程上的 8 条逻辑拉取循环**（即 8 个并发在途 `pullAsync`），并非 8 个线程——`pump()` 每步都非阻塞地发出 `pullAsync` 即返回，靠回调重Arm，故单线程足以驱动 8 队列（区别于 §1–§8 引擎口径里每队列一条真线程的阻塞式 `pumpLoop`）。分进程下 backlog 由 broker 位点测：`sum(maxOffset) − sum(committed offset)`。阶梯 50k→800k→自由跑，每档 30s，判定沿用 §2 的开环口径（`OFFER_OK`/`SEND_FAILED`）叠加消费 verdict。
 
@@ -188,8 +188,8 @@ Consumer 监控（全程）：**cons≈prod，backlog 峰值仅 917 条且立即
 **结论**：
 
 1. **写侧零失败**：2 生产者不再打满 broker 线程池，§9 的 40002/SEND_FAILED 确系「16 生产者 + 消费者」共用线程池饱和所致，非链路本身。
-2. **瓶颈换人**：2 个生产者线程（2 个 `StoreProducer` 引用）的发牌上限 ~128k/s（step2–5 `PACER_SHORTFALL`），阶梯 200k+ 根本喂不满——**这次是生产侧触顶，不是消费侧**。单位口径见开头速览表与 §11：`producers` 是线程/引用数而非连接数（这 2 个生产者按 host:port 复用**同一条** broker 连接，`JawsCodec.encode` 在调用线程执行，见 [NettyClient](../jaws-core/src/main/java/org/hongxi/jaws/transport/netty/NettyClient.java)），且速率不能按线程均摊（§13 单线程即 156,825/s，加线程反降），所以这个 ~128k/s 是共用一条连接、阻塞在 inflight 窗口下的**聚合**读数，既非每连接上限、也非每线程份额。
-3. **单连接消费上限 > 系统写侧吞吐**：消费端把整段 ~128k/s 全跟平、backlog≈0，说明单消费者（单连接、8 泵）的处理能力至少 ≥ ~130k/s，高于本轮可达产量（§13 的同机对照轮里，它还把 ~155k/s 的位点速率跟平了）。两轮合观：`producers=16` 自由跑 accepted ~125,622/s、`producers=2` 自由跑 offered/accepted ~127,968/s——**2 个生产者线程 ≈ 16 个线程的聚合产出**。由于两轮 producer 进程各自都只有**一条** broker 连接（连接按 host:port 共享，加 `producers` 不加连接），这个持平**不是**「多连接聚合也上不去」的证据，而是「**单条 jaws 连接 + 单 broker RPC 写路径** ≈125–130k/s 即天花板」的证据（序列化 + 分发 + ASYNC_FLUSH 流水），与 §1–§8 内核直驱 ~2.7M/s 的 ~21× 差距即这笔 RPC 税（量级对齐 [benchmark.md](benchmark.md) 的 ~14 万 QPS）；该 125–130k 为含消费闭环口径，写墙见开头速览表与 §13。
+2. **瓶颈换人**：2 个生产者线程（2 个 `StoreProducer` 引用）的发牌上限 ~128k/s（step2–5 `PACER_SHORTFALL`），阶梯 200k+ 根本喂不满——**这次是生产侧触顶，不是消费侧**。单位口径见开头速览表与 §11：`producers` 是线程/引用数而非连接数（这 2 个生产者按 host:port 复用**同一条** broker 连接，`JawsCodec.encode` 在调用线程执行，见 [NettyClient](../../jaws-core/src/main/java/org/hongxi/jaws/transport/netty/NettyClient.java)），且速率不能按线程均摊（§13 单线程即 156,825/s，加线程反降），所以这个 ~128k/s 是共用一条连接、阻塞在 inflight 窗口下的**聚合**读数，既非每连接上限、也非每线程份额。
+3. **单连接消费上限 > 系统写侧吞吐**：消费端把整段 ~128k/s 全跟平、backlog≈0，说明单消费者（单连接、8 泵）的处理能力至少 ≥ ~130k/s，高于本轮可达产量（§13 的同机对照轮里，它还把 ~155k/s 的位点速率跟平了）。两轮合观：`producers=16` 自由跑 accepted ~125,622/s、`producers=2` 自由跑 offered/accepted ~127,968/s——**2 个生产者线程 ≈ 16 个线程的聚合产出**。由于两轮 producer 进程各自都只有**一条** broker 连接（连接按 host:port 共享，加 `producers` 不加连接），这个持平**不是**「多连接聚合也上不去」的证据，而是「**单条 jaws 连接 + 单 broker RPC 写路径** ≈125–130k/s 即天花板」的证据（序列化 + 分发 + ASYNC_FLUSH 流水），与 §1–§8 内核直驱 ~2.7M/s 的 ~21× 差距即这笔 RPC 税（量级对齐 [benchmark.md](../performance/benchmark.md) 的 ~14 万 QPS）；该 125–130k 为含消费闭环口径，写墙见开头速览表与 §13。
 4. **诚实标注**：本轮仍未从上方夹到消费拐点——因为写侧/生产侧先在 ~128k/s 触顶，单消费者始终有余量。结论是「**单连接消费能力高于整个 RPC 写链路能交付的速率，消费不是短板**」；要真正测出消费上限，需比单 broker 写入更快的生产源（多 master 分片，见 [store.md §7.1](store.md)），超出本验证件单实例口径。同一原因也挡住了连接维度的读数：想压出多连接 / 多写 EventLoop 的横向差异，只能多起几个 `ROLE=producer` 进程（每进程一条连接），调 `PRODUCERS` 无效——这个开关后来做成了 `PRODUCER_PROCS`（见 `run-sample.sh` usage），按连接维度的实测见 §13。
 
 复跑：
@@ -222,7 +222,7 @@ ROLE=producer PRODUCERS=2 STORE_PATH=/tmp/jaws-bench-rpc PORT=10911 ./run-sample
 **结论**：
 
 1. **连接共享被日志钉住**：producer 进程里 `create shared client` 只出现 1 次、`reuse shared client` 出现 2 次（引用计数递增到 3）——3 个 `StoreProducer` 引用、**1 条** TCP 连接、一个写 EventLoop（`jaws-netty-client-1-1`）。§10 的单位修正是实证而非推断。
-2. **40002 的开关是在途数而不是线程数**：[EagerThreadPoolExecutor](../jaws-core/src/main/java/org/hongxi/jaws/common/threadpool/EagerThreadPoolExecutor.java) 的准入公式 `maxSubmittedTasks = maximumPoolSize + queueCapacity`（这里的 `queueCapacity` 不是队长，jaws 的工作队列本身无界，它只作为准入余量参与加法，口径见 §12），本验证件的 broker 配 `maxWorkerThreads=200`（默认）+ `workerQueueSize=1000` → 准入线 **1200**，拐点 = 准入线 ÷ 每引用 inflight = 1200 / 512 = **2.34 个引用**，即 **3 就开始拒**（消费者那 8 个挂起的 long-poll 泵也占同一准入额度，但相对 512×producers 可忽略）。该拐点跟配置走、不是常量：`workerQueueSize` 已按 §12 的 A/B 调到 1800（线 2000、拐点 3.9 个引用），本节的 2.34 只对 1000 那一版成立。§9 方法学注记里「把 `producers` 压到 2–4」的口径按本轮实测应收紧为 **≤2**（那节原文未改，以此处为准）。
+2. **40002 的开关是在途数而不是线程数**：[EagerThreadPoolExecutor](../../jaws-core/src/main/java/org/hongxi/jaws/common/threadpool/EagerThreadPoolExecutor.java) 的准入公式 `maxSubmittedTasks = maximumPoolSize + queueCapacity`（这里的 `queueCapacity` 不是队长，jaws 的工作队列本身无界，它只作为准入余量参与加法，口径见 §12），本验证件的 broker 配 `maxWorkerThreads=200`（默认）+ `workerQueueSize=1000` → 准入线 **1200**，拐点 = 准入线 ÷ 每引用 inflight = 1200 / 512 = **2.34 个引用**，即 **3 就开始拒**（消费者那 8 个挂起的 long-poll 泵也占同一准入额度，但相对 512×producers 可忽略）。该拐点跟配置走、不是常量：`workerQueueSize` 已按 §12 的 A/B 调到 1800（线 2000、拐点 3.9 个引用），本节的 2.34 只对 1000 那一版成立。§9 方法学注记里「把 `producers` 压到 2–4」的口径按本轮实测应收紧为 **≤2**（那节原文未改，以此处为准）。
 3. **聚合写天花板仍是平的**：自由跑 accepted `producers=2 → 127,970/s`、`3 → 121,461/s`、`16 → 125,622/s`，~120–130k/s 与生产者线程数无关（同一条连接、同一个 broker 派发池；含消费闭环口径，见开头速览表）。本轮反而比 2 线程低约 6k/s：被拒请求白跑一次往返，并两次触发框架熔断（`AbstractClient` 报 `NettyClient marked unavailable due to consecutive errors`），拒答开销吃掉了好请求的份额。
 4. **发牌能力确实随线程数上升**：offered 2 线程 ~128k/s、3 线程 ~144k/s。真正的常量在 broker 侧（准入线 + 单连接 RPC 流水），生产者线程只决定你把多少请求堆到那道线前面——因此速率既不能按线程均摊、也不代表每连接上限（§13 实测单线程即 157k/s）。
 5. **消费侧仍没夹到拐点**：cons 全程贴平 prod、backlog 峰值 4,988 且立即排空、零拒答，与 §10 同结论——瓶颈在生产侧与 broker，不在消费连接。
@@ -260,7 +260,7 @@ ROLE=producer PRODUCERS=3 STEPS=0 STORE_PATH=/tmp/jaws-bench-rpc-p3 PORT=10911 .
 2. **拐点按公式搬家，不是这个数字有魔法**：10200 / 512 = 19.9 个引用，实测 16 引用（8,192 在途）干净、24 引用（12,288）复发拒答——与 §11 的判定式对上了。放宽只是把线右移，线的性质（`Σ 在途` 而非容量）一点没变。
 3. **深度按 Little 定律 1:1 换成延迟**：10200 线下 P=16 的 8,192 在途 ÷ 120.5k/s = 68ms，实测 send avg **67.8ms**——原先吃 40002 的位置被一次隐性排队顶替。客户端看不见失败，只看见延迟；这正是排队式限流与拒答式限流的唯一实质差别。
 4. **但 1200 确实偏紧（该记一笔）**：P=3 那 137 万次拒答是纯浪费——白跑一次往返、还两次触发框架熔断，而系统本身服务得了（放宽后 accepted 与 avg 都不变、failed 归零、消费 backlog 降 5 倍、broker 日志干净）。§11 结论 3 里「3 线程反而比 2 线程慢 6k/s」的差额，就是这笔拒答开销在吃掉好请求的份额。
-5. **落地取值：`workerQueueSize=1800`（准入线 2000 ≈ 4 个引用的 inflight 之和）——已复跑自检**：同形状跑 P=3，offered 120,744/s、accepted 120,719/s、**failed=0**、send avg 11.96ms，verdict 从 §11 的 `SEND_FAILED` 转 **`OFFER_OK`**，broker 侧零 EXHAUSTED；消费侧 161 样 `maxProd 132,482 ≈ maxCons 132,524`、maxBacklog 1,771，正夹在 1200 线的 4,988 与 10200 线的 1,020 之间。证实 §11 判定式预测的触线点 2000 / 512 = **3.9 个引用**：3 个引用（1,536 在途）不再触线，而 accepted 依旧没变（120.7k vs 121.5k/122.3k）——**变的只是失败形状**。噪声仅退出那一秒的 1 条 `marked unavailable` 与 1,128 条 `no responseFuture found`，均在 `JawsReference destroy` 之后、60s 窗口之外，是关连接时序而非过载（对比 1200 线那轮跑到 48s 就真触发过框架熔断）。不照抄 10000 的理由（缺分池与快速失败时，把额度放到万级只会让写突发饿死同池的 pull/query）与队头清理的最小落地形状均见 [store.md §8.1](store.md)；选型理由亦写进 [StoreBroker](../jaws-store/src/main/java/org/hongxi/jaws/store/StoreBroker.java) 构造注释。
+5. **落地取值：`workerQueueSize=1800`（准入线 2000 ≈ 4 个引用的 inflight 之和）——已复跑自检**：同形状跑 P=3，offered 120,744/s、accepted 120,719/s、**failed=0**、send avg 11.96ms，verdict 从 §11 的 `SEND_FAILED` 转 **`OFFER_OK`**，broker 侧零 EXHAUSTED；消费侧 161 样 `maxProd 132,482 ≈ maxCons 132,524`、maxBacklog 1,771，正夹在 1200 线的 4,988 与 10200 线的 1,020 之间。证实 §11 判定式预测的触线点 2000 / 512 = **3.9 个引用**：3 个引用（1,536 在途）不再触线，而 accepted 依旧没变（120.7k vs 121.5k/122.3k）——**变的只是失败形状**。噪声仅退出那一秒的 1 条 `marked unavailable` 与 1,128 条 `no responseFuture found`，均在 `JawsReference destroy` 之后、60s 窗口之外，是关连接时序而非过载（对比 1200 线那轮跑到 48s 就真触发过框架熔断）。不照抄 10000 的理由（缺分池与快速失败时，把额度放到万级只会让写突发饿死同池的 pull/query）与队头清理的最小落地形状均见 [store.md §8.1](store.md)；选型理由亦写进 [StoreBroker](../../jaws-store/src/main/java/org/hongxi/jaws/store/StoreBroker.java) 构造注释。
 
 若要复现上表的后四行，改 `StoreBroker` 的 `setWorkerQueueSize` 后只需重编 jaws-store（classpath 直接用 `target/classes`）；现默认值下的自检轮就是最后一条命令取 `PRODUCERS=3`：
 
@@ -305,7 +305,7 @@ ROLE=producer PRODUCERS=3 STEPS=0 STORE_PATH=/tmp/jaws-bench-rpc-gate PORT=10911
 5. **每消息 broker CPU ≈23µs 且跨配置一致**（3.6 核 ÷ 156.8k/s ≈ 23µs、3.7 核 ÷ 170.4k/s ≈ 22µs），指向同一个串行点而非「喂得不够」。现象之一：整段 `sys 54–64%` 稳定高于 `user 36–46%`，方向像锁与线程交接而不是 memcpy（内核直驱 ~2.7M/s 摆在那儿，§4）。本轮没做 JFR，只记现象不下结论。
 6. **两个口径重申**（§10/§11/§12 已按此写定）：其一，速率不能按生产者线程数均摊——单线程就有 157k/s，一个线程已贴住整条链路的墙；其二，§9–§12 的 ~120–130k/s 是**含消费的 RPC 闭环**读数，不是 broker 写墙——同一 broker 摘掉 consumer 到 ~170k/s（高约 30%）。引用这个数字时必须带口径。
 
-**诚实标注**：本轮没有 consumer，因此**缺 broker 位点的交叉验证**，170k 只取 producer 侧 accepted；已知带 consumer 的轮次里 client accepted 比 broker 位点速率低 7–10%，若按位点口径 broker 侧读数可能还要高些，本轮未测、不外推。每档只跑一轮 60s（按 [benchmark.md](benchmark.md) 纪律，跨窗口差值一律不归因）。4 进程档整机已到 0% idle（IDE 同机在跑），所以「更多核能否越过 170k」这台机器答不了——但 2 进程档尚有约 5% idle 时已摸到同一数值，故平台期不是客户端缺 CPU 造成的。CPU 读数取窗口中段、来自 `ps` 的衰减均值，仅作量级。
+**诚实标注**：本轮没有 consumer，因此**缺 broker 位点的交叉验证**，170k 只取 producer 侧 accepted；已知带 consumer 的轮次里 client accepted 比 broker 位点速率低 7–10%，若按位点口径 broker 侧读数可能还要高些，本轮未测、不外推。每档只跑一轮 60s（按 [benchmark.md](../performance/benchmark.md) 纪律，跨窗口差值一律不归因）。4 进程档整机已到 0% idle（IDE 同机在跑），所以「更多核能否越过 170k」这台机器答不了——但 2 进程档尚有约 5% idle 时已摸到同一数值，故平台期不是客户端缺 CPU 造成的。CPU 读数取窗口中段、来自 `ps` 的衰减均值，仅作量级。
 
 复跑（两终端即可，**不要起 consumer**；注意先算 Σ 在途）：
 

@@ -1,6 +1,6 @@
 # Kafka 官方客户端吞吐压测
 
-`kafka-benchmark.md` 是用**官方 kafka-clients 4.4.0**（`jaws-sample-kafka` 模块）打本地 Kafka 的吞吐口径事实源。与 [benchmark.md](benchmark.md)（jaws 自研 RPC 端到端 QPS ~14 万）和 [store-benchmark.md](store-benchmark.md)（jaws-store 内核 ~2.7M msg/s）并列——本文测的是"官方客户端 + 官方 broker"这条参照线，工具 [KafkaBenchmark](../jaws-samples/jaws-sample-kafka/src/main/java/org/hongxi/jaws/sample/kafka/KafkaBenchmark.java)，一键入口 `run-sample.sh bench-kafka`。
+`kafka-benchmark.md` 是用**官方 kafka-clients 4.4.0**（`jaws-sample-kafka` 模块）打本地 Kafka 的吞吐口径事实源。与 [benchmark.md](benchmark.md)（jaws 自研 RPC 端到端 QPS ~14 万）和 [store-benchmark.md](../store/store-benchmark.md)（jaws-store 内核 ~2.7M msg/s）并列——本文测的是"官方客户端 + 官方 broker"这条参照线，工具 [KafkaBenchmark](../../jaws-samples/jaws-sample-kafka/src/main/java/org/hongxi/jaws/sample/kafka/KafkaBenchmark.java)，一键入口 `run-sample.sh bench-kafka`。
 
 **先给结论**（默认参数共 4 轮，均值为前 3 轮；口径与偏差见 §5）：
 
@@ -17,7 +17,7 @@
 
 ## 1. 集群：kafka.sh 三节点 KRaft
 
-本地集群由根目录的 [kafka.sh](../kafka.sh) 管理（三节点 combined `broker,controller`，controller quorum = node 1/2/3）：
+本地集群由根目录的 [kafka.sh](../../kafka.sh) 管理（三节点 combined `broker,controller`，controller quorum = node 1/2/3）：
 
 | 节点 | PLAINTEXT（客户端） | CONTROLLER | log.dirs |
 |------|--------------------|------------|----------|
@@ -61,7 +61,7 @@ REPLICATION=3 ACKS=all PARTITIONS=9 ./run-sample.sh bench-kafka
 BOOTSTRAP=localhost:9094 TOPIC=my-bench ./run-sample.sh bench-kafka
 ```
 
-环境变量旋钮（与 [README](../README.md) 命令段一致）：`BOOTSTRAP / TOPIC / PARTITIONS / REPLICATION / PRODUCERS / CONSUMERS / DURATION / MSG_SIZE / ACKS / COMPRESSION`。另有 `kafka` / `kafka-producer` / `kafka-consumer` 三个轻量演示命令（非压测）。
+环境变量旋钮（与 [README](../../README.md) 命令段一致）：`BOOTSTRAP / TOPIC / PARTITIONS / REPLICATION / PRODUCERS / CONSUMERS / DURATION / MSG_SIZE / ACKS / COMPRESSION`。另有 `kafka` / `kafka-producer` / `kafka-consumer` 三个轻量演示命令（非压测）。
 
 **方法**：`KafkaBenchmark` 先用 AdminClient 删重建 topic（`resetTopic=true`），起 `consumers` 个 poll 线程 + `producers` 个 send 线程**并发**跑 `duration` 秒，随后停生产、排空、比对。生产侧**自由跑（开环、不限速）**，读数是这套 broker + 客户端配置能推的上限；`send()` 调用到 ack 回调的耗时记为发送延迟，批处理与 `acks` 都在该数字内。
 
@@ -73,7 +73,7 @@ BOOTSTRAP=localhost:9094 TOPIC=my-bench ./run-sample.sh bench-kafka
 - 客户端并发：4 producer（每个独占一个 `KafkaProducer` → 各自持有到 broker 的连接）+ 4 consumer（同组，`auto.offset.reset=earliest`）；
 - 日志：模块自带 `jaws-sample-kafka/src/main/resources/logback.xml`——root INFO、`org.apache.kafka=WARN`。缺这个文件时 logback 回落 root DEBUG，kafka-clients 逐请求刷日志，读数会明显偏低（见 §5.3）。
 
-> 与 jaws-store 压测的关键差异：这里 `producers` 是**真连接维度**——每个线程独立 `KafkaProducer`，加线程即加 socket 与写线程；不像 [store-benchmark.md §13](store-benchmark.md) 里"客户端按 host:port 共享连接、加线程不加连接"。故两组吞吐读数不可直接横比。
+> 与 jaws-store 压测的关键差异：这里 `producers` 是**真连接维度**——每个线程独立 `KafkaProducer`，加线程即加 socket 与写线程；不像 [store-benchmark.md §13](../store/store-benchmark.md) 里"客户端按 host:port 共享连接、加线程不加连接"。故两组吞吐读数不可直接横比。
 
 ## 4. 结果（默认配置，4 轮）
 

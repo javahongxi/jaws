@@ -30,7 +30,7 @@ import org.hongxi.jaws.sample.app2.provider.service.OrderServiceImpl;
  * </pre>
  *
  * <p>Start {@code ./run-sample.sh harbor-standalone} first, then run this
- * provider and {@code App2Consumer}. See doc/app-level-discovery.md.</p>
+ * provider and {@code App2Consumer}. See doc/registry/app-level-discovery.md.</p>
  */
 public class App2Provider {
 

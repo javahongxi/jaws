@@ -20,7 +20,7 @@
 
 ### jaws 二进制（TCP 裸传输）
 
-见 [`JawsCodec.encodeRequest`](../jaws-core/src/main/java/org/hongxi/jaws/transport/netty/JawsCodec.java)：
+见 [`JawsCodec.encodeRequest`](../../jaws-core/src/main/java/org/hongxi/jaws/transport/netty/JawsCodec.java)：
 
 ```java
 // 预留 16 字节头
@@ -36,13 +36,13 @@ try (ObjectOutput output = serialization.serialize(new ByteBufOutputStream(out))
 writeHeader(out, headerStart, flag, request.getRequestId(), bodyLength);
 ```
 
-在 [`NettyClient.request`](../jaws-core/src/main/java/org/hongxi/jaws/transport/netty/NettyClient.java) 里，`JawsCodec.encode` 是在 `writeAndFlush` **之前手动调好的**——交给 `writeAndFlush` 的 `buf` 已是完整帧字节。因此 client pipeline 不装 outbound 编码器。
+在 [`NettyClient.request`](../../jaws-core/src/main/java/org/hongxi/jaws/transport/netty/NettyClient.java) 里，`JawsCodec.encode` 是在 `writeAndFlush` **之前手动调好的**——交给 `writeAndFlush` 的 `buf` 已是完整帧字节。因此 client pipeline 不装 outbound 编码器。
 
 ### HTTP/1.1（jaws 服务端侧）
 
-[`HttpServer`](../jaws-core/src/main/java/org/hongxi/jaws/transport/http/HttpServer.java) 的 pipeline 为 `[idle_state] → http_codec → aggregator → request_handler`。
+[`HttpServer`](../../jaws-core/src/main/java/org/hongxi/jaws/transport/http/HttpServer.java) 的 pipeline 为 `[idle_state] → http_codec → aggregator → request_handler`。
 
-**应用层编码 = JSON 文本**，见 [`HttpRequestHandler.responseJson`](../jaws-core/src/main/java/org/hongxi/jaws/transport/http/HttpRequestHandler.java)：
+**应用层编码 = JSON 文本**，见 [`HttpRequestHandler.responseJson`](../../jaws-core/src/main/java/org/hongxi/jaws/transport/http/HttpRequestHandler.java)：
 
 ```java
 JSONObject json = new JSONObject();
@@ -70,7 +70,7 @@ HttpResponses.write(ctx, response, keepAlive);   // writeAndFlush(FullHttpRespon
 
 ## 三、用 JDK HttpClient 调 jaws `/invoke`：分层吻合，实现另有一套
 
-`java.net.http.HttpClient`（JDK 11+）**不是 Netty**，走的是 JDK 自己的 `sun.net.http` + `SocketChannel` 实现。但它对接的仍是 jaws 服务端 [`HttpRequestHandler`](../jaws-core/src/main/java/org/hongxi/jaws/transport/http/HttpRequestHandler.java) 约定的 `POST /invoke` JSON 契约。实际例子见 [`AdaptiveConsumer`](../jaws-samples/jaws-sample-adaptive-consumer/src/main/java/org/hongxi/jaws/sample/adaptive/consumer/AdaptiveConsumer.java)：
+`java.net.http.HttpClient`（JDK 11+）**不是 Netty**，走的是 JDK 自己的 `sun.net.http` + `SocketChannel` 实现。但它对接的仍是 jaws 服务端 [`HttpRequestHandler`](../../jaws-core/src/main/java/org/hongxi/jaws/transport/http/HttpRequestHandler.java) 约定的 `POST /invoke` JSON 契约。实际例子见 [`AdaptiveConsumer`](../../jaws-samples/jaws-sample-adaptive-consumer/src/main/java/org/hongxi/jaws/sample/adaptive/consumer/AdaptiveConsumer.java)：
 
 ```java
 HttpClient httpClient = HttpClient.newHttpClient();
@@ -98,7 +98,7 @@ HttpResponse<String> invokeResp = httpClient.send(
 
 - **HttpClient 不做对象序列化**。它只有 `BodyPublishers.ofString/ofByteArray`——把**已序列化好的字节**发出去；"POJO → JSON"永远是调用方（或 Jackson/Gson/Fastjson2）的活。示例里 JSON 是手写的，正好印证这一点。
 - **GET /health 跳过第一段**（无 body、无对象序列化），说明"HTTP 传输"与"序列化"是两回事。
-- **协议版本要对上**：`newHttpClient()` 对 `http://` 明文实际按 HTTP/1.1 发送，与 jaws 的 [`HttpServer`](../jaws-core/src/main/java/org/hongxi/jaws/transport/http/HttpServer.java)（HTTP/1.1）匹配；HTTP/2 是另一个 [`Http2Server`](../jaws-core/src/main/java/org/hongxi/jaws/transport/http2/Http2Server.java)。
+- **协议版本要对上**：`newHttpClient()` 对 `http://` 明文实际按 HTTP/1.1 发送，与 jaws 的 [`HttpServer`](../../jaws-core/src/main/java/org/hongxi/jaws/transport/http/HttpServer.java)（HTTP/1.1）匹配；HTTP/2 是另一个 [`Http2Server`](../../jaws-core/src/main/java/org/hongxi/jaws/transport/http2/Http2Server.java)。
 - 唯一需要替换的认知：把"Netty pipeline / ByteBuf / HttpResponseEncoder"换成"HttpClient 内部 NIO 实现"，分层模型完全成立。
 
 ## 四、Netty HttpResponseEncoder 源码：确实往 ByteBuf 写，但写 ASCII 而非 writeUTF

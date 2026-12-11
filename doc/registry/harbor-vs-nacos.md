@@ -32,7 +32,7 @@ harbor 刻意采用 Nacos 的概念名，使得「读完 harbor 再去读 Nacos�
 | `WireHarborNodeTransport` | `DistroClientTransportAgent` | 节点间传输是一个可替换的 agent 薄层 |
 | wire 的 `Request.request` 一元 + bidi 推送 | `nacos_grpc_service.proto`：`service Request{rpc request(Payload) returns(Payload)}`、`service BiRequestStream{rpc requestBiStream(stream…) returns(stream…)}` | 注册中心 RPC 面只有这两种形态，见 §5 |
 | `conn_cleanup` 写入父通道属性 → 调用上下文 | `Connection.getMetaInfo().getConnectionId()` | 连接 ID 要能在每一次调用中被业务侧拿到 |
-| `RaftNode` / `RaftLog` / `RaftStorage` | JRaft `NodeImpl` / `LogManager` / `RaftMetaStorage`+`LogStorage`+`SnapshotStorage` | 自研最小 Raft，不引 SOFA JRaft；精读见 `doc/harbor-raft.md` |
+| `RaftNode` / `RaftLog` / `RaftStorage` | JRaft `NodeImpl` / `LogManager` / `RaftMetaStorage`+`LogStorage`+`SnapshotStorage` | 自研最小 Raft，不引 SOFA JRaft；精读见 `doc/registry/harbor-raft.md` |
 | `NamingStateMachine` / `NamingCommand` | Nacos `NacosStateMachine` / `WriteRequest`（ADD/DELETE/CHANGE） | CP 命令回放到内存索引；四种操作 REGISTER/DEREGISTER/HEALTH/NOOP |
 | `ClientSession.persistent(clientId)` | `IpPortBasedClient`（`isEphemeral()=false`） | 持久身份出生定死，与连接无关；clientId = `ip:port#persistent`（Nacos 为 `#false`，刻意偏离见 harbor-raft.md §7） |
 | `PersistentHealthProbe` + HEALTH 命令 | `HealthCheckTaskV2`+`TcpHealthCheckProcessor` + `PersistentHealthStatusSynchronizer` | 服务端主动 TCP 探活，翻转经 Raft 复制——healthy 是 CP 数据；harbor 收紧为 leader-only |
@@ -54,7 +54,7 @@ harbor 刻意采用 Nacos 的概念名，使得「读完 harbor 再去读 Nacos�
 | 空闲保活 = `HealthCheckRequest`，触发条件是「闲置够久」而非固定定时器 | 默认 `connectionKeepAlive = 5000`（`DefaultGrpcClientConfig`）；`reconnectionSignal.poll(keepAlive)` 超时后比对 `lastActiveTimeStamp` 才发（`RpcClient`） | 5s 巡检 + 90s 连接静默判死（`HealthCheckScheduler`） |
 | HTTP/2 PING 只是「无应用层心跳时」的兜底 | `channelKeepAlive = 6*60*1000`（`DefaultGrpcClientConfig`，用于 `GrpcClient`） | 不依赖 PING 做活性判定，PING strike 语义归 core |
 | 只有 owner 才对外 advertise 对账数据 | `getVerifyData()` 内 `if (clientManager.isResponsibleClient(client))` 才入列（`DistroClientDataProcessor`） | `runVerifyTask` 只遍历 `allNativeClientSessions()`（`DistroProtocol`） |
-| 持久实例走 CP，Distro 不碰它 | 持久实例走 Raft CP（`consistency` 模块），naming v2 的 `ConnectionBasedClient.isEphemeral()` 恒 true；快照与对账构造时 `!client.isEphemeral()` 直接跳过（`DistroClientDataProcessor`） | 已实现：自研 Raft（`RaftNode` + `NamingStateMachine`），Distro 同步/快照同样跳过持久 session；精读见 `doc/harbor-raft.md` |
+| 持久实例走 CP，Distro 不碰它 | 持久实例走 Raft CP（`consistency` 模块），naming v2 的 `ConnectionBasedClient.isEphemeral()` 恒 true；快照与对账构造时 `!client.isEphemeral()` 直接跳过（`DistroClientDataProcessor`） | 已实现：自研 Raft（`RaftNode` + `NamingStateMachine`），Distro 同步/快照同样跳过持久 session；精读见 `doc/registry/harbor-raft.md` |
 
 ## 2.5 节点内的两种拓扑角色：分片层与全集群层
 
@@ -225,10 +225,10 @@ Nacos 的推送是「变更驱动」的：`PushDelayTaskExecuteEngine` 只在服
 | `CapabilityBoundaryTest` | 范围外的请求要读成「能力边界」而不是「handler 丢了」：fuzzy watch（含 config fuzzy watch）走显式不支持，未知 token 仍报 unknown；持久实例的边界已迁移——`PersistentInstanceRequest` 走 CP 提交成功、持久注册活过发送它的连接，而 `InstanceRequest` 带 `ephemeral=false` 仍先拒后写（那会静默降级成连接所有物） |
 | `raft/RaftLogTest` / `raft/RaftStorageTest` | Log Matching（冲突截断/幂等重发/快照边界）与持久化时序（term/vote 重开存活、撕裂尾行丢弃、快照往返） |
 | `raft/RaftNodeTest` | 算法本体（内存 transport）：单节点立即自选、三节点单 leader 全复制、leader 死亡重选、分区 leader 不能独自 commit 且愈合后 stepDown、落后 follower 经 InstallSnapshot 追上 |
-| `HarborPersistentInstanceTest` / `HarborPersistentClusterTest` | CP 端到端：注册/注销走日志、混用双向拒、同 dataDir 重启恢复、探测翻转健康；3 节点真 wire 的 follower 转发复制与 leader failover（精读见 `doc/harbor-raft.md`） |
+| `HarborPersistentInstanceTest` / `HarborPersistentClusterTest` | CP 端到端：注册/注销走日志、混用双向拒、同 dataDir 重启恢复、探测翻转健康；3 节点真 wire 的 follower 转发复制与 leader failover（精读见 `doc/registry/harbor-raft.md`） |
 | `ClusterGuardSemanticsTest` | 单端口下集群面只认成员地址（§5）：三个 Distro 入口对非成员来源一律拒，且**断言拒因文本而非只断言失败**（无守卫时畸形 body 也会回 `success=false`，只看标志会为错误的理由变绿）；同一来源在命名面必须照旧放行——只挡集群面才叫守卫，全挡就成了防火墙 |
 | `HandshakeSemanticsTest` | 原生 client 建连必须先做 `ServerCheckRequest` 一元握手：黑盒测不出它被跳过（bidi 的 setup 用同一个 per-TCP id 顺带就把连接注册了），所以钉在 `HarborServer.answeredServerChecks()` 这个计数上——新鲜节点从 0 到 1 |
-| `ConfigCenterTest` / `ConfigRaftClusterTest` | config 与持久实例同走一个 Raft group：真 nacos-client 发布/查询/删除、删除-as-null（钉 errorCode=300 与 namespace-transfer）、同 port+dataDir 重启后已提交配置仍在；3 节点 follower 收 HTTP 写 → 全节点收敛，监听者挂非写入节点也收得到推送（精读见 `doc/harbor-raft.md`） |
+| `ConfigCenterTest` / `ConfigRaftClusterTest` | config 与持久实例同走一个 Raft group：真 nacos-client 发布/查询/删除、删除-as-null（钉 errorCode=300 与 namespace-transfer）、同 port+dataDir 重启后已提交配置仍在；3 节点 follower 收 HTTP 写 → 全节点收敛，监听者挂非写入节点也收得到推送（精读见 `doc/registry/harbor-raft.md`） |
 | `client/HarborClientConfigTest` | 原生 SDK config 面：晚订阅拿当前值、unlisten 后 redo 收集、重连以持有 md5 回放 listen——变更仍到达且无变更不重复回调 |
 | `StaleStreamClosureTest` | 关闭事务按**流身份**守卫：连接标识是 TCP 连接，同通道重连会复用同一个 id，迟到的旧流 END 不许拆掉刚建立的新会话（否则客户端重放回来的实例被莫名抹掉） |
 | `client/NodeSelectionTest` | 起点在节点列表里**随机**（对齐 `NamingServerListManager.start()` 的 `currentIndex.set(random)`）：上百个 provider 进程不该全压列表第一项、等它挂了才散开；候选顺序从游标走而非从顶部重数 |
@@ -238,7 +238,7 @@ Nacos 的推送是「变更驱动」的：`PushDelayTaskExecuteEngine` 只在服
 
 ## 5. 已知边界（不是偏离，是尚未做）
 
-- **持久实例已走 CP（自研 Raft），但只开一个入口**：`ephemeral=false` 必须经独立的 `PersistentInstanceRequest` 提交 Raft（`RaftNode` + `HarborStateMachine`，数据存内存 + 本地日志/快照，无外部 DB）；`InstanceRequest` 携带 `ephemeral=false` 依旧响亮拒绝（Nacos 服务端只按请求类型分流、并不查这个字段，但 nacos-client 永远不会这么发，严格化不破兼容），batch 仍仅限 ephemeral。混用双向拒绝：同一服务不得同时有 ephemeral 与 persistent publisher（与 Nacos 两个 OperationService 的互斥同构）。设计精读、与 JRaft 的逐段对照及刻意偏离清单见 `doc/harbor-raft.md`。**范围外仍一概不做且响亮拒绝**：3.0 才有的模糊订阅（要 pattern→services 索引＋另一套订阅者身份与对账，config 的 fuzzy watch 同理）、鉴权/console/k8s-sync（产品面，研读优先级低于机制层）。配置中心已纳入 CP：发布/删除/监听与持久实例同组同日志，协议面兼容 nacos-client，不做 console/版本回滚/灰度/审计（见 `doc/harbor-raft.md` §4.1 与 `doc/dynamic-config.md`）。
+- **持久实例已走 CP（自研 Raft），但只开一个入口**：`ephemeral=false` 必须经独立的 `PersistentInstanceRequest` 提交 Raft（`RaftNode` + `HarborStateMachine`，数据存内存 + 本地日志/快照，无外部 DB）；`InstanceRequest` 携带 `ephemeral=false` 依旧响亮拒绝（Nacos 服务端只按请求类型分流、并不查这个字段，但 nacos-client 永远不会这么发，严格化不破兼容），batch 仍仅限 ephemeral。混用双向拒绝：同一服务不得同时有 ephemeral 与 persistent publisher（与 Nacos 两个 OperationService 的互斥同构）。设计精读、与 JRaft 的逐段对照及刻意偏离清单见 `doc/registry/harbor-raft.md`。**范围外仍一概不做且响亮拒绝**：3.0 才有的模糊订阅（要 pattern→services 索引＋另一套订阅者身份与对账，config 的 fuzzy watch 同理）、鉴权/console/k8s-sync（产品面，研读优先级低于机制层）。配置中心已纳入 CP：发布/删除/监听与持久实例同组同日志，协议面兼容 nacos-client，不做 console/版本回滚/灰度/审计（见 `doc/registry/harbor-raft.md` §4.1 与 `doc/registry/dynamic-config.md`）。
   边界必须可听见：`HarborProtocol.UNSUPPORTED_REQUEST_TYPES` 里的已知类型回「not supported ＋ 一句范围说明」，未知 token 才回 unknown，日志与客户端异常据此能分清「不支持」和「我们漏了」。
 - **命名面与集群面共用一个端口，靠来源地址守卫分开**：Nacos 服务端把两者拆成两个 `RpcServer` bean（SDK 面与 cluster 面各占一个端口，默认 9848 / 9849），先用端口把内外流量切开，鉴权只是 SDK 那一侧的事——第一道防线是网络边界。harbor 单端口，两种流量只由请求类型区分，于是**任何能连上该端口的进程都能发 `DistroSyncRequest` 改写服务视图、或发 `DistroSnapshotRequest` 读走全量**（这不是推测：加守卫前实测 `{"content":"W10=","success":true}`，非成员确实拉到了快照）。现按成员白名单拒：`HarborServer.refuseUnlessClusterMember()` 在三个 Distro 入口**解析 body 之前**判 `CONNECTION_PEER`（§3.7）是否命中 `ClusterManager.isMemberHost()`，不命中回显式错误并 WARN。不拆双端口是有意的——那要拿轻量去换 harbor 用不上的性质（同 §3.9 的判断）。粒度的账要算清：一，只按 **host** 匹配，不按 host:port，因为成员地址里的端口是它**监听**的端口，而它的连接带着随机源端口而来；二，同机多节点（含全部测试）彼此源地址都是 loopback，守卫在那种拓扑下不设防，这是 IP 级白名单的固有边界；三，host 按 `clusterMembers` 里写的**字面量**比对，用主机名登记就只信任呈现同一主机名的来源——要拿它挡流量就登记地址。
 - **节点间全是一元**：与 Nacos 同形——Nacos 注册中心自己的 gRPC 服务面只有 unary `request` + 一条 bidi 连接流（`nacos_grpc_service.proto`），仓库里带 streaming 的只有 vendored 的 Istio/MCP proto（`mcp.proto`），在 `istio/src/main/java` 里没有任何 `rpc` 实现引用；连 jraft-core 的 `installSnapshot` 都是分块多请求而非 gRPC 流。规模化风险点在启动快照——万级 client 时单包 JSON + 5s 一元超时会痛，届时 client-stream 是自然形态，属「用对原语超越 Nacos」而非补角。
@@ -351,7 +351,7 @@ NamingGrpcClientProxy.doRegisterService
 | 客户端方法 | 发（metadata.type） | JSON body 里的 type | 期望响应 |
 |---|---|---|---|
 | `doRegisterService` | `InstanceRequest` | `registerInstance` | `InstanceResponse` / `Response` |
-| `doRegisterService`（`ephemeral=false` 且服务端声明能力） | `PersistentInstanceRequest` | `registerInstance` | `InstanceResponse`；能力开关见 §8.7，harbor 经 Raft CP 提交（`doc/harbor-raft.md`） |
+| `doRegisterService`（`ephemeral=false` 且服务端声明能力） | `PersistentInstanceRequest` | `registerInstance` | `InstanceResponse`；能力开关见 §8.7，harbor 经 Raft CP 提交（`doc/registry/harbor-raft.md`） |
 | `doDeregisterService` | `InstanceRequest` | `deregisterInstance` | `Response` |
 | `doBatchRegisterService` | `BatchInstanceRequest` | `batchRegisterInstance` | `BatchInstanceResponse` |
 | `doSubscribe` | `SubscribeServiceRequest`（subscribe=true） | — | `SubscribeServiceResponse`（带 ServiceInfo） |

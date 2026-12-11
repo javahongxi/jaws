@@ -9,7 +9,7 @@ tomcat（thread-per-request 一极）单独成篇：[`tomcat-thread-model.md`](t
 结论锚定的版本：grpc-java 1.84.0（grpc-netty-shaded，与本仓 `jaws-samples/pom.xml` 的
 `grpc.version` 一致）。源码行号对应 grpc-java 仓 tag `v1.84.0`；Jaws 侧行号对应当前仓库。
 
-> 性能数字（QPS/延迟）一律以 [`benchmark.md`](benchmark.md) 的实测为准；本文的开销分析是**机制推导**，
+> 性能数字（QPS/延迟）一律以 [`benchmark.md`](../performance/benchmark.md) 的实测为准；本文的开销分析是**机制推导**，
 > 不给出未经实测的百分比，且 benchmark 覆盖的是 jaws 三种传输，不是 grpc-java，不能直接引用。
 
 ## 一、一句话结论
@@ -248,8 +248,8 @@ jcmd <pid> Thread.print | grep -c "grpc-default-worker-ELG"  # gRPC event loop
 
 - tomcat 线程模型（thread-per-request 一极）：[`tomcat-thread-model.md`](tomcat-thread-model.md)
 - 全链路异步设计：[`async-full-chain.md`](async-full-chain.md)
-- HTTP/2 与裸 TCP 的帧层差异：[`http2-vs-tcp.md`](http2-vs-tcp.md)
-- Netty 传输性能分析：[`netty-performance.md`](netty-performance.md)
-- 整体架构：[`architecture.md`](architecture.md)
-- 性能实测（jaws 三种传输）：[`benchmark.md`](benchmark.md)
+- HTTP/2 与裸 TCP 的帧层差异：[`http2-vs-tcp.md`](../transport/http2-vs-tcp.md)
+- Netty 传输性能分析：[`netty-performance.md`](../transport/netty-performance.md)
+- 整体架构：[`architecture.md`](../architecture/architecture.md)
+- 性能实测（jaws 三种传输）：[`benchmark.md`](../performance/benchmark.md)
 - 姊妹篇（Go 侧，外部仓）：Sweet `doc/gin-grpc-goroutine-model.md`

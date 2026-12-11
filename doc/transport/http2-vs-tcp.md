@@ -2,7 +2,7 @@
 
 jaws 采用单端口多传输自适应（裸 TCP / HTTP/2 / HTTP/1.1），同一套协议可跑在不同传输之上。本文以 **裸 TCP 与 HTTP/2** 两种传输的对比为主线（帧结构、请求-响应关联、固有开销），并单列 **HTTP/1.1 的明文分帧特征**，顺带说明 HTTP/2 的分帧语义、HPACK 头压缩，以及 gRPC 线格式的来源。
 
-> 性能数字（QPS/延迟）一律以 [`benchmark.md`](benchmark.md) 的实测为准；本文只描述结构与机制差异，不给出未经实测的百分比。wire 协议与 gRPC 的互通细节见 [`wire-grpc-compat.md`](wire-grpc-compat.md)。
+> 性能数字（QPS/延迟）一律以 [`benchmark.md`](../performance/benchmark.md) 的实测为准；本文只描述结构与机制差异，不给出未经实测的百分比。wire 协议与 gRPC 的互通细节见 [`wire-grpc-compat.md`](wire-grpc-compat.md)。
 
 ## 一、两个正交轴：协议 × 传输
 
@@ -180,11 +180,11 @@ S3、S4、S1 续帧在语法上完全独立、HPACK 索引可解、流控额度�
 - **HTTP/2**：换来生态互通、网关可路由、标准 HTTP 语义，代价是框架开销。
 - **jaws-over-h2**：折中——用 HTTP/2 传输但**不套用 gRPC 语义**：`:path` 固定、无 5 字节消息前缀、用 endStream 的 DATA 收尾（不建 trailers）；同时把 interface/method 等镜像进 `x-jaws-*` 头，保留 L7 网关可路由 / 可观测。从而在保住 h2 互操作性的同时压低框架开销。
 
-一句话：**jaws-over-h2 比 gRPC 轻，省在"无 5 字节消息前缀、无 trailers 帧、`:path` 固定"；比裸 TCP 重，贵在"背了 HTTP/2 的帧/流/流控框架层 + 一组镜像头"。** 具体差多少，以 `benchmark.md` 实测为准。
+一句话：**jaws-over-h2 比 gRPC 轻，省在"无 5 字节消息前缀、无 trailers 帧、`:path` 固定"；比裸 TCP 重，贵在"背了 HTTP/2 的帧/流/流控框架层 + 一组镜像头"。** 具体差多少，以 `doc/performance/benchmark.md` 实测为准。
 
 ## 九、关联文档
 
 - wire 协议与 gRPC 线格式互通：[`wire-grpc-compat.md`](wire-grpc-compat.md)
 - 编解码与线上数据格式：[`codec-comparison.md`](codec-comparison.md)
-- 单端口多传输自适应：[`architecture.md`](architecture.md)
-- 性能实测：[`benchmark.md`](benchmark.md)
+- 单端口多传输自适应：[`architecture.md`](../architecture/architecture.md)
+- 性能实测：[`benchmark.md`](../performance/benchmark.md)

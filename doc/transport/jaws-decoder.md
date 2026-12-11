@@ -1,6 +1,6 @@
 # Jaws Netty 解码器：半包与粘包处理
 
-基于 [NettyDecoder](../jaws-core/src/main/java/org/hongxi/jaws/transport/netty/NettyDecoder.java) 与 [JawsCodec](../jaws-core/src/main/java/org/hongxi/jaws/transport/netty/JawsCodec.java) 源码，梳理 jaws 协议在 TCP 字节流上的定帧机制：半包（拆包）怎么等、粘包怎么切、帧长知识归谁所有，以及为什么不用 Netty 自带的 `LengthFieldBasedFrameDecoder`；末节对比 HTTP/2 传输层——标准协议的帧层由 Netty 包办，消息边界仍要自己处理。
+基于 [NettyDecoder](../../jaws-core/src/main/java/org/hongxi/jaws/transport/netty/NettyDecoder.java) 与 [JawsCodec](../../jaws-core/src/main/java/org/hongxi/jaws/transport/netty/JawsCodec.java) 源码，梳理 jaws 协议在 TCP 字节流上的定帧机制：半包（拆包）怎么等、粘包怎么切、帧长知识归谁所有，以及为什么不用 Netty 自带的 `LengthFieldBasedFrameDecoder`；末节对比 HTTP/2 传输层——标准协议的帧层由 Netty 包办，消息边界仍要自己处理。
 
 ## 一、问题背景：TCP 没有消息边界
 
@@ -71,7 +71,7 @@ while (in.isReadable()) {
 
 第二处的关键配套是指针管理：读 header 前先 `markReaderIndex()` 把帧起点存为书签，发现 body 不齐时 `resetReaderIndex()` 精确回退，保证这一帧的字节原封不动留在缓冲区。
 
-真正让"等下次"成立的是父类的**累积缓冲区（cumulation buffer）**：本次未消费的数据留在缓冲区，下次网络数据到达时 Netty 合并新旧数据再次调用 decode，从头重新解析这一帧。等 body 到齐，`readRetainedSlice(bodyLength)` 零拷贝切出 body，封装为 [DecodedFrame](../jaws-core/src/main/java/org/hongxi/jaws/transport/netty/DecodedFrame.java)（record：isRequest、requestId、flag、body）传给下游。
+真正让"等下次"成立的是父类的**累积缓冲区（cumulation buffer）**：本次未消费的数据留在缓冲区，下次网络数据到达时 Netty 合并新旧数据再次调用 decode，从头重新解析这一帧。等 body 到齐，`readRetainedSlice(bodyLength)` 零拷贝切出 body，封装为 [DecodedFrame](../../jaws-core/src/main/java/org/hongxi/jaws/transport/netty/DecodedFrame.java)（record：isRequest、requestId、flag、body）传给下游。
 
 **变体：超限帧的跨 chunk 排水**。body 超过 `maxContentLength` 的帧被拒绝后，其 body 可能分多个 chunk 陆续到达。decode 用 `bytesToSkip` 字段记账：本次先 skip 掉已到达的部分，剩余量留待后续 decode 调用继续 drain（方法开头的 `bytesToSkip > 0` 分支），drain 完才恢复正常解析。这本质也是半包场景——只不过等的不是"凑齐后解析"，而是"凑齐后丢弃"，目的都是保持流边界同步且不断连接。
 
@@ -91,7 +91,7 @@ while (in.isReadable()) {
 1. **超限帧处置策略：回错误响应 + 排水，不断连接**。这是最核心的差异。jaws 的策略是 body 超限时解析 requestId、构造错误 Response 写回对端，再跨多次 decode 把残余 body drain 掉（`bytesToSkip`），连接继续用。LFBD 遇到超长帧只有两种内置行为：抛 `TooLongFrameException`（沿 pipeline 传播，通常走到 exceptionCaught 关连接），或 fail-fast 后静默丢弃整帧（客户端只能等超时，拿不到明确错误原因）。要在 LFBD 上实现"回错误响应"，还是得先解析 header 拿 requestId 和序列化位，等于把 header 解析又写一遍。
 2. **心跳帧在解码层就地消费**。`FLAG_EVENT` 帧直接 skip，不进业务层。LFBD 不认识 flag 字节，会把心跳帧原样吐给下游，需要再加一个 handler 过滤——多一次帧传递、多一层 pipeline。
 3. **魔数/版本快速失败**。手写版读到第 2 个字节就能校验 magic，协议不匹配立刻抛异常。LFBD 会先把 bytes 12-15 当长度读出来——对垃圾流或误连的其它协议客户端，这个"长度"可能是天文数字，结果要么误报 TooLongFrame，要么傻等永远凑不齐的字节。先验 magic 能把这类问题在 16 字节内识别掉。
-4. **header 只解析一次，下游拿到结构化元数据**。LFBD 的产物是完整帧 ByteBuf（或固定 strip 前 N 字节）：`initialBytesToStrip=0` 时下游得把 16 字节 header 重新解析一遍；`=16` 时 requestId/flag 直接丢了。手写版一次遍历读完 header，body 到齐后零拷贝切片，元数据随 DecodedFrame 传下去，[NettyChannelHandler](../jaws-core/src/main/java/org/hongxi/jaws/transport/netty/NettyChannelHandler.java) 直接调 `JawsCodec.decodeBody`，不再碰 header。
+4. **header 只解析一次，下游拿到结构化元数据**。LFBD 的产物是完整帧 ByteBuf（或固定 strip 前 N 字节）：`initialBytesToStrip=0` 时下游得把 16 字节 header 重新解析一遍；`=16` 时 requestId/flag 直接丢了。手写版一次遍历读完 header，body 到齐后零拷贝切片，元数据随 DecodedFrame 传下去，[NettyChannelHandler](../../jaws-core/src/main/java/org/hongxi/jaws/transport/netty/NettyChannelHandler.java) 直接调 `JawsCodec.decodeBody`，不再碰 header。
 
 **代价**是自己承担切帧的正确性责任：mark/reset 时机、心跳分支的 skip 偏移、bytesToSkip 的跨 chunk 记账，错一处就流错位（见第七节）。这些坑 LFBD 帮你趟平了，手写就得自己趟。
 
@@ -107,11 +107,11 @@ while (in.isReadable()) {
 
 下游契约：DecodedFrame 的 body 是 `readRetainedSlice` 产生的 retained slice（引用计数 +1），由 NettyChannelHandler 处理完后 release；异步提交到 serverExecutor 前需再 retain，避免 channelRead 返回后框架自动 release 导致 use-after-free。
 
-该 decoder 由三处 pipeline 共用：[NettyServer](../jaws-core/src/main/java/org/hongxi/jaws/transport/netty/NettyServer.java)、[NettyClient](../jaws-core/src/main/java/org/hongxi/jaws/transport/netty/NettyClient.java) 与 [AdaptiveServer](../jaws-core/src/main/java/org/hongxi/jaws/transport/adaptive/AdaptiveServer.java)，请求/响应两个方向走同一套定帧逻辑，靠 flag 的数据类型位区分。
+该 decoder 由三处 pipeline 共用：[NettyServer](../../jaws-core/src/main/java/org/hongxi/jaws/transport/netty/NettyServer.java)、[NettyClient](../../jaws-core/src/main/java/org/hongxi/jaws/transport/netty/NettyClient.java) 与 [AdaptiveServer](../../jaws-core/src/main/java/org/hongxi/jaws/transport/adaptive/AdaptiveServer.java)，请求/响应两个方向走同一套定帧逻辑，靠 flag 的数据类型位区分。
 
 ## 八、HTTP/2 传输层：帧层交给 Netty，消息层自己兜底
 
-jaws 的 HTTP/2 传输（http2/wire）不走 NettyDecoder，pipeline 是（[AbstractHttp2Server](../jaws-core/src/main/java/org/hongxi/jaws/transport/http2/AbstractHttp2Server.java) / [AbstractHttp2Client](../jaws-core/src/main/java/org/hongxi/jaws/transport/http2/AbstractHttp2Client.java)）：
+jaws 的 HTTP/2 传输（http2/wire）不走 NettyDecoder，pipeline 是（[AbstractHttp2Server](../../jaws-core/src/main/java/org/hongxi/jaws/transport/http2/AbstractHttp2Server.java) / [AbstractHttp2Client](../../jaws-core/src/main/java/org/hongxi/jaws/transport/http2/AbstractHttp2Client.java)）：
 
 ```
 [ssl] → flush_consolidation → http2_codec(Http2FrameCodec) → http2_multiplex(Http2MultiplexHandler)
@@ -127,9 +127,9 @@ jaws 的 HTTP/2 传输（http2/wire）不走 NettyDecoder，pipeline 是（[Abst
 
 ### 8.2 消息层：Netty 只保证帧完整，不保证消息完整
 
-**unary / server-streaming 的请求体**：一条 RPC 消息可能被发送端拆成多个 DATA 帧（流控窗口、maxFrameSize 限制），Netty 交付的是 N 个完整帧而非一条完整消息。[Http2StreamServerHandler.onData](../jaws-core/src/main/java/org/hongxi/jaws/transport/http2/Http2StreamServerHandler.java) 自己攒：逐帧写入 `ByteArrayOutputStream`，直到 `END_STREAM` 才 dispatch，`maxContentLength` 封顶。这就是消息级的"半包重组"，边界标志是 END_STREAM 而不是长度字段。
+**unary / server-streaming 的请求体**：一条 RPC 消息可能被发送端拆成多个 DATA 帧（流控窗口、maxFrameSize 限制），Netty 交付的是 N 个完整帧而非一条完整消息。[Http2StreamServerHandler.onData](../../jaws-core/src/main/java/org/hongxi/jaws/transport/http2/Http2StreamServerHandler.java) 自己攒：逐帧写入 `ByteArrayOutputStream`，直到 `END_STREAM` 才 dispatch，`maxContentLength` 封顶。这就是消息级的"半包重组"，边界标志是 END_STREAM 而不是长度字段。
 
-**streaming 的每个 item**：jaws 的约定是**一个 DATA 帧 = 一个 item**——发送端 [Http2StreamCodec.encodeItem](../jaws-core/src/main/java/org/hongxi/jaws/transport/http2/Http2StreamCodec.java) 整体序列化后写一帧，接收端 [Http2StreamStreamingHandler.onData](../jaws-core/src/main/java/org/hongxi/jaws/transport/http2/Http2StreamStreamingHandler.java) 逐帧直接 `decodeItem`，没有长度前缀、也没有跨帧重组。它依赖"帧层保证这一帧字节不多不少"，把消息边界问题转嫁给了帧边界。这与 gRPC 线格式不同——gRPC 用 5 字节长度前缀在 DATA 载荷内自定界，item 与帧解耦。
+**streaming 的每个 item**：jaws 的约定是**一个 DATA 帧 = 一个 item**——发送端 [Http2StreamCodec.encodeItem](../../jaws-core/src/main/java/org/hongxi/jaws/transport/http2/Http2StreamCodec.java) 整体序列化后写一帧，接收端 [Http2StreamStreamingHandler.onData](../../jaws-core/src/main/java/org/hongxi/jaws/transport/http2/Http2StreamStreamingHandler.java) 逐帧直接 `decodeItem`，没有长度前缀、也没有跨帧重组。它依赖"帧层保证这一帧字节不多不少"，把消息边界问题转嫁给了帧边界。这与 gRPC 线格式不同——gRPC 用 5 字节长度前缀在 DATA 载荷内自定界，item 与帧解耦。
 
 ### 8.3 收束
 

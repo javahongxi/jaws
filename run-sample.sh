@@ -284,7 +284,7 @@ usage() {
     # Keep PRODUCER_PROCS * PRODUCERS * MAX_INFLIGHT under the broker gate: 4*1*256 = 1024 fits,
     # 4*1*512 = 2048 would cross the 2000 admission line and answer a different question.
     # Measured: one producer JVM tops out near 157k/s alone, the broker plateau is ~170k/s at
-    # 2 processes - see doc/store-benchmark.md section 13.
+    # 2 processes - see doc/store/store-benchmark.md section 13.
     ROLE=producer PRODUCER_PROCS=4 PRODUCERS=1 MAX_INFLIGHT=256 STEPS=0 ./run-sample.sh bench-store-rpc
     # kafka-clients demos (a Kafka broker must already be running at 127.0.0.1:9092):
     ./run-sample.sh kafka                  # one-shot: produce 5000, then consume them back
@@ -835,7 +835,7 @@ store_produce() {
 # (load-balanced puts waking the suspended pulls, see cmd_store).
 #
 # With CONSUMERS > 1 the same fleet is consumed by several instances of one
-# group, which is the client-side rebalance path (doc/store.md section
+# group, which is the client-side rebalance path (doc/store/store.md section
 # 7.4): the queues split across instances, the last instance is then stopped
 # with SIGTERM so its queues are handed back, and the survivor picks them up.
 # Every instance logs the bodies it received, so the run ends with a key-level
@@ -1321,7 +1321,7 @@ cmd_harbor() {
 # One-shot application-level discovery demo: AppProvider exports DemoService +
 # OrderService with registerMode=instance (one application instance + in-memory
 # metadata + config mappings), AppConsumer references them plainly and is routed
-# to app-level discovery automatically. See doc/app-level-discovery.md.
+# to app-level discovery automatically. See doc/registry/app-level-discovery.md.
 cmd_app() {
     ensure_built
     local provider_port="${1:-20020}"
@@ -1386,7 +1386,7 @@ cmd_app() {
 
 # One-shot app-level discovery demo on the harbor leg: same local-metadata flow
 # as cmd_app, but the instance pointer and mappings live in HarborServer.
-# See doc/app-level-discovery.md.
+# See doc/registry/app-level-discovery.md.
 cmd_app2() {
     ensure_built
     local harbor_port="${1:-19848}"
@@ -1475,7 +1475,7 @@ cmd_app2() {
 
 # One-shot app-level discovery demo on the zookeeper leg: same local-metadata
 # flow as cmd_app, but the instance is an ephemeral znode and the mappings are
-# persistent znodes under /jaws/dynamic-config/. See doc/app-level-discovery.md.
+# persistent znodes under /jaws/dynamic-config/. See doc/registry/app-level-discovery.md.
 cmd_app3() {
     ensure_built
     local provider_port="${1:-20022}"

@@ -2,7 +2,7 @@
 
 > 本文讲 `jaws-wire` 模块——它把 gRPC 的**线格式**（wire format）从零实现了一遍，不依赖 grpc-java 一行代码，却能跟原生 gRPC、跟 `grpcurl` 双向调通。它是 Jaws "对外咬合"最纯粹的一处：**自己单方面长成 gRPC 的齿形**，而不是要求 gRPC 来接它。读完这篇，你手里就有一份"gRPC 在 HTTP/2 上到底规定了什么"的活文档。
 
-相关：模块地图见 [architecture.md](architecture.md)，编解码通用面见 [codec-comparison.md](codec-comparison.md)，与 Dubbo 的能力对比见 [dubbo-comparison.md](dubbo-comparison.md)。
+相关：模块地图见 [architecture.md](../architecture/architecture.md)，编解码通用面见 [codec-comparison.md](codec-comparison.md)，与 Dubbo 的能力对比见 [dubbo-comparison.md](../architecture/dubbo-comparison.md)。
 
 ## 1. 为什么要自己实现 gRPC 线格式
 
@@ -118,7 +118,7 @@ wire 把 gRPC 的运维约定逐条补齐，这也是"能不能上生产对接"�
 的开销。与 grpc-java 客户端之间剩余 ~10k 的差距经 JFR 双向采样归因：头路径字符串
 比较（已用 AsciiString 常量化消除，热点退出 top 榜）与 child-channel 架构税
 （netty `Http2MultiplexHandler` 底座的 pipeline/Promise 固有成本，记档接受）。
-完整数据与诊断表见 [benchmark.md](benchmark.md) 的 9/24 节。
+完整数据与诊断表见 [benchmark.md](../performance/benchmark.md) 的 9/24 节。
 
 ## 13. 能力面清单：管线模式 vs Direct API 模式
 

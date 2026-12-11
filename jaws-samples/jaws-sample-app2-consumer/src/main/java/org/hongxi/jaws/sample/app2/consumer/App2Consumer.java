@@ -36,7 +36,7 @@ import java.util.Map;
  * </pre>
  *
  * <p>Start {@code ./run-sample.sh harbor-standalone} and App2Provider first.
- * See doc/app-level-discovery.md.</p>
+ * See doc/registry/app-level-discovery.md.</p>
  */
 public class App2Consumer {
 

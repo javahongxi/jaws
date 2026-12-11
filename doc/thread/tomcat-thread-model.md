@@ -9,7 +9,7 @@ grpc-java 侧的线程模型（与本仓三种传输同构的参照系）单独�
 结论锚定的版本：tomcat 10.1.55（Spring Boot 3.5.16 管理的默认版本）。源码行号对应
 tomcat 仓 tag `10.1.55`。
 
-> 性能数字（QPS/延迟）一律以 [`benchmark.md`](benchmark.md) 的实测为准；本文的过载与开销分析是
+> 性能数字（QPS/延迟）一律以 [`benchmark.md`](../performance/benchmark.md) 的实测为准；本文的过载与开销分析是
 > **机制推导**，不给出未经实测的百分比，且 benchmark 覆盖的是 jaws 三种传输，不是 tomcat，不能直接引用。
 
 ## 一、一句话结论
@@ -183,9 +183,9 @@ curl -s localhost:8080/actuator/metrics/tomcat.threads.config.max
 ## 七、关联文档
 
 - grpc-java 线程模型（与 Jaws 对照）：[`grpc-java-thread-model.md`](grpc-java-thread-model.md)
-- Netty 传输性能分析：[`netty-performance.md`](netty-performance.md)
-- HTTP/2 与裸 TCP 的帧层差异：[`http2-vs-tcp.md`](http2-vs-tcp.md)
+- Netty 传输性能分析：[`netty-performance.md`](../transport/netty-performance.md)
+- HTTP/2 与裸 TCP 的帧层差异：[`http2-vs-tcp.md`](../transport/http2-vs-tcp.md)
 - 全链路异步设计：[`async-full-chain.md`](async-full-chain.md)
-- 整体架构：[`architecture.md`](architecture.md)
-- 性能实测（jaws 三种传输）：[`benchmark.md`](benchmark.md)
+- 整体架构：[`architecture.md`](../architecture/architecture.md)
+- 性能实测（jaws 三种传输）：[`benchmark.md`](../performance/benchmark.md)
 - 姊妹篇（Go 侧，外部仓）：Sweet `doc/gin-grpc-goroutine-model.md`

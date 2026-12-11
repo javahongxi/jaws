@@ -104,7 +104,7 @@ RPC 核心由 **jaws-core → jaws-wire** 两个模块构成；**jaws-harbor** �
 ./run-sample.sh store              # 一键演示：broker → consumer（长轮询挂起）→ producer（发送唤醒），直连，默认端口 10911
 ./run-sample.sh store-cluster      # 多 master 分片：harbor 注册中心 + 双 broker + 同样的 consumer 先于 producer 时序
 ./run-sample.sh store-rebalance    # 同一集群、同一 group 跑两个消费者：队列切开分食 → SIGTERM 缩容交接 → 不重不漏
-COUNT=5000 MODE=async ./run-sample.sh store          # 两种模式都支持 COUNT / MODE（sync|async|oneway，详见 doc/store.md）
+COUNT=5000 MODE=async ./run-sample.sh store          # 两种模式都支持 COUNT / MODE（sync|async|oneway，详见 doc/store/store.md）
 COUNT=5000 MODE=async ./run-sample.sh store-cluster  # 5000 条异步发送，经注册中心负载均衡到两个 broker
 CONSUMERS=3 QUEUES=6 ./run-sample.sh store-cluster   # 消费者实例数与队列数可自己指定（store-rebalance 即 CONSUMERS=2）
 
@@ -116,7 +116,7 @@ CONSUMERS=3 QUEUES=6 ./run-sample.sh store-cluster   # 消费者实例数与队�
 ./run-sample.sh kafka-tx           # 事务消息：read_committed 只见提交批，read_uncommitted 重放能看到回滚批
 PARTITIONS=12 PRODUCERS=8 CONSUMERS=8 DURATION=30 COMPRESSION=lz4 ./run-sample.sh bench-kafka  # 生产+消费闭环压测
 
-# 性能测试（8 核实测约 14 万 QPS，详见 doc/benchmark.md）
+# 性能测试（8 核实测约 14 万 QPS，详见 doc/performance/benchmark.md）
 ROLE=provider THREADS=20 WARMUP=10 DURATION=40 ./run-sample.sh bench-jaws  # 启动服务端
 ROLE=consumer THREADS=20 WARMUP=10 DURATION=40 ./run-sample.sh bench-jaws  # 启动消费端
 ```
@@ -218,39 +218,39 @@ public class MyRunner implements CommandLineRunner {
 
 ## 深入了解更多
 
-| 主题                                                | 说明                                                       |
-|-----------------------------------------------------|------------------------------------------------------------|
-| [架构总览](doc/architecture.md)                     | Maven 模块地图 + core 七层骨架 + 门面口径                  |
-| [与 Dubbo 对比](doc/dubbo-comparison.md)            | 八个维度的系统性能力对比                                   |
-| [全链路异步](doc/async-full-chain.md)               | 一根 CompletableFuture 贯穿调用时序七段                    |
-| [编解码设计](doc/codec-comparison.md)               | Jaws 与 Dubbo 编解码架构对比分析                           |
-| [Netty 解码器解读](doc/jaws-decoder.md)             | 半包/粘包定帧机制与手写解码器的取舍                        |
-| [HTTP/2 与裸 TCP 对比](doc/http2-vs-tcp.md)         | 帧结构 / 关联机制 / HPACK / HTTP/1.1 明文                  |
-| [HTTP/1.1 序列化解读](doc/http1-serialization.md)   | 应用层编码，协议层封帧                                     |
-| [gRPC 线格式兼容](doc/wire-grpc-compat.md)          | 零 grpc-java 实现，与 Go 对端双向实测                      |
-| [Netty 性能解读](doc/netty-performance.md)          | 传输层性能实践与踩坑                                       |
-| [tomcat 线程模型](doc/tomcat-thread-model.md)       | Poller/worker 线程归属 / 过载链条 / 虚拟线程               |
-| [grpc-java 线程模型](doc/grpc-java-thread-model.md) | event loop + 池化任务，与 jaws 三种传输对照                |
-| [线程池隔离设计](doc/thread-pool-isolation.md)      | 接口级分池：身份窥探 + 派发选池（方案记录，未实施）        |
-| [性能测试](doc/benchmark.md)                        | Benchmark 环境变量与参数选择建议                           |
-| [尾延迟归因](doc/tail-latency.md)                   | P99.9 毛刺的分层归因方法与 jaws 实测案例                   |
-| [应用级服务发现](doc/app-level-discovery.md)        | local 元数据模式最小切片：存储模型与 Dubbo 对照            |
-| [注册中心对比](doc/registry-comparison.md)          | Nacos 与 ZooKeeper 实现对比                                |
-| [自研注册中心解读](doc/harbor-vs-nacos.md)          | 内置注册中心与 Nacos 的详细设计对比                        |
-| [Harbor Raft 解读](doc/harbor-raft.md)              | 持久实例与配置中心的自研 Raft CP 设计解读                  |
-| [Nacos Config 原理解读](doc/nacos-config.md)        | 配置域从写 DB 到客户端收变更的设计剖析                     |
-| [动态配置](doc/dynamic-config.md)                   | 全局/服务级/方法级三层热更新                               |
-| [泛化调用](doc/generic-invocation.md)               | 无需接口 JAR 包即可发起 RPC 调用                           |
-| [MCP 支持](doc/mcp.md)                              | 服务方法自动注册为 AI 工具，Stateless Streamable HTTP      |
-| [优雅停机](doc/graceful-shutdown.md)                | 四阶段零损伤发布                                           |
-| [服务鉴权](doc/token-auth.md)                       | 基于 Token 的服务认证                                      |
-| [连接预热](doc/warm-up.md)                          | Provider 冷启动权重渐增                                    |
-| [可观测性](doc/observability.md)                    | Micrometer 指标 + OpenTelemetry 链路追踪 + Sentinel 治理   |
-| [QoS 运维面](doc/qos.md)                            | 独立运维 HTTP 端点：服务/线程池/日志级别运行期观测与上下线 |
-| [jaws-store 存储引擎](doc/store.md)                 | RocketMQ 风格存储内核设计与 jaws 协议高吞吐验证            |
-| [存储内核压测](doc/store-benchmark.md)              | 内核极限吞吐约 2.6–2.8M msg/s：方法与瓶颈归因              |
-| [消费者 Rebalance](doc/store-rebalance.md)          | 客户端自主 rebalance 设计取舍与 RocketMQ 对照              |
-| [Kafka 压测](doc/kafka-benchmark.md)                | 官方 kafka-clients 4.4.0 打本地 Kafka 的吞吐读数           |
+| 主题                                                        | 说明                                                       |
+|-------------------------------------------------------------|------------------------------------------------------------|
+| [架构总览](doc/architecture/architecture.md)                | Maven 模块地图 + core 七层骨架 + 门面口径                  |
+| [与 Dubbo 对比](doc/architecture/dubbo-comparison.md)       | 八个维度的系统性能力对比                                   |
+| [全链路异步](doc/thread/async-full-chain.md)                | 一根 CompletableFuture 贯穿调用时序七段                    |
+| [编解码设计](doc/transport/codec-comparison.md)             | Jaws 与 Dubbo 编解码架构对比分析                           |
+| [Netty 解码器解读](doc/transport/jaws-decoder.md)           | 半包/粘包定帧机制与手写解码器的取舍                        |
+| [HTTP/2 与裸 TCP 对比](doc/transport/http2-vs-tcp.md)       | 帧结构 / 关联机制 / HPACK / HTTP/1.1 明文                  |
+| [HTTP/1.1 序列化解读](doc/transport/http1-serialization.md) | 应用层编码，协议层封帧                                     |
+| [gRPC 线格式兼容](doc/transport/wire-grpc-compat.md)        | 零 grpc-java 实现，与 Go 对端双向实测                      |
+| [Netty 性能解读](doc/transport/netty-performance.md)        | 传输层性能实践与踩坑                                       |
+| [tomcat 线程模型](doc/thread/tomcat-thread-model.md)        | Poller/worker 线程归属 / 过载链条 / 虚拟线程               |
+| [grpc-java 线程模型](doc/thread/grpc-java-thread-model.md)  | event loop + 池化任务，与 jaws 三种传输对照                |
+| [线程池隔离设计](doc/thread/thread-pool-isolation.md)       | 接口级分池：身份窥探 + 派发选池（方案记录，未实施）        |
+| [性能测试](doc/performance/benchmark.md)                    | Benchmark 环境变量与参数选择建议                           |
+| [尾延迟归因](doc/performance/tail-latency.md)               | P99.9 毛刺的分层归因方法与 jaws 实测案例                   |
+| [应用级服务发现](doc/registry/app-level-discovery.md)       | local 元数据模式最小切片：存储模型与 Dubbo 对照            |
+| [注册中心对比](doc/registry/registry-comparison.md)         | Nacos 与 ZooKeeper 实现对比                                |
+| [自研注册中心解读](doc/registry/harbor-vs-nacos.md)         | 内置注册中心与 Nacos 的详细设计对比                        |
+| [Harbor Raft 解读](doc/registry/harbor-raft.md)             | 持久实例与配置中心的自研 Raft CP 设计解读                  |
+| [Nacos Config 原理解读](doc/registry/nacos-config.md)       | 配置域从写 DB 到客户端收变更的设计剖析                     |
+| [动态配置](doc/registry/dynamic-config.md)                  | 全局/服务级/方法级三层热更新                               |
+| [泛化调用](doc/governance/generic-invocation.md)            | 无需接口 JAR 包即可发起 RPC 调用                           |
+| [MCP 支持](doc/governance/mcp.md)                           | 服务方法自动注册为 AI 工具，Stateless Streamable HTTP      |
+| [优雅停机](doc/governance/graceful-shutdown.md)             | 四阶段零损伤发布                                           |
+| [服务鉴权](doc/governance/token-auth.md)                    | 基于 Token 的服务认证                                      |
+| [连接预热](doc/governance/warm-up.md)                       | Provider 冷启动权重渐增                                    |
+| [可观测性](doc/governance/observability.md)                 | Micrometer 指标 + OpenTelemetry 链路追踪 + Sentinel 治理   |
+| [QoS 运维面](doc/governance/qos.md)                         | 独立运维 HTTP 端点：服务/线程池/日志级别运行期观测与上下线 |
+| [jaws-store 存储引擎](doc/store/store.md)                   | RocketMQ 风格存储内核设计与 jaws 协议高吞吐验证            |
+| [存储内核压测](doc/store/store-benchmark.md)                | 内核极限吞吐约 2.6–2.8M msg/s：方法与瓶颈归因              |
+| [消费者 Rebalance](doc/store/store-rebalance.md)            | 客户端自主 rebalance 设计取舍与 RocketMQ 对照              |
+| [Kafka 压测](doc/performance/kafka-benchmark.md)            | 官方 kafka-clients 4.4.0 打本地 Kafka 的吞吐读数           |
 
 
 &copy; [hongxi.org](http://hongxi.org)
