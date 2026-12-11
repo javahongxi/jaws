@@ -4,10 +4,10 @@
 # The version lives in the poms and is committed, so every release can be reproduced from
 # its tag. The flow is:
 #
-#   mvn org.codehaus.mojo:versions-maven-plugin:2.23.0:set -DnewVersion=1.0.0 -DprocessAllModules=true
+#   mvn org.codehaus.mojo:versions-maven-plugin:2.23.0:set -DnewVersion=1.0.0 -DprocessAllModules=true -DgenerateBackupPoms=false
 #   git commit -am "release 1.0.0" && git tag v1.0.0
 #   ./deploy.sh                  # ./deploy.sh --dry-run only prints the command
-#   mvn org.codehaus.mojo:versions-maven-plugin:2.23.0:set -DnewVersion=1.0.1-SNAPSHOT -DprocessAllModules=true
+#   mvn org.codehaus.mojo:versions-maven-plugin:2.23.0:set -DnewVersion=1.0.1-SNAPSHOT -DprocessAllModules=true -DgenerateBackupPoms=false
 #   git commit -am "next iteration 1.0.1-SNAPSHOT"
 #
 # Prerequisites:
