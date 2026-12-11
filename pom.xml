@@ -6,7 +6,32 @@
     <artifactId>jaws-parent</artifactId>
     <version>1.0.0-SNAPSHOT</version>
     <packaging>pom</packaging>
+    <name>Jaws</name>
+    <description>Jaws (Java Async Wire Service) — a lightweight RPC framework: jaws protocol over Netty TCP/HTTP/2 plus a hand-written, gRPC-interoperable wire protocol</description>
     <url>https://github.com/javahongxi/jaws</url>
+
+    <licenses>
+        <license>
+            <name>Apache License, Version 2.0</name>
+            <url>https://www.apache.org/licenses/LICENSE-2.0</url>
+        </license>
+    </licenses>
+
+    <developers>
+        <developer>
+            <id>javahongxi</id>
+            <name>javahongxi</name>
+            <email>javahongxi@qq.com</email>
+            <url>https://github.com/javahongxi</url>
+        </developer>
+    </developers>
+
+    <scm>
+        <connection>scm:git:git://github.com/javahongxi/jaws.git</connection>
+        <developerConnection>scm:git:ssh://git@github.com/javahongxi/jaws.git</developerConnection>
+        <url>https://github.com/javahongxi/jaws</url>
+        <tag>HEAD</tag>
+    </scm>
 
     <modules>
         <module>jaws-stream-api</module>
@@ -237,6 +262,19 @@
 
     <build>
         <plugins>
+            <!-- Central Portal replaces the legacy OSSRH staging flow: with extensions=true
+                 the deploy phase uploads a bundle to the portal instead of deploying to a
+                 repository, using the <server> whose id is publishingServerId. -->
+            <plugin>
+                <groupId>org.sonatype.central</groupId>
+                <artifactId>central-publishing-maven-plugin</artifactId>
+                <version>0.7.0</version>
+                <extensions>true</extensions>
+                <configuration>
+                    <publishingServerId>central</publishingServerId>
+                    <autoPublish>true</autoPublish>
+                </configuration>
+            </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-compiler-plugin</artifactId>
@@ -266,7 +304,8 @@
                     <execution>
                         <id>attach-sources</id>
                         <goals>
-                            <goal>jar</goal>
+                            <!-- jar-no-fork keeps the protobuf modules from running protoc twice -->
+                            <goal>jar-no-fork</goal>
                         </goals>
                     </execution>
                 </executions>
@@ -278,5 +317,62 @@
             </plugin>
         </plugins>
     </build>
+
+    <profiles>
+        <!-- Everything Central demands beyond the sources jar: javadoc jar plus GPG
+             signatures. Kept out of the default build so that the day-to-day
+             `./mvnw install -DskipTests` path stays as fast as before. -->
+        <profile>
+            <id>release</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-javadoc-plugin</artifactId>
+                        <version>3.11.3</version>
+                        <executions>
+                            <execution>
+                                <id>attach-javadocs</id>
+                                <goals>
+                                    <goal>jar</goal>
+                                </goals>
+                            </execution>
+                        </executions>
+                        <configuration>
+                            <doclint>none</doclint>
+                            <detectOfflineLinks>false</detectOfflineLinks>
+                            <additionalJOption>-html5</additionalJOption>
+                            <release>${java.version}</release>
+                            <encoding>UTF-8</encoding>
+                            <docencoding>UTF-8</docencoding>
+                            <charset>UTF-8</charset>
+                        </configuration>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-gpg-plugin</artifactId>
+                        <version>3.2.7</version>
+                        <executions>
+                            <execution>
+                                <id>sign-artifacts</id>
+                                <phase>verify</phase>
+                                <goals>
+                                    <goal>sign</goal>
+                                </goals>
+                            </execution>
+                        </executions>
+                        <configuration>
+                            <gpgArguments>
+                                <!-- loopback lets gpg take the passphrase from Maven
+                                     instead of the GUI pinentry, which fails headless -->
+                                <arg>--pinentry-mode</arg>
+                                <arg>loopback</arg>
+                            </gpgArguments>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
 
 </project>

@@ -10,6 +10,15 @@
     <modelVersion>4.0.0</modelVersion>
 
     <artifactId>jaws-harbor</artifactId>
+    <name>jaws-harbor</name>
+    <url>https://github.com/javahongxi/jaws</url>
+
+    <scm>
+        <connection>scm:git:git://github.com/javahongxi/jaws.git</connection>
+        <developerConnection>scm:git:ssh://git@github.com/javahongxi/jaws.git</developerConnection>
+        <url>https://github.com/javahongxi/jaws</url>
+        <tag>HEAD</tag>
+    </scm>
     <description>Jaws lightweight service registry — Nacos-compatible service discovery</description>
 
     <dependencies>

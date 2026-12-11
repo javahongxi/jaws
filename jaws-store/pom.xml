@@ -10,6 +10,15 @@
     <modelVersion>4.0.0</modelVersion>
 
     <artifactId>jaws-store</artifactId>
+    <name>jaws-store</name>
+    <url>https://github.com/javahongxi/jaws</url>
+
+    <scm>
+        <connection>scm:git:git://github.com/javahongxi/jaws.git</connection>
+        <developerConnection>scm:git:ssh://git@github.com/javahongxi/jaws.git</developerConnection>
+        <url>https://github.com/javahongxi/jaws</url>
+        <tag>HEAD</tag>
+    </scm>
     <description>Jaws storage engine practice — RocketMQ-style CommitLog/ConsumeQueue kernel, doubles as a high-throughput validation of the jaws protocol</description>
 
     <dependencies>

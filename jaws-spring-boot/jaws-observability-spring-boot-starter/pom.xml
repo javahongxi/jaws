@@ -10,6 +10,15 @@
     <modelVersion>4.0.0</modelVersion>
 
     <artifactId>jaws-observability-spring-boot-starter</artifactId>
+    <name>jaws-observability-spring-boot-starter</name>
+    <url>https://github.com/javahongxi/jaws</url>
+
+    <scm>
+        <connection>scm:git:git://github.com/javahongxi/jaws.git</connection>
+        <developerConnection>scm:git:ssh://git@github.com/javahongxi/jaws.git</developerConnection>
+        <url>https://github.com/javahongxi/jaws</url>
+        <tag>HEAD</tag>
+    </scm>
     <description>Spring Boot starter for Jaws observability (metrics + tracing + traffic governance meters)</description>
 
     <dependencies>

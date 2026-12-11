@@ -10,6 +10,15 @@
     <modelVersion>4.0.0</modelVersion>
 
     <artifactId>jaws-spring-boot-starter</artifactId>
+    <name>jaws-spring-boot-starter</name>
+    <url>https://github.com/javahongxi/jaws</url>
+
+    <scm>
+        <connection>scm:git:git://github.com/javahongxi/jaws.git</connection>
+        <developerConnection>scm:git:ssh://git@github.com/javahongxi/jaws.git</developerConnection>
+        <url>https://github.com/javahongxi/jaws</url>
+        <tag>HEAD</tag>
+    </scm>
 
     <dependencies>
         <dependency>
