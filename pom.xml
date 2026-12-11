@@ -4,7 +4,7 @@
     <modelVersion>4.0.0</modelVersion>
     <groupId>org.hongxi</groupId>
     <artifactId>jaws-parent</artifactId>
-    <version>1.0.0-SNAPSHOT</version>
+    <version>1.0.0</version>
     <packaging>pom</packaging>
     <name>Jaws</name>
     <description>Jaws (Java Async Wire Service) — a lightweight RPC framework: jaws protocol over Netty TCP/HTTP/2 plus a hand-written, gRPC-interoperable wire protocol</description>
