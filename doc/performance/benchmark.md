@@ -41,10 +41,12 @@ SERIALIZATION=hessian2 THREADS=20 WARMUP=5 DURATION=40 ./run-sample.sh bench-jaw
 # 不吃 THREADS / WARMUP / DURATION。
 ROLE=provider ./run-sample.sh bench-jaws
 ROLE=provider ./run-sample.sh bench-dubbo
+ROLE=provider ./run-sample.sh bench-triple
 
 # 终端 B：consumer 带负载参数，可换参数反复压同一 provider
 ROLE=consumer THREADS=20 WARMUP=5 DURATION=40 ./run-sample.sh bench-jaws
 ROLE=consumer THREADS=20 WARMUP=5 DURATION=40 ./run-sample.sh bench-dubbo
+ROLE=consumer THREADS=20 WARMUP=5 DURATION=40 ./run-sample.sh bench-triple
 
 # ── 快速验证（不参与横向对比）──
 # 默认 4 线程 / 预热 5s / 测量 10s，只确认功能正常。
@@ -57,25 +59,25 @@ SLEEP=5 ./run-sample.sh bench-jaws
 
 ## Benchmark 环境变量
 
-| 变量             | 说明                                                                                           | 默认值       | 适用范围                                           |
-|------------------|------------------------------------------------------------------------------------------------|--------------|----------------------------------------------------|
-| `THREADS`        | 并发线程数                                                                                     | 4            | 全部                                               |
-| `WARMUP`         | 预热秒数                                                                                       | 5            | 全部                                               |
-| `DURATION`       | 测量秒数                                                                                       | 10           | 全部                                               |
-| `PORT`           | 协议端口（bench-jaws 10010；bench-wire / bench-grpc 50051；bench-dubbo 20880）                 | 见左         | bench-jaws / bench-wire / bench-grpc / bench-dubbo |
-| `TRANSPORT`      | 传输层：`netty`（默认 TCP）或 `http2`                                                          | netty        | 仅 bench-jaws                                      |
-| `SERIALIZATION`  | 序列化方式（`fastjson2` / `hessian2` / `protostuff`；bench-dubbo 仅 `fastjson2` / `hessian2`） | fastjson2    | bench-jaws / bench-dubbo                           |
-| `COMPRESSION`    | 压缩方式（`gzip` 或空）                                                                        | 空（不压缩） | 仅 bench-wire                                      |
-| `DISPATCH`       | 消费端形态：`pipeline`（经 ReferenceConfig 代理）或 `direct`（`ManagedChannel` 直调）          | pipeline     | 仅 bench-wire                                      |
-| `SLEEP`          | Provider 端模拟业务耗时（毫秒）                                                                | 0            | bench-injvm / bench-jaws / bench-dubbo             |
-| `SERVER_THREADS` | Provider 业务线程池大小                                                                        | 200          | 仅 bench-dubbo                                     |
-| `ROLE`           | 运行角色：`all` 同进程；`provider` / `consumer` 分进程                                         | all          | bench-jaws / bench-wire / bench-grpc / bench-dubbo |
-| `SERVER`         | bench-grpc 的服务端栈：`wire`（互操作）或 `grpc`（正统 gRPC 参照）                             | wire         | 仅 bench-grpc                                      |
-| `HOST`           | provider 地址，consumer 直连目标                                                               | 127.0.0.1    | 分进程模式                                         |
+| 变量             | 说明                                                                                                          | 默认值       | 适用范围                                                          |
+|------------------|---------------------------------------------------------------------------------------------------------------|--------------|-------------------------------------------------------------------|
+| `THREADS`        | 并发线程数                                                                                                    | 4            | 全部                                                              |
+| `WARMUP`         | 预热秒数                                                                                                      | 5            | 全部                                                              |
+| `DURATION`       | 测量秒数                                                                                                      | 10           | 全部                                                              |
+| `PORT`           | 协议端口（bench-jaws 10010；bench-wire / bench-grpc 50051；bench-dubbo 20880；bench-triple 20890）            | 见左         | bench-jaws / bench-wire / bench-grpc / bench-dubbo / bench-triple |
+| `TRANSPORT`      | 传输层：`netty`（默认 TCP）或 `http2`                                                                         | netty        | 仅 bench-jaws                                                     |
+| `SERIALIZATION`  | 序列化方式（`fastjson2` / `hessian2` / `protostuff`；bench-dubbo / bench-triple 仅 `fastjson2` / `hessian2`） | fastjson2    | bench-jaws / bench-dubbo / bench-triple                           |
+| `COMPRESSION`    | 压缩方式（`gzip` 或空）                                                                                       | 空（不压缩） | 仅 bench-wire                                                     |
+| `DISPATCH`       | 消费端形态：`pipeline`（经 ReferenceConfig 代理）或 `direct`（`ManagedChannel` 直调）                         | pipeline     | 仅 bench-wire                                                     |
+| `SLEEP`          | Provider 端模拟业务耗时（毫秒）                                                                               | 0            | bench-injvm / bench-jaws / bench-dubbo / bench-triple             |
+| `SERVER_THREADS` | Provider 业务线程池大小                                                                                       | 200          | bench-dubbo / bench-triple                                        |
+| `ROLE`           | 运行角色：`all` 同进程；`provider` / `consumer` 分进程                                                        | all          | bench-jaws / bench-wire / bench-grpc / bench-dubbo / bench-triple |
+| `SERVER`         | bench-grpc 的服务端栈：`wire`（互操作）或 `grpc`（正统 gRPC 参照）                                            | wire         | 仅 bench-grpc                                                     |
+| `HOST`           | provider 地址，consumer 直连目标                                                                              | 127.0.0.1    | 分进程模式                                                        |
 
 ### 分进程模式说明
 
-`ROLE=all`（默认）时，provider 与 consumer 在同一 JVM 内，使用进程内 `local` 注册中心；`ROLE=provider` / `ROLE=consumer` 时，两端分属独立 JVM，consumer 通过 `direct` 直连对接：直接指向 provider 的 `HOST:PORT`，无需外部注册中心。bench-jaws、bench-wire、bench-grpc 与 bench-dubbo 均支持。
+`ROLE=all`（默认）时，provider 与 consumer 在同一 JVM 内，使用进程内 `local` 注册中心；`ROLE=provider` / `ROLE=consumer` 时，两端分属独立 JVM，consumer 通过 `direct` 直连对接：直接指向 provider 的 `HOST:PORT`，无需外部注册中心。bench-jaws、bench-wire、bench-grpc、bench-dubbo 与 bench-triple 均支持。
 
 bench-jaws 用法：
 
@@ -107,24 +109,26 @@ provider 角色只导出服务后阻塞，不消费 `THREADS` / `WARMUP` / `DURA
 
 ## 当前性能口径（截至 2026-12-12）
 
-同一硬件（macOS aarch64、8 核、loopback TCP）、同一负载（`hello(String)` 单字符串往返）、20 线程、DURATION=40s、各轮 0 错误（含返回值校验）。dubbo 行的预热时长与错误数未随本轮数据留存，见「dubbo 协议对照（2026-12-12）」。
+同一硬件（macOS aarch64、8 核、loopback TCP）、同一负载（`hello(String)` 单字符串往返）、20 线程、DURATION=40s、各轮 0 错误（含返回值校验）。dubbo 行与 triple 行的预热时长与错误数未随本轮数据留存，见「dubbo 协议对照（2026-12-12）」与「triple 协议对照（2026-12-12）」。
 
-| 配置（客户端 → 服务端） | 传输 / 序列化         | 消费端口径                         | QPS                                    | 采集日 | 演进出处          |
-|-------------------------|-----------------------|------------------------------------|----------------------------------------|--------|-------------------|
-| jaws → jaws             | netty TCP / fastjson2 | 分进程长驻                         | 峰值 **142,876**，5 轮均值 **140,692** | 09-07  | jaws + netty 演进 |
-| wire → wire             | HTTP/2 / protobuf     | 管线（pipeline）                   | **89,945**                             | 09-25  | wire 演进         |
-| wire → wire             | HTTP/2 / protobuf     | Direct API（`DISPATCH=direct`）    | **92,423**                             | 09-24  | wire 演进         |
-| grpc-java → wire 服务端 | HTTP/2 / protobuf     | 第三方客户端互操作（服务端天花板） | **104,967**                            | 09-24  | 互操作对照        |
-| jaws → jaws（http2 腿） | HTTP/2 / fastjson2    | 管线（pipeline）                   | **87,350**                             | 09-24  | wire 演进         |
-| grpc-java → grpc-java   | HTTP/2 / protobuf     | 正统 gRPC 参照（eager pool）       | **70,334**                             | 09-26  | 互操作对照        |
-| dubbo → dubbo           | netty TCP / fastjson2 | 分进程长驻                         | 峰值 **111,700**，3 轮均值 **111,076** | 12-12  | dubbo 协议对照    |
+| 配置（客户端 → 服务端） | 传输 / 序列化                 | 消费端口径                         | QPS                                    | 采集日 | 演进出处          |
+|-------------------------|-------------------------------|------------------------------------|----------------------------------------|--------|-------------------|
+| jaws → jaws             | netty TCP / fastjson2         | 分进程长驻                         | 峰值 **142,876**，5 轮均值 **140,692** | 09-07  | jaws + netty 演进 |
+| wire → wire             | HTTP/2 / protobuf             | 管线（pipeline）                   | **89,945**                             | 09-25  | wire 演进         |
+| wire → wire             | HTTP/2 / protobuf             | Direct API（`DISPATCH=direct`）    | **92,423**                             | 09-24  | wire 演进         |
+| grpc-java → wire 服务端 | HTTP/2 / protobuf             | 第三方客户端互操作（服务端天花板） | **104,967**                            | 09-24  | 互操作对照        |
+| jaws → jaws（http2 腿） | HTTP/2 / fastjson2            | 管线（pipeline）                   | **87,350**                             | 09-24  | wire 演进         |
+| grpc-java → grpc-java   | HTTP/2 / protobuf             | 正统 gRPC 参照（eager pool）       | **70,334**                             | 09-26  | 互操作对照        |
+| dubbo → dubbo           | netty TCP / fastjson2         | 分进程长驻                         | 峰值 **111,700**，3 轮均值 **111,076** | 12-12  | dubbo 协议对照    |
+| tri → tri               | HTTP/2 / fastjson2（wrapper） | 分进程长驻                         | 峰值 **58,763**，3 轮均值 **57,699**   | 12-12  | triple 协议对照   |
 
 要点：
 
 1. **同硬件下能力分三档**：纯 TCP 的 jaws + netty（约 14 万）> 走 HTTP/2 的 wire 传输（管线 89,945、Direct API 92,423、服务端天花板约 10.5 万，jaws-over-http2 腿同量级）。netty TCP 领先 HTTP/2 的差额是 HTTP/2 帧编解码 + 流多路复用 + 应用层双层流控的固有协议税。
 2. **wire 的瓶颈在客户端，不在服务端**：第三方 grpc-java 客户端打同一 wire 服务端能到约 10.5 万，而 wire 自有客户端（Direct API）打同一服务端约 9.2 万、经代理管线约 9.0 万——剩余差距在 wire 客户端核心栈（架构税），见「与 grpc-java 客户端的剩余差距归因」。
 3. **同为 TCP 二进制的 dubbo 协议约 11.1 万**：分进程 3 轮均值 111,076、峰值 111,700（12-12），低于 jaws + netty 的 14 万档，高于 wire 的 HTTP/2 各腿（8.7 万–10.5 万）。该差值跨采集窗口（09-07 vs 12-12），按本文纪律不作归因，仅作量级坐标。
-4. README 的「约 14 万」为钝表述，对应 jaws + netty 分进程稳态，继续有效。
+4. **dubbo triple（HTTP/2）约 5.8 万**：分进程 3 轮均值 57,699、峰值 58,763（12-12），低于 dubbo TCP 腿的 11.1 万，也低于 jaws 自研的 HTTP/2 各腿（8.7 万–10.5 万）。同为 HTTP/2，triple 落在最低档；该差值跨采集窗口，按本文纪律不作归因，仅作量级坐标。
+5. README 的「约 14 万」为钝表述，对应 jaws + netty 分进程稳态，继续有效。
 
 ## 序列化方式对比
 
@@ -351,3 +355,26 @@ ROLE=consumer THREADS=20 DURATION=40 ./run-sample.sh bench-dubbo   # 终端 B
 未留存项：本轮数据未随附预热时长与 Errors 行，故本文不声称这三轮「0 错误」，补测后回填。
 
 harness 为随仓的 `DubboBenchmark`（`bench-dubbo`），与 jaws / wire / grpc 三条腿共用同一套 `runPhase` / `printResult` 骨架与同一个 `DemoService.hello`。依赖为 `dubbo-all-shaded` 3.3.7 并排除 `io.netty:netty-all`：该 jar 把 netty relocate 到 `org.apache.dubbo.netty.shaded.io.netty`，与根 pom 管理的 netty 4.2.20 完全隔离，dubbo 侧跑的是它自带的那份 netty。
+
+## triple 协议对照（2026-12-12）
+
+**结论**：dubbo triple 协议（`tri://`，HTTP/2）分进程 3 轮均值 **57,699**、峰值 **58,763**、极差 3.9%，约为 jaws + netty 分进程均值 140,692 的 41%、dubbo 协议 111,076 的 52%，也低于 wire 的 HTTP/2 各腿（8.7 万–10.5 万）。采集窗口与 jaws 腿不同（09-07 vs 12-12），按本文纪律该差值不作归因，仅作量级坐标。
+
+复现（两终端；provider 长驻，consumer 可多轮复用同一服务端）：
+
+```bash
+ROLE=provider ./run-sample.sh bench-triple                          # 终端 A，Ctrl+C 停止
+ROLE=consumer THREADS=20 DURATION=40 ./run-sample.sh bench-triple   # 终端 B
+```
+
+| 轮次   | 总调用    | QPS    |
+|--------|-----------|--------|
+| 第一轮 | 2,350,533 | 58,763 |
+| 第二轮 | 2,260,456 | 56,511 |
+| 第三轮 | 2,312,903 | 57,823 |
+
+均值 **57,699**，峰值 **58,763**，极差 2,252（3.9%）。配置：triple 协议直连（`RegistryConfig("N/A")`，consumer 直拨 `tri://host:port`，无注册中心）、fastjson2 序列化、20 线程、DURATION=40s、`hello(String)` 单字符串往返，负载与上文各腿一致。默认端口 20890，避开 dubbo 腿的 20880 及其元数据端口（20881 / 20882）。
+
+未留存项：本轮数据未随附预热时长与 Errors 行，故本文不声称这三轮「0 错误」，补测后回填。
+
+harness 为随仓的 `TripleBenchmark`（`bench-triple`），与 dubbo / jaws / wire / grpc 各腿共用同一套 `runPhase` / `printResult` 骨架与同一个 `DemoService.hello`，依赖同为 `dubbo-all-shaded` 3.3.7（排除 `io.netty:netty-all`）。`DemoService` 是 POJO 而非 protobuf stub，triple 走 dubbo 的 wrapper codec，负载仍由 `serialization` 决定（consumer 侧直连 URL 参数）。
