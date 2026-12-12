@@ -118,8 +118,8 @@ CONSUMERS=3 QUEUES=6 ./run-sample.sh store-cluster   # 消费者实例数与队�
 PARTITIONS=12 PRODUCERS=8 CONSUMERS=8 DURATION=30 COMPRESSION=lz4 ./run-sample.sh bench-kafka  # 生产+消费闭环压测
 
 # 性能测试（8 核实测约 14 万 QPS，详见 doc/performance/benchmark.md）
-ROLE=provider THREADS=20 WARMUP=10 DURATION=40 ./run-sample.sh bench-jaws  # 启动服务端
-ROLE=consumer THREADS=20 WARMUP=10 DURATION=40 ./run-sample.sh bench-jaws  # 启动消费端
+ROLE=provider ./run-sample.sh bench-jaws  # 启动服务端
+ROLE=consumer THREADS=20 WARMUP=5 DURATION=40 ./run-sample.sh bench-jaws  # 启动消费端
 ```
 
 ## 代码示例

@@ -54,6 +54,22 @@
             <artifactId>grpc-protobuf</artifactId>
             <version>${grpc.version}</version>
         </dependency>
+        <!-- dubbo stack for DubboBenchmark: dubbo-all-shaded bundles every dubbo
+             module and relocates netty into org.apache.dubbo.netty.shaded.io.netty,
+             so it neither pulls the netty-all tree nor collides with the netty
+             version managed in the root pom. Its published pom still declares
+             netty-all, hence the exclusion. -->
+        <dependency>
+            <groupId>org.apache.dubbo</groupId>
+            <artifactId>dubbo-all-shaded</artifactId>
+            <version>${dubbo.version}</version>
+            <exclusions>
+                <exclusion>
+                    <groupId>io.netty</groupId>
+                    <artifactId>netty-all</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
     </dependencies>
 
     <build>

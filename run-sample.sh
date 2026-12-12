@@ -78,6 +78,7 @@ WIRE_PROVIDER_MAIN="org.hongxi.jaws.sample.wire.provider.WireProvider"
 WIRE_CONSUMER_MAIN="org.hongxi.jaws.sample.wire.consumer.WireConsumer"
 WIRE_BENCHMARK_MAIN="org.hongxi.jaws.sample.benchmark.WireBenchmark"
 GRPC_BENCHMARK_MAIN="org.hongxi.jaws.sample.benchmark.GrpcBenchmark"
+DUBBO_BENCHMARK_MAIN="org.hongxi.jaws.sample.benchmark.DubboBenchmark"
 WIRE_INTEROP_GRPC_CALL_WIRE="org.hongxi.jaws.sample.wire.interop.GrpcCallWireDemo"
 WIRE_INTEROP_WIRE_CALL_GRPC="org.hongxi.jaws.sample.wire.interop.WireCallGrpcDemo"
 WIRE_INTEROP_GRPC_SERVER="org.hongxi.jaws.sample.wire.interop.GrpcServerMain"
@@ -164,6 +165,7 @@ usage() {
     bench-jaws         Benchmark - jaws protocol (default netty transport)
     bench-wire         Benchmark - wire protocol (gRPC wire format over HTTP/2)
     bench-grpc         Benchmark - grpc-java client, server=wire (interop) or server=grpc (pure gRPC reference)
+    bench-dubbo        Benchmark - dubbo protocol (direct connect, no registry)
     bench-store        Benchmark - jaws-store storage kernel (open-loop staged ramp, drives MessageStore directly, no RPC)
     bench-store-rpc    Benchmark - jaws-store RPC closed loop (StoreProducer -> StoreBroker -> StoreConsumer; ROLE=all|broker|producer|consumer)
     kafka              One-shot kafka-clients demo: produce a batch, then consume it back (requires Kafka at 127.0.0.1:9092)
@@ -182,11 +184,12 @@ usage() {
     THREADS            Concurrency thread count (default 4)
     WARMUP             Warm-up seconds (default 5)
     DURATION           Measurement seconds (default 10)
-    PORT               Protocol port (bench-jaws default 10010, bench-wire default 50051)
-    SERIALIZATION      Serialization method (default fastjson2, bench-jaws only)
+    PORT               Protocol port (bench-jaws default 10010, bench-wire default 50051, bench-dubbo default 20880)
+    SERIALIZATION      Serialization method (default fastjson2, bench-jaws / bench-dubbo)
     TRANSPORT          Transport layer: netty (default) or http2 (bench-jaws only)
     COMPRESSION        Compression method (default empty, bench-wire only)
-    SLEEP              Simulated business processing time on provider side in ms (default 0, no simulation, bench-jaws only)
+    SERVER_THREADS     Provider business thread pool size (bench-dubbo only, default 200)
+    SLEEP              Simulated business processing time on provider side in ms (default 0, no simulation, bench-jaws / bench-dubbo)
     ROLE               Run role (default all, same process; provider/consumer for separate processes)
     SERVER             Server stack for bench-grpc: wire (default, interop) or grpc (pure gRPC reference)
     HOST               Provider address (default 127.0.0.1, separate-process mode only)
@@ -303,9 +306,12 @@ usage() {
     # provider from bench-wire ROLE=provider) or pure grpc-java reference server
     SERVER=wire THREADS=20 DURATION=40 ./run-sample.sh bench-grpc
     SERVER=grpc THREADS=20 DURATION=40 ./run-sample.sh bench-grpc
-    # Separate-process benchmark: run in two terminals (bench-jaws only)
+    # Separate-process benchmark: run in two terminals (bench-jaws / bench-dubbo).
+    # The provider stays up, so the consumer can be re-run with other parameters.
     ROLE=provider ./run-sample.sh bench-jaws
     ROLE=consumer THREADS=20 ./run-sample.sh bench-jaws
+    ROLE=provider ./run-sample.sh bench-dubbo
+    ROLE=consumer THREADS=20 WARMUP=5 DURATION=40 ./run-sample.sh bench-dubbo
 
 EOF
 }
@@ -1947,20 +1953,26 @@ cmd_bench_jaws() {
     local cp
     cp=$(build_classpath "$BENCHMARK_MODULE")
     cp="$cp:$BENCHMARK_MODULE/target/classes:jaws-samples/jaws-sample-injvm/target/classes"
-    echo "Running Benchmark [jaws+$transport] role=$role threads=$threads warmup=${warmup}s duration=${duration}s port=$port serialization=$serialization transport=$transport sleep=${sleep_ms}ms host=$host"
+    # THREADS / WARMUP / DURATION drive runPhase, which only all / consumer reach.
+    local load=""
+    if [ "$role" != "provider" ]; then
+        load=" threads=$threads warmup=${warmup}s duration=${duration}s"
+    fi
+    echo "Running Benchmark [jaws+$transport] role=$role$load port=$port serialization=$serialization transport=$transport sleep=${sleep_ms}ms host=$host"
     echo "--------------------------------------------"
-    java -cp "$cp" \
-        -Dprotocol=jaws \
-        -Dtransport="$transport" \
-        -Drole="$role" \
-        -Dthreads="$threads" \
-        -Dwarmup="$warmup" \
-        -Dduration="$duration" \
-        -Dport="$port" \
-        -Dserialization="$serialization" \
-        -Dsleep="$sleep_ms" \
-        -Dhost="$host" \
-        "$BENCHMARK_MAIN"
+    local -a bench_args=(
+        -Dprotocol=jaws
+        -Dtransport="$transport"
+        -Drole="$role"
+        -Dport="$port"
+        -Dserialization="$serialization"
+        -Dsleep="$sleep_ms"
+        -Dhost="$host"
+    )
+    if [ "$role" != "provider" ]; then
+        bench_args+=(-Dthreads="$threads" -Dwarmup="$warmup" -Dduration="$duration")
+    fi
+    java -cp "$cp" "${bench_args[@]}" "$BENCHMARK_MAIN"
 }
 
 cmd_bench_wire() {
@@ -1976,18 +1988,24 @@ cmd_bench_wire() {
     local cp
     cp=$(build_classpath "$BENCHMARK_MODULE")
     cp="$cp:$BENCHMARK_MODULE/target/classes:jaws-samples/jaws-sample-injvm/target/classes"
-    echo "Running Benchmark [wire] role=$role threads=$threads warmup=${warmup}s duration=${duration}s port=$port compression=${compression:-none} dispatch=$dispatch host=$host"
+    # THREADS / WARMUP / DURATION drive runPhase, which only all / consumer reach.
+    local load=""
+    if [ "$role" != "provider" ]; then
+        load=" threads=$threads warmup=${warmup}s duration=${duration}s"
+    fi
+    echo "Running Benchmark [wire] role=$role$load port=$port compression=${compression:-none} dispatch=$dispatch host=$host"
     echo "--------------------------------------------"
-    java -cp "$cp" \
-        -Drole="$role" \
-        -Dthreads="$threads" \
-        -Dwarmup="$warmup" \
-        -Dduration="$duration" \
-        -Dport="$port" \
-        -Dcompression="$compression" \
-        -Ddispatch="$dispatch" \
-        -Dhost="$host" \
-        "$WIRE_BENCHMARK_MAIN"
+    local -a bench_args=(
+        -Drole="$role"
+        -Dport="$port"
+        -Dcompression="$compression"
+        -Ddispatch="$dispatch"
+        -Dhost="$host"
+    )
+    if [ "$role" != "provider" ]; then
+        bench_args+=(-Dthreads="$threads" -Dwarmup="$warmup" -Dduration="$duration")
+    fi
+    java -cp "$cp" "${bench_args[@]}" "$WIRE_BENCHMARK_MAIN"
 }
 
 cmd_bench_grpc() {
@@ -2002,17 +2020,66 @@ cmd_bench_grpc() {
     local cp
     cp=$(build_classpath "$BENCHMARK_MODULE")
     cp="$cp:$BENCHMARK_MODULE/target/classes:jaws-samples/jaws-sample-injvm/target/classes"
-    echo "Running Benchmark [grpc-java client -> $server] role=$role threads=$threads warmup=${warmup}s duration=${duration}s port=$port host=$host"
+    # THREADS / WARMUP / DURATION drive runPhase, which only all / consumer reach.
+    local load=""
+    if [ "$role" != "provider" ]; then
+        load=" threads=$threads warmup=${warmup}s duration=${duration}s"
+    fi
+    echo "Running Benchmark [grpc-java client -> $server] role=$role$load port=$port host=$host"
     echo "--------------------------------------------"
-    java -cp "$cp" \
-        -Dserver="$server" \
-        -Drole="$role" \
-        -Dthreads="$threads" \
-        -Dwarmup="$warmup" \
-        -Dduration="$duration" \
-        -Dport="$port" \
-        -Dhost="$host" \
-        "$GRPC_BENCHMARK_MAIN"
+    local -a bench_args=(
+        -Dserver="$server"
+        -Drole="$role"
+        -Dport="$port"
+        -Dhost="$host"
+    )
+    if [ "$role" != "provider" ]; then
+        bench_args+=(-Dthreads="$threads" -Dwarmup="$warmup" -Dduration="$duration")
+    fi
+    java -cp "$cp" "${bench_args[@]}" "$GRPC_BENCHMARK_MAIN"
+}
+
+#
+# Dubbo protocol benchmark, same shape as cmd_bench_jaws: one foreground JVM per
+# role. Split processes are the point - provider and consumer in one JVM would
+# share CPU and GC, so the numbers would describe the machine, not the protocol.
+# ROLE=provider blocks until Ctrl-C, so the consumer can be re-run against it with
+# other THREADS / DURATION / SERIALIZATION without restarting the provider.
+# Env: ROLE, THREADS, WARMUP, DURATION, PORT, HOST, SERIALIZATION, SERVER_THREADS, SLEEP.
+#
+cmd_bench_dubbo() {
+    ensure_built
+    local role="${ROLE:-all}"
+    local threads="${THREADS:-4}"
+    local warmup="${WARMUP:-5}"
+    local duration="${DURATION:-10}"
+    local port="${PORT:-20880}"
+    local host="${HOST:-127.0.0.1}"
+    local serialization="${SERIALIZATION:-fastjson2}"
+    local server_threads="${SERVER_THREADS:-200}"
+    local sleep_ms="${SLEEP:-0}"
+    local cp
+    cp=$(build_classpath "$BENCHMARK_MODULE")
+    cp="$cp:$BENCHMARK_MODULE/target/classes:jaws-samples/jaws-sample-injvm/target/classes"
+    # THREADS / WARMUP / DURATION drive runPhase, which only all / consumer reach.
+    local load=""
+    if [ "$role" != "provider" ]; then
+        load=" threads=$threads warmup=${warmup}s duration=${duration}s"
+    fi
+    echo "Running Benchmark [dubbo] role=$role$load port=$port host=$host serialization=$serialization serverThreads=$server_threads sleep=${sleep_ms}ms"
+    echo "--------------------------------------------"
+    local -a bench_args=(
+        -Drole="$role"
+        -Dport="$port"
+        -Dhost="$host"
+        -Dserialization="$serialization"
+        -DserverThreads="$server_threads"
+        -Dsleep="$sleep_ms"
+    )
+    if [ "$role" != "provider" ]; then
+        bench_args+=(-Dthreads="$threads" -Dwarmup="$warmup" -Dduration="$duration")
+    fi
+    java -cp "$cp" "${bench_args[@]}" "$DUBBO_BENCHMARK_MAIN"
 }
 
 #
@@ -2315,6 +2382,7 @@ case "${1:-}" in
     bench-jaws)  cmd_bench_jaws ;;
     bench-wire)  cmd_bench_wire ;;
     bench-grpc)  cmd_bench_grpc ;;
+    bench-dubbo) cmd_bench_dubbo ;;
     -h|--help|help|"") usage ;;
     *)
         echo "Unknown command: $1"

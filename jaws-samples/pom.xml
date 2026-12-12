@@ -62,6 +62,7 @@
     <properties>
         <spring-boot.version>4.2.0</spring-boot.version>
         <grpc.version>1.84.0</grpc.version>
+        <dubbo.version>3.3.7</dubbo.version>
         <!-- samples are runnable applications, not a published library: they neither
              need sources/javadoc jars nor may they reach the Central Portal -->
         <maven.source.skip>true</maven.source.skip>

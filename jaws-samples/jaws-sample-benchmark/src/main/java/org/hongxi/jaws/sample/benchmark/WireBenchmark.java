@@ -71,9 +71,12 @@ public class WireBenchmark {
         System.out.println("============================================");
         System.out.println("  role      : " + ROLE);
         System.out.println("  dispatch  : " + DISPATCH + " (consumer path)");
-        System.out.println("  threads   : " + THREADS);
-        System.out.println("  warmup    : " + WARMUP_SECONDS + "s");
-        System.out.println("  duration  : " + DURATION_SECONDS + "s");
+        // provider only exports and blocks; the load knobs belong to the consumer side
+        if (!"provider".equals(ROLE)) {
+            System.out.println("  threads   : " + THREADS);
+            System.out.println("  warmup    : " + WARMUP_SECONDS + "s");
+            System.out.println("  duration  : " + DURATION_SECONDS + "s");
+        }
         System.out.println("  port      : " + PORT);
         System.out.println("  compress  : " + (COMPRESSION.isEmpty() ? "none" : COMPRESSION));
 
