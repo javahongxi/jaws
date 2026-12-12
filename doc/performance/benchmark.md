@@ -109,7 +109,7 @@ provider 角色只导出服务后阻塞，不消费 `THREADS` / `WARMUP` / `DURA
 
 ## 当前性能口径（截至 2026-12-12）
 
-同一硬件（macOS aarch64、8 核、loopback TCP）、同一负载（`hello(String)` 单字符串往返）、20 线程、DURATION=40s、各轮 0 错误（含返回值校验）。dubbo 行与 triple 行的预热时长与错误数未随本轮数据留存，见「dubbo 协议对照（2026-12-12）」与「triple 协议对照（2026-12-12）」。
+同一硬件（macOS aarch64、8 核、loopback TCP）、同一负载（`hello(String)` 单字符串往返）、20 线程、DURATION=40s、各轮 0 错误（含返回值校验）。dubbo 行与 triple 行的预热时长未随本轮数据留存；dubbo 行三轮已确认 0 错误，triple 行错误数仍未留存，见「dubbo 协议对照（2026-12-12）」与「triple 协议对照（2026-12-12）」。
 
 | 配置（客户端 → 服务端） | 传输 / 序列化                 | 消费端口径                         | QPS                                    | 采集日 | 演进出处          |
 |-------------------------|-------------------------------|------------------------------------|----------------------------------------|--------|-------------------|
@@ -352,9 +352,97 @@ ROLE=consumer THREADS=20 DURATION=40 ./run-sample.sh bench-dubbo   # 终端 B
 
 均值 **111,076**，峰值 **111,700**，极差 1,208（1.1%）。配置：dubbo 协议直连（`RegistryConfig("N/A")`，consumer 直拨 `dubbo://host:port`，无注册中心）、fastjson2 序列化、20 线程、DURATION=40s、`hello(String)` 单字符串往返，负载与上文各腿一致。
 
-未留存项：本轮数据未随附预热时长与 Errors 行，故本文不声称这三轮「0 错误」，补测后回填。
+错误：三轮 Errors 均为 0（含返回值校验）。预热时长未随本轮数据留存。
 
 harness 为随仓的 `DubboBenchmark`（`bench-dubbo`），与 jaws / wire / grpc 三条腿共用同一套 `runPhase` / `printResult` 骨架与同一个 `DemoService.hello`。依赖为 `dubbo-all-shaded` 3.3.7 并排除 `io.netty:netty-all`：该 jar 把 netty relocate 到 `org.apache.dubbo.netty.shaded.io.netty`，与根 pom 管理的 netty 4.2.20 完全隔离，dubbo 侧跑的是它自带的那份 netty。
+
+### hessian2 序列化对照（2026-12-12）
+
+**结论**：同窗口下 dubbo 协议换 hessian2 为 **103,782**、jaws + netty 换 hessian2 为 **130,494**，jaws 是 dubbo 的 **1.257 倍**——与 fastjson2 下的 1.266 倍几乎一致。**序列化方式不解释两者的吞吐差距**；下文「编解码与序列化交界的机制差异」一节据此修正了归因。
+
+复现（两终端；jaws 腿同参数，PORT=10010）：
+
+```bash
+ROLE=provider SERIALIZATION=hessian2 ./run-sample.sh bench-dubbo                    # 终端 A
+ROLE=consumer SERIALIZATION=hessian2 THREADS=20 WARMUP=5 DURATION=40 ./run-sample.sh bench-dubbo  # 终端 B
+```
+
+| 腿（20 线程 / WARMUP=5s / DURATION=40s） | 三轮 QPS                    | 均值        | 峰值        | 极差  |
+|------------------------------------------|-----------------------------|-------------|-------------|-------|
+| dubbo → dubbo（netty TCP / hessian2）    | 103,674 / 103,403 / 104,269 | **103,782** | **104,269** | 0.83% |
+| jaws → jaws（netty TCP / hessian2）      | 129,943 / 130,921 / 130,617 | **130,494** | **130,921** | 0.75% |
+
+每请求耗时对照（`1e6 / QPS`，双端合计口径）：
+
+| 序列化    | dubbo    | jaws     | 差值         |
+|-----------|----------|----------|--------------|
+| fastjson2 | 9.003 us | 7.108 us | **1.895 us** |
+| hessian2  | 9.636 us | 7.663 us | **1.972 us** |
+
+要点：
+
+1. **换 hessian2 后每请求差距没有收窄，反而 +0.077us（+4.1%）**。绝对 QPS 差从 29,616 降到 26,712 只是因为两边同时变慢，比值（1.266 → 1.257）基本不动。
+2. **这次切换已把「元数据降级」从 dubbo 侧拿掉**——dubbo 的 hessian2 适配层（`Hessian2ObjectOutput/Input`）的 `writeUTF/writeInt/writeLong/writeByte` 都是原生 hessian2 流式写（`mH2o.writeString/writeInt/writeLong`），不像 fastjson2 那样转调 `writeObject` 走 JSONB。差距仍在，说明该机制不是 3 万的来源。
+3. 各自相对 fastjson2 的降幅：jaws −7.3%（130,494 vs 140,692，跨窗口；与 08-24 同窗口的 −7.8% 互证）、dubbo −6.6%（103,782 vs 111,076，同为 12-12）。dubbo 降幅更小，进一步说明它在 fastjson2 下并未额外吃亏。
+
+错误：两组各三轮 Errors 均为 0（含返回值校验）。预热时长未随本轮数据留存。
+
+### 编解码与序列化交界的机制差异（源码分析，差异二已被实测证伪）
+
+**结论**：把「jaws 14 万 vs dubbo 11.1 万」放到编解码与序列化的交界处看，代码层面的差异确实存在，但**都不是该差距的来源**：一是「dubbo 的 Codec2 模块中立、必须自己转一道 byte[]」这个前提本身不成立（netty4 的桥接层零拷贝）；二是 fastjson2 适配层的元数据降级虽属实，但换用无降级的 hessian2 后差距并未收窄（见上一节）。本节保留为机制记录，**归因结论以实测为准**。
+
+源码基线：本地 dubbo master（`3.3.8-SNAPSHOT`，commit `51e3a3e88f`），与压测所用的 `dubbo-all-shaded` 3.3.7 非同一快照，结论以 3.3.7 复核为准。
+
+**前提修正——桥接层零拷贝**：`NettyCodecAdapter.InternalEncoder/InternalDecoder` 用 `NettyBackedChannelBuffer` 直接包装 netty `ByteBuf`（仅一个 `final ByteBuf buffer` 字段，读写全部直通），不经过 `HeapChannelBuffer` 那条 byte[] 路径。所以「Codec2 不依赖 netty → 必然多一次拷贝」这条链在 netty4 上不成立。
+
+**差异一：协议头与 body 的物化（解码侧）**
+
+| 步骤         | dubbo                                                                                                                                 | jaws                                                              |
+|--------------|---------------------------------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------------|
+| 帧头         | 每次帧解析 `new byte[Math.min(readable, 16)]` + `readBytes`（`ExchangeCodec.decode`）                                                 | `NettyDecoder` 直接 `readShort/readByte/readLong/readInt`，零分配 |
+| body 交付    | `DubboCodec.readMessageData` 把整段 body `new byte[len]` + `read`，再包 `UnsafeByteArrayInputStream`                                  | `readRetainedSlice` + `ByteBufInputStream`，零拷贝                |
+| 尾帧空探     | `DubboCountCodec` 的 do-while 读完最后一帧后必然再探一次 `decode`（再分配一个头数组后回滚 readerIndex），外加 `MultiMessage.create()` | `ByteToMessageDecoder` 循环，`readableBytes` 不足直接返回         |
+| 解码所在线程 | IO 线程只做 byte[] 物化，JSONB 解析在业务线程（`decode.in.io.thread` 默认 false）                                                     | IO 线程只解析帧头并 retain，业务线程做解码                        |
+
+body 物化是为延迟解码服务的（`DecodeableRpcInvocation/Result` 持 byte[] 跨线程），属于设计取舍而非疏漏。
+
+**差异二：fastjson2 适配层的元数据降级（机制属实，但非差距来源）**
+
+dubbo 的 fastjson2 实现把**所有**基础类型写都转给了 `writeObject`：
+
+```java
+// FastJson2ObjectOutput
+public void writeUTF(String v) { writeObject(v); }
+public void writeByte(byte v)  { writeObject(v); }
+```
+
+而 `writeObject` 是 `JSONB.toBytes` + 4 字节长度 `byte[]` + `os.write`；读侧 `readUTF` 同样转 `readObject(String.class)`，再叠一次 `readLength()` 的 `new byte[4]`。结果是**协议元数据字段也要走 JSONB 往返**。jaws 的 `FastJson2Serialization` 只让业务对象走 JSONB，元数据走 `DataOutputStream` / `DataInputStream` 原生，attachments 的每个 KV 也是原生 `writeUTF`。
+
+以 `hello(String)` 单次调用计（n 为参数个数）：
+
+|        | dubbo 字段                                                                                    | JSONB 次数 | jaws 字段                                                                 | JSONB 次数 |
+|--------|-----------------------------------------------------------------------------------------------|------------|---------------------------------------------------------------------------|------------|
+| 请求体 | `writeUTF`×5（dubboVersion / path / version / methodName / paramDesc）+ arg + attachments map | **6 + n**  | `writeUTF`×3（interface / method / paramDesc）+ arg + attachments size/KV | **n**      |
+| 响应体 | `writeByte`（转 JSONB）+ `writeObject` + attachments map                                      | **3**      | `writeLong`（原生）+ `writeUTF`（原生）+ `writeObject`                    | **1**      |
+
+双端合计，dubbo 每请求多做约 8 次 JSONB 编码 + 8 次 JSONB 解码（含相应临时 byte[]），而 `hello(String)` 的 body 只有一百多字节。
+
+**附带：诊断层每请求分配**
+
+- 编码侧每次都构造 `Collections.singletonMap("requestId", id)`（Long 装箱）再传给 `DiagnosticSpan.observe`，span 为 null 时是纯白分配；
+- 解码成功路径也调 `RpcDiagnostics.codec`，内部 `fields(...)` 先建 6 项 Map（多次装箱）再判断是否记录。
+
+两者与编解码同线程同生命周期，计入交界成本；jaws 侧无对应开销。
+
+**量级对照（已被实测否证）**：140,692 vs 111,076 折合每请求双端合计差约 **1.9us**（1/111076 − 1/140692）。机制上差异二的估算量级（2~4us，fastjson2 短字符串 100~300ns/次）确实能覆盖这个差，但 hessian2 实测推翻了它：换成无元数据降级的 hessian2 后，差值从 1.895us 变为 1.972us，**没有收窄**。按本文纪律，估算量级不可用于归因。
+
+**验证方案**：
+
+1. **JFR 采样两侧 provider/consumer**，看 `JSONB.toBytes/parseObject`、`DubboCodec.readMessageData`、`Bytes.copyOf` 的占比——若 JSONB 元数据占比是个位数百分比，差异二不成立，差距在别处；
+2. **最小 patch 对照**：把 dubbo 的 `FastJson2ObjectOutput.writeUTF/writeByte` 改成原生写、`readUTF` 改成原生读（不改协议布局），同窗口重测。这是把差异二从相关变成因果的唯一判定性实验；
+3. ~~**换序列化交叉验证**~~ —— **已执行（见「hessian2 序列化对照」一节）**：hessian2 的 `writeUTF/writeInt/writeLong/writeByte` 确认是原生流式写、不转调 `writeObject`，而换过去后 dubbo 的每请求差距未收窄（1.895us → 1.972us）。**差异二被证伪**，3 万差距不在序列化与编解码的交界处。
+
+剩余待查方向（未执行）：线程模型（dubbo 默认 `decode.in.io.thread=false` 带来的 IO↔业务线程往返、`SERVER_THREADS=200` 的池形态）、pipeline 层级与 handler 数量、每请求的 `DefaultFuture` / `RpcContext` 生命周期成本。建议先做第 1 项的 JFR 双向采样再定方向。
 
 ## triple 协议对照（2026-12-12）
 

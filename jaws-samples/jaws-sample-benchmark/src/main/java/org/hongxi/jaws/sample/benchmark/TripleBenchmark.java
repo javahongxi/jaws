@@ -318,7 +318,7 @@ public class TripleBenchmark {
         System.out.println("\n--------------------------------------------");
         System.out.println("  Results");
         System.out.println("--------------------------------------------");
-        System.out.println("  Protocol     : tri (direct connect, HTTP/2)");
+        System.out.println("  Protocol     : tri");
         System.out.println("  Serialization: " + SERIALIZATION);
         System.out.printf("  Threads      : %,d%n", THREADS);
         System.out.println("  Sleep        : " + (SLEEP_MS > 0 ? SLEEP_MS + "ms" : "N/A"));
