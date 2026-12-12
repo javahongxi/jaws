@@ -10,11 +10,11 @@
 
 jaws 的实测形态非常典型（数据出处：[benchmark.md](benchmark.md)「传输层对比：netty vs http2 vs wire」节，2026-08-27，20 线程 / WARMUP=5s / DURATION=40s）：
 
-| 传输 | Avg | P99 | P99.9 |
-|------|-----|-----|-------|
-| netty TCP | 204 us | 381 us | **662 us** |
-| http2 | 272 us | 445 us | **2,076 us** |
-| wire | 271 us | 484 us | **1,988 us** |
+| 传输      | Avg    | P99    | P99.9        |
+|-----------|--------|--------|--------------|
+| netty TCP | 204 us | 381 us | **662 us**   |
+| http2     | 272 us | 445 us | **2,076 us** |
+| wire      | 271 us | 484 us | **1,988 us** |
 
 平均只差 1.33 倍，P99 差 1.17 倍，**P99.9 差到约 3 倍**——协议税在尾部被放大，这正是"毛刺归因"要解释的现象。
 
@@ -39,12 +39,12 @@ jaws 的实测形态非常典型（数据出处：[benchmark.md](benchmark.md)�
 
 确认测量可信后，按层排查，每层有对应工具：
 
-| 层 | 典型毛刺源 | 定位手段 |
-|----|-----------|---------|
-| JVM | Young GC 停顿、JIT 编译/去优化、safepoint | JFR `jdk.GCPhasePause`、GC 日志 |
+| 层   | 典型毛刺源                                          | 定位手段                                          |
+|------|-----------------------------------------------------|---------------------------------------------------|
+| JVM  | Young GC 停顿、JIT 编译/去优化、safepoint           | JFR `jdk.GCPhasePause`、GC 日志                   |
 | 线程 | event loop 被阻塞、业务池排队、线程生灭、上下文切换 | jstack、JFR `jdk.ThreadPark`、**wall-clock 采样** |
-| 协议 | HTTP/2 帧编解码、HPACK、流控窗口、多路复用管理 | JFR 热点 + A/B 对照 |
-| OS | 调度抖动、CPU 频率、后台进程 | 安静窗口复测、pidstat |
+| 协议 | HTTP/2 帧编解码、HPACK、流控窗口、多路复用管理      | JFR 热点 + A/B 对照                               |
+| OS   | 调度抖动、CPU 频率、后台进程                        | 安静窗口复测、pidstat                             |
 
 关键一点：**尾延迟往往在 off-CPU**。CPU 热点采样只能看到"谁在烧 CPU"，看不到"谁在等"。async-profiler 的 wall-clock 模式、JFR 的 park/monitor 事件，才是尾延迟归因的主武器。
 
@@ -68,11 +68,11 @@ bench-grpc 首跑曾钉死在约 1.5 万 QPS：benchmark 模块缺 `logback.xml`
 
 平均只贵约 68us，但帧组装拆解、stream 管理、双层流控这些开销在偶发时刻叠加，把 P99.9 拉到约 3 倍。JFR 双向对比钉死了结构差异（见 [benchmark.md](benchmark.md)「与 grpc-java 客户端的剩余差距归因」节）：
 
-| 成本项 | wire 客户端 | grpc-java 客户端 |
-|------|------|------|
-| HPACK / 头字符串比较 | ~23% | ~4% |
-| pipeline 遍历（每 RPC 一个 child channel） | 8.3% | 0% |
-| netty Promise 机器 | ~11% | 4.7% |
+| 成本项                                     | wire 客户端 | grpc-java 客户端 |
+|--------------------------------------------|-------------|------------------|
+| HPACK / 头字符串比较                       | ~23%        | ~4%              |
+| pipeline 遍历（每 RPC 一个 child channel） | 8.3%        | 0%               |
+| netty Promise 机器                         | ~11%        | 4.7%             |
 
 处置分两类：
 
@@ -89,12 +89,12 @@ grpc-java 服务端每 RPC 的回调链穿越三层 executor 包装才落到用�
 
 jaws-store 有一组现成的 A/B 把这个开关钉死（数据出处：[store-benchmark.md](../store/store-benchmark.md) §12，三进程 RPC 闭环、每引用 inflight 512）：
 
-| 准入线 | producers（Σ 在途） | accepted/s | failed | send avg | verdict |
-|--------|--------------------|-----------|--------|----------|---------|
-| 1200 | 3（1,536） | 121,461 | 1,374,023 | 11.96ms | SEND_FAILED |
-| **2000（现默认）** | 3（1,536） | 120,719 | **0** | 11.96ms | **OFFER_OK** |
-| 1200 | 16（8,192） | 125,622 | 2,199,990 | 64.8ms | SEND_FAILED |
-| 10200 | 16（8,192） | 120,551 | **0** | 67.8ms | **OFFER_OK** |
+| 准入线             | producers（Σ 在途） | accepted/s | failed    | send avg | verdict      |
+|--------------------|---------------------|------------|-----------|----------|--------------|
+| 1200               | 3（1,536）          | 121,461    | 1,374,023 | 11.96ms  | SEND_FAILED  |
+| **2000（现默认）** | 3（1,536）          | 120,719    | **0**     | 11.96ms  | **OFFER_OK** |
+| 1200               | 16（8,192）         | 125,622    | 2,199,990 | 64.8ms   | SEND_FAILED  |
+| 10200              | 16（8,192）         | 120,551    | **0**     | 67.8ms   | **OFFER_OK** |
 
 三个要点：
 

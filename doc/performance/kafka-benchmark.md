@@ -4,12 +4,12 @@
 
 **先给结论**（默认参数共 4 轮，均值为前 3 轮；口径与偏差见 §5）：
 
-| 指标 | 读数 | 口径 |
-|------|------|------|
-| 生产吞吐 | **≈2.59M rec/s**（3 轮 2.45M–2.67M） | 4 producer 线程 × 各持独立 `KafkaProducer`，15s 自由跑 |
-| 消费吞吐 | **≈2.36M rec/s**（3 轮 2.22M–2.44M） | 同组 4 consumer 并发排空 |
-| 单条落盘 | **≈142B**（msgSize 128 + key + v2 记录头） | RF=1，无副本放大，`kafka-log-dirs` 实测 |
-| 磁盘增量 | **0 → ≈4.59GB** | 约 3240 万条 / 15s ≈ 306MB/s |
+| 指标     | 读数                                       | 口径                                                   |
+|----------|--------------------------------------------|--------------------------------------------------------|
+| 生产吞吐 | **≈2.59M rec/s**（3 轮 2.45M–2.67M）       | 4 producer 线程 × 各持独立 `KafkaProducer`，15s 自由跑 |
+| 消费吞吐 | **≈2.36M rec/s**（3 轮 2.22M–2.44M）       | 同组 4 consumer 并发排空                               |
+| 单条落盘 | **≈142B**（msgSize 128 + key + v2 记录头） | RF=1，无副本放大，`kafka-log-dirs` 实测                |
+| 磁盘增量 | **0 → ≈4.59GB**                            | 约 3240 万条 / 15s ≈ 306MB/s                           |
 
 > 上一版读数（produce ≈1.40M / consume ≈1.36M rec/s）是在 **root DEBUG** 下测的，已作废：`jaws-sample-kafka` 当时没有 `logback.xml`，logback 缺省回落 root DEBUG，kafka-clients 逐请求/逐批次打日志（10s 内 14.2 万行、96MB），benchmark 实际测的是控制台 I/O。补上 `logback.xml`（`org.apache.kafka=WARN`）后同参数 10s A/B：生产 1.72M → 2.43M rec/s（+42%），消费 1.46M → 2.00M rec/s（+38%），avg 发送延迟 479ms → 30ms。
 
@@ -19,11 +19,11 @@
 
 本地集群由根目录的 [kafka.sh](../../kafka.sh) 管理（三节点 combined `broker,controller`，controller quorum = node 1/2/3）：
 
-| 节点 | PLAINTEXT（客户端） | CONTROLLER | log.dirs |
-|------|--------------------|------------|----------|
-| Broker 1 | `localhost:9092` | 9093 | `/tmp/kraft-logs-1` |
-| Broker 2 | `localhost:9094` | 9095 | `/tmp/kraft-logs-2` |
-| Broker 3 | `localhost:9096` | 9097 | `/tmp/kraft-logs-3` |
+| 节点     | PLAINTEXT（客户端） | CONTROLLER | log.dirs            |
+|----------|---------------------|------------|---------------------|
+| Broker 1 | `localhost:9092`    | 9093       | `/tmp/kraft-logs-1` |
+| Broker 2 | `localhost:9094`    | 9095       | `/tmp/kraft-logs-2` |
+| Broker 3 | `localhost:9096`    | 9097       | `/tmp/kraft-logs-3` |
 
 ```bash
 # 起集群（找/解压 Kafka → 生成三份配置 → 格式化 → 启动 → 轮询到 3/3 就绪）
@@ -77,12 +77,12 @@ BOOTSTRAP=localhost:9094 TOPIC=my-bench ./run-sample.sh bench-kafka
 
 ## 4. 结果（默认配置，4 轮）
 
-| 轮次 | 生产 rec/s | 消费 rec/s | avg 发送延迟 | max 延迟 | 备注 |
-|---|---|---|---|---|---|
-| 1 | 2,643,808 | 2,438,872 | 86ms | 510ms | |
-| 2 | 2,668,025 | 2,422,301 | 62ms | 687ms | |
-| 3 | 2,454,672 | 2,222,015 | 46ms | 417ms | |
-| 4 | 2,160,282 | 2,013,949 | 25ms | 300ms | 磁盘计量轮；broker 仍挂着约 16GB 前几轮"已删未回收"段，I/O 有干扰，按低值样本看 |
+| 轮次 | 生产 rec/s | 消费 rec/s | avg 发送延迟 | max 延迟 | 备注                                                                            |
+|------|------------|------------|--------------|----------|---------------------------------------------------------------------------------|
+| 1    | 2,643,808  | 2,438,872  | 86ms         | 510ms    |                                                                                 |
+| 2    | 2,668,025  | 2,422,301  | 62ms         | 687ms    |                                                                                 |
+| 3    | 2,454,672  | 2,222,015  | 46ms         | 417ms    |                                                                                 |
+| 4    | 2,160,282  | 2,013,949  | 25ms         | 300ms    | 磁盘计量轮；broker 仍挂着约 16GB 前几轮"已删未回收"段，I/O 有干扰，按低值样本看 |
 
 （各轮 produced 依次为 39,670,582 / 40,022,178 / 36,823,210 / 32,408,878，4 轮 `offer-failed=0`、`backlog=0`、`RESULT: OK`，`consumed` 与 `produced` 逐轮精确相等。）
 
