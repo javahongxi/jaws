@@ -470,6 +470,35 @@ public void writeByte(byte v)  { writeObject(v); }
 
 剩余待查方向（未执行）：线程模型（dubbo 默认 `decode.in.io.thread=false` 带来的 IO↔业务线程往返、`SERVER_THREADS=200` 的池形态）、pipeline 层级与 handler 数量、每请求的 `DefaultFuture` / `RpcContext` 生命周期成本。建议先做第 1 项的 JFR 双向采样再定方向。
 
+### provider 换用 jaws 线程池（2026-12-13）
+
+**结论**：provider 侧业务线程池从 dubbo 默认 `fixed` 换成 jaws 的 `EagerThreadPoolExecutor`（core=20 / max=200）后，分进程 3 轮均值 **122,686**、峰值 **122,982**、极差 0.58%，三轮 0 错误。该值较 12-12 的 dubbo 腿 111,076 高 10.5%，但**两者跨采集窗口，按本文纪律不作归因**；且收益来自池实现还是线程数 200→20 尚未区分（见要点 2）。
+
+复现（两终端；provider 侧以 `-Dthreadpool=jaws` 选中随仓的 `JawsThreadPool` SPI 扩展，不传则仍为 dubbo 默认 `fixed`）：
+
+```bash
+JAVA_TOOL_OPTIONS="-Dthreadpool=jaws -DcoreThreads=20" ROLE=provider ./run-sample.sh bench-dubbo   # 终端 A
+ROLE=consumer THREADS=20 WARMUP=5 DURATION=40 ./run-sample.sh bench-dubbo                            # 终端 B
+```
+
+| 轮次   | 总调用    | QPS     |
+|--------|-----------|---------|
+| 第一轮 | 4,912,023 | 122,801 |
+| 第二轮 | 4,891,032 | 122,276 |
+| 第三轮 | 4,919,275 | 122,982 |
+
+均值 **122,686**，峰值 **122,982**，极差 706（0.58%）。配置：dubbo 协议直连、fastjson2、20 线程、DURATION=40s、`hello(String)` 单字符串往返，负载与上文各腿一致；唯一变量是 provider 侧业务线程池。
+
+错误：三轮 Errors 均为 0（含返回值校验）。预热时长未随本轮数据留存。
+
+线程池形态：`JawsThreadPool` 注册为 dubbo `threadpool` SPI 的 `jaws` 扩展，内部返回 jaws 的 `EagerThreadPoolExecutor`（`corethreads=20` / `threads=200` / `queues=0`）+ `DefaultThreadFactory` + `AbortPolicyWithStats`，并调 `prestartAllCoreThreads()`。与 dubbo 默认 `fixed`（core=max=200、`SynchronousQueue`、懒创建）的差异：jaws 池先扩线程再入无界队列、以提交数门控（`maxSubmittedTasks = max + queueCapacity`），20 并发下业务线程稳在 20 个；`fixed` 则涨到 200 个。
+
+要点：
+
+1. **与 12-12 的 111,076 跨窗口，不作归因**。差值 +10.5%（每请求双端合计 9.003us → 8.151us）需同窗口 A/B 复测才能作为口径。
+2. **收益来源未区分**：jaws 池与 `fixed` 同时变了「池实现」与「线程数（200 → 20）」两个变量。要拆开需补跑 `fixed` + `threads=20`（纯线程数效应），或 dubbo 自带 `eager` + 放大 `queues`（纯池实现效应）。
+3. **dubbo 自带 `eager` 不能直接当对照**：其 `TaskQueue` 容量为 `queues <= 0 ? 1 : queues`，`queues=0` 时容量 1；`offer` 先判「有空闲线程就入队」，队列一旦占满且池已达 max 就直接 reject。实测 `corethreads=20` + 默认 `queues=0` 触发拒绝风暴——provider 侧 544 万次 `Thread pool is EXHAUSTED`，consumer 三轮各 8.6k~9.7k 个 `RpcException`，QPS 掉到约 5.3 万。jaws 池用无界队列 + 提交数门控，无此问题。
+
 ## triple 协议对照（2026-12-12）
 
 **结论**：dubbo triple 协议（`tri://`，HTTP/2）分进程 3 轮均值 **57,699**、峰值 **58,763**、极差 3.9%，约为同窗口 jaws + netty 分进程均值 139,385 的 41.4%、dubbo 协议 111,076 的 52%，也低于 wire 的 HTTP/2 各腿（8.7 万–10.5 万）。jaws 腿对照值取 12-12 同窗口重测的 139,385（见「jaws 同窗口对照」子节），与 triple 腿同窗口。

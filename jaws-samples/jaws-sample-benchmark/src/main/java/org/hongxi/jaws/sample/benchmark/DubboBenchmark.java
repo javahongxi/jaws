@@ -38,6 +38,9 @@ import java.util.concurrent.atomic.LongAdder;
  *   host          - Provider address, consumer direct-connect target, default 127.0.0.1
  *   serialization - Serialization method, default fastjson2
  *   serverThreads - Provider business thread pool size, default 200
+ *   threadpool    - Provider business thread pool strategy, default empty (dubbo's own fixed pool);
+ *                   set to "jaws" to run the provider on JawsThreadPool, or to any dubbo extension name
+ *   coreThreads   - Provider core threads, only read when threadpool is set, default 20
  *   sleep         - Simulated business processing time on provider side (ms), default 0 (no simulation)
  *
  * Examples:
@@ -56,6 +59,8 @@ public class DubboBenchmark {
     private static final int PORT = Integer.parseInt(System.getProperty("port", "20880"));
     private static final String HOST = System.getProperty("host", "127.0.0.1");
     private static final String SERIALIZATION = System.getProperty("serialization", "fastjson2");
+    private static final String THREADPOOL = System.getProperty("threadpool", "");
+    private static final int CORE_THREADS = Integer.parseInt(System.getProperty("coreThreads", "20"));
     private static final int SERVER_THREADS = Integer.parseInt(System.getProperty("serverThreads", "200"));
     private static final int SLEEP_MS = Integer.parseInt(System.getProperty("sleep", "0"));
 
@@ -203,6 +208,10 @@ public class DubboBenchmark {
         ProtocolConfig protocol = new ProtocolConfig("dubbo", PORT);
         protocol.setSerialization(SERIALIZATION);
         protocol.setThreads(SERVER_THREADS);
+        if (!THREADPOOL.isEmpty()) {
+            protocol.setThreadpool(THREADPOOL);
+            protocol.setCorethreads(CORE_THREADS);
+        }
         return protocol;
     }
 
