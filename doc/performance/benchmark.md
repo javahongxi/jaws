@@ -109,7 +109,7 @@ provider 角色只导出服务后阻塞，不消费 `THREADS` / `WARMUP` / `DURA
 
 ## 当前性能口径（截至 2026-12-12）
 
-同一硬件（macOS aarch64、8 核、loopback TCP）、同一负载（`hello(String)` 单字符串往返）、20 线程、DURATION=40s、各轮 0 错误（含返回值校验）。dubbo 行与 triple 行的预热时长未随本轮数据留存；dubbo 行三轮已确认 0 错误，triple 行错误数仍未留存，见「dubbo 协议对照（2026-12-12）」与「triple 协议对照（2026-12-12）」。
+同一硬件（macOS aarch64、8 核、loopback TCP）、同一负载（`hello(String)` 单字符串往返）、20 线程、DURATION=40s、各轮 0 错误（含返回值校验）。12-12 各腿（dubbo / jaws 同窗口 / hessian2 两组 / triple）均已确认三轮 0 错误；dubbo 行与 triple 行的预热时长未随本轮数据留存，见「dubbo 协议对照（2026-12-12）」与「triple 协议对照（2026-12-12）」。
 
 | 配置（客户端 → 服务端） | 传输 / 序列化                 | 消费端口径                         | QPS                                    | 采集日 | 演进出处          |
 |-------------------------|-------------------------------|------------------------------------|----------------------------------------|--------|-------------------|
@@ -335,7 +335,7 @@ jaws + wire + protobuf，20 线程、WARMUP=5s、DURATION=40s，各轮 0 错误�
 
 ## dubbo 协议对照（2026-12-12）
 
-**结论**：dubbo 协议（`dubbo-all-shaded` 3.3.7）分进程 3 轮均值 **111,076**、峰值 **111,700**、极差 1.1%，约为 jaws + netty 分进程均值 140,692 的 79%，高于 wire 的 HTTP/2 各腿（8.7 万–10.5 万）。两者采集窗口不同（09-07 vs 12-12），按本文纪律该差值不作归因，仅作量级坐标。
+**结论**：dubbo 协议（`dubbo-all-shaded` 3.3.7）分进程 3 轮均值 **111,076**、峰值 **111,700**、极差 1.1%，约为同窗口 jaws + netty 分进程均值 139,385 的 79.7%，高于 wire 的 HTTP/2 各腿（8.7 万–10.5 万）。jaws 侧对照值已同窗口重测（见下文「jaws 同窗口对照」子节），该差值不再跨采集窗口。
 
 复现（两终端；provider 长驻，consumer 可多轮复用同一服务端）：
 
@@ -356,9 +356,35 @@ ROLE=consumer THREADS=20 DURATION=40 ./run-sample.sh bench-dubbo   # 终端 B
 
 harness 为随仓的 `DubboBenchmark`（`bench-dubbo`），与 jaws / wire / grpc 三条腿共用同一套 `runPhase` / `printResult` 骨架与同一个 `DemoService.hello`。依赖为 `dubbo-all-shaded` 3.3.7 并排除 `io.netty:netty-all`：该 jar 把 netty relocate 到 `org.apache.dubbo.netty.shaded.io.netty`，与根 pom 管理的 netty 4.2.20 完全隔离，dubbo 侧跑的是它自带的那份 netty。
 
+### jaws 同窗口对照（2026-12-12，fastjson2）
+
+**结论**：同窗口重测 jaws + netty（fastjson2）分进程 3 轮均值 **139,385**、峰值 **139,445**、极差 0.10%。dubbo 协议 111,076 是它的 **79.7%**，jaws 是 dubbo 的 **1.255 倍**，折合每请求双端合计差 **1.828us**（jaws 7.174us vs dubbo 9.003us）。本组把上一节的 dubbo 数据从「跨窗口对照」变成同窗口对照，jaws 侧对照值以本组为准。
+
+复现（两终端；jaws 腿默认 PORT=10010 / fastjson2 / netty）：
+
+```bash
+ROLE=provider ./run-sample.sh bench-jaws                                 # 终端 A
+ROLE=consumer THREADS=20 WARMUP=5 DURATION=40 ./run-sample.sh bench-jaws  # 终端 B
+```
+
+| 轮次   | 总调用    | QPS     |
+|--------|-----------|---------|
+| 第一轮 | 5,575,900 | 139,398 |
+| 第二轮 | 5,572,442 | 139,311 |
+| 第三轮 | 5,577,780 | 139,445 |
+
+均值 **139,385**，峰值 **139,445**，极差 134（0.10%）。配置：jaws 协议 + netty TCP、fastjson2 序列化、20 线程、DURATION=40s、`hello(String)` 单字符串往返，负载与 dubbo 腿一致。
+
+要点：
+
+1. **比值与序列化无关**：fastjson2 同窗口 1.255、hessian2 同窗口 1.257，两个比值几乎重合。
+2. **跨窗口漂移约 1%**：本组 139,385 对 09-07 的 140,692 为 −0.93%（峰值 139,445 对 142,876 为 −2.4%）。窗口差不足以解释 dubbo 与 jaws 之间约 2.8 万 QPS 的差距。
+
+错误：三轮 Errors 均为 0（含返回值校验）。预热时长未随本轮数据留存。
+
 ### hessian2 序列化对照（2026-12-12）
 
-**结论**：同窗口下 dubbo 协议换 hessian2 为 **103,782**、jaws + netty 换 hessian2 为 **130,494**，jaws 是 dubbo 的 **1.257 倍**——与 fastjson2 下的 1.266 倍几乎一致。**序列化方式不解释两者的吞吐差距**；下文「编解码与序列化交界的机制差异」一节据此修正了归因。
+**结论**：同窗口下 dubbo 协议换 hessian2 为 **103,782**、jaws + netty 换 hessian2 为 **130,494**，jaws 是 dubbo 的 **1.257 倍**——与 fastjson2 下的 1.255 倍几乎一致。**序列化方式不解释两者的吞吐差距**；下文「编解码与序列化交界的机制差异」一节据此修正了归因。
 
 复现（两终端；jaws 腿同参数，PORT=10010）：
 
@@ -376,14 +402,14 @@ ROLE=consumer SERIALIZATION=hessian2 THREADS=20 WARMUP=5 DURATION=40 ./run-sampl
 
 | 序列化    | dubbo    | jaws     | 差值         |
 |-----------|----------|----------|--------------|
-| fastjson2 | 9.003 us | 7.108 us | **1.895 us** |
+| fastjson2 | 9.003 us | 7.174 us | **1.828 us** |
 | hessian2  | 9.636 us | 7.663 us | **1.972 us** |
 
 要点：
 
-1. **换 hessian2 后每请求差距没有收窄，反而 +0.077us（+4.1%）**。绝对 QPS 差从 29,616 降到 26,712 只是因为两边同时变慢，比值（1.266 → 1.257）基本不动。
+1. **换 hessian2 后每请求差距没有收窄，反而 +0.144us（+7.9%）**。绝对 QPS 差从 28,309 降到 26,712 只是因为两边同时变慢，比值（1.255 → 1.257）基本不动。
 2. **这次切换已把「元数据降级」从 dubbo 侧拿掉**——dubbo 的 hessian2 适配层（`Hessian2ObjectOutput/Input`）的 `writeUTF/writeInt/writeLong/writeByte` 都是原生 hessian2 流式写（`mH2o.writeString/writeInt/writeLong`），不像 fastjson2 那样转调 `writeObject` 走 JSONB。差距仍在，说明该机制不是 3 万的来源。
-3. 各自相对 fastjson2 的降幅：jaws −7.3%（130,494 vs 140,692，跨窗口；与 08-24 同窗口的 −7.8% 互证）、dubbo −6.6%（103,782 vs 111,076，同为 12-12）。dubbo 降幅更小，进一步说明它在 fastjson2 下并未额外吃亏。
+3. 各自相对 fastjson2 的降幅：jaws −6.4%（130,494 vs 139,385，同为 12-12）、dubbo −6.6%（103,782 vs 111,076，同为 12-12）。两者降幅几乎一致（dubbo 略大 0.2 个百分点），进一步说明它在 fastjson2 下并未额外吃亏。
 
 错误：两组各三轮 Errors 均为 0（含返回值校验）。预热时长未随本轮数据留存。
 
@@ -434,19 +460,19 @@ public void writeByte(byte v)  { writeObject(v); }
 
 两者与编解码同线程同生命周期，计入交界成本；jaws 侧无对应开销。
 
-**量级对照（已被实测否证）**：140,692 vs 111,076 折合每请求双端合计差约 **1.9us**（1/111076 − 1/140692）。机制上差异二的估算量级（2~4us，fastjson2 短字符串 100~300ns/次）确实能覆盖这个差，但 hessian2 实测推翻了它：换成无元数据降级的 hessian2 后，差值从 1.895us 变为 1.972us，**没有收窄**。按本文纪律，估算量级不可用于归因。
+**量级对照（已被实测否证）**：139,385 vs 111,076 折合每请求双端合计差约 **1.83us**（1/111076 − 1/139385）。机制上差异二的估算量级（2~4us，fastjson2 短字符串 100~300ns/次）确实能覆盖这个差，但 hessian2 实测推翻了它：换成无元数据降级的 hessian2 后，差值从 1.828us 变为 1.972us，**没有收窄**。按本文纪律，估算量级不可用于归因。
 
 **验证方案**：
 
 1. **JFR 采样两侧 provider/consumer**，看 `JSONB.toBytes/parseObject`、`DubboCodec.readMessageData`、`Bytes.copyOf` 的占比——若 JSONB 元数据占比是个位数百分比，差异二不成立，差距在别处；
 2. **最小 patch 对照**：把 dubbo 的 `FastJson2ObjectOutput.writeUTF/writeByte` 改成原生写、`readUTF` 改成原生读（不改协议布局），同窗口重测。这是把差异二从相关变成因果的唯一判定性实验；
-3. ~~**换序列化交叉验证**~~ —— **已执行（见「hessian2 序列化对照」一节）**：hessian2 的 `writeUTF/writeInt/writeLong/writeByte` 确认是原生流式写、不转调 `writeObject`，而换过去后 dubbo 的每请求差距未收窄（1.895us → 1.972us）。**差异二被证伪**，3 万差距不在序列化与编解码的交界处。
+3. ~~**换序列化交叉验证**~~ —— **已执行（见「hessian2 序列化对照」一节）**：hessian2 的 `writeUTF/writeInt/writeLong/writeByte` 确认是原生流式写、不转调 `writeObject`，而换过去后 dubbo 的每请求差距未收窄（1.828us → 1.972us）。**差异二被证伪**，3 万差距不在序列化与编解码的交界处。
 
 剩余待查方向（未执行）：线程模型（dubbo 默认 `decode.in.io.thread=false` 带来的 IO↔业务线程往返、`SERVER_THREADS=200` 的池形态）、pipeline 层级与 handler 数量、每请求的 `DefaultFuture` / `RpcContext` 生命周期成本。建议先做第 1 项的 JFR 双向采样再定方向。
 
 ## triple 协议对照（2026-12-12）
 
-**结论**：dubbo triple 协议（`tri://`，HTTP/2）分进程 3 轮均值 **57,699**、峰值 **58,763**、极差 3.9%，约为 jaws + netty 分进程均值 140,692 的 41%、dubbo 协议 111,076 的 52%，也低于 wire 的 HTTP/2 各腿（8.7 万–10.5 万）。采集窗口与 jaws 腿不同（09-07 vs 12-12），按本文纪律该差值不作归因，仅作量级坐标。
+**结论**：dubbo triple 协议（`tri://`，HTTP/2）分进程 3 轮均值 **57,699**、峰值 **58,763**、极差 3.9%，约为同窗口 jaws + netty 分进程均值 139,385 的 41.4%、dubbo 协议 111,076 的 52%，也低于 wire 的 HTTP/2 各腿（8.7 万–10.5 万）。jaws 腿对照值取 12-12 同窗口重测的 139,385（见「jaws 同窗口对照」子节），与 triple 腿同窗口。
 
 复现（两终端；provider 长驻，consumer 可多轮复用同一服务端）：
 
@@ -463,6 +489,6 @@ ROLE=consumer THREADS=20 DURATION=40 ./run-sample.sh bench-triple   # 终端 B
 
 均值 **57,699**，峰值 **58,763**，极差 2,252（3.9%）。配置：triple 协议直连（`RegistryConfig("N/A")`，consumer 直拨 `tri://host:port`，无注册中心）、fastjson2 序列化、20 线程、DURATION=40s、`hello(String)` 单字符串往返，负载与上文各腿一致。默认端口 20890，避开 dubbo 腿的 20880 及其元数据端口（20881 / 20882）。
 
-未留存项：本轮数据未随附预热时长与 Errors 行，故本文不声称这三轮「0 错误」，补测后回填。
+错误：三轮 Errors 均为 0（含返回值校验）。预热时长未随本轮数据留存。
 
 harness 为随仓的 `TripleBenchmark`（`bench-triple`），与 dubbo / jaws / wire / grpc 各腿共用同一套 `runPhase` / `printResult` 骨架与同一个 `DemoService.hello`，依赖同为 `dubbo-all-shaded` 3.3.7（排除 `io.netty:netty-all`）。`DemoService` 是 POJO 而非 protobuf stub，triple 走 dubbo 的 wrapper codec，负载仍由 `serialization` 决定（consumer 侧直连 URL 参数）。
