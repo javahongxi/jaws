@@ -1,0 +1,25 @@
+syntax = "proto3";
+
+package org.hongxi.jaws.sample.benchmark.triple;
+
+option java_package = "org.hongxi.jaws.sample.benchmark.triple";
+option java_multiple_files = true;
+option java_outer_classname = "TripleBenchmarkProto";
+
+// Request of the benchmark unary call, mirroring DemoService.hello(String).
+message HelloRequest {
+  string name = 1;
+}
+
+// Reply of the benchmark unary call.
+message HelloReply {
+  string message = 1;
+}
+
+// Native triple (protobuf) service driven by TripleBenchmark: the generated
+// stub replaces the POJO interface, so the payload goes through the triple
+// protobuf codec instead of the wrapper codec plus a pluggable serializer.
+service TripleBenchmarkService {
+  // Returns "Hello, {name}".
+  rpc SayHello (HelloRequest) returns (HelloReply);
+}

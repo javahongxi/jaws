@@ -5,8 +5,10 @@ import org.apache.dubbo.config.ProtocolConfig;
 import org.apache.dubbo.config.ReferenceConfig;
 import org.apache.dubbo.config.RegistryConfig;
 import org.apache.dubbo.config.ServiceConfig;
-import org.hongxi.jaws.sample.api.DemoService;
-import org.hongxi.jaws.sample.injvm.service.DemoServiceImpl;
+import org.hongxi.jaws.sample.benchmark.triple.DubboTripleBenchmarkServiceTriple;
+import org.hongxi.jaws.sample.benchmark.triple.HelloReply;
+import org.hongxi.jaws.sample.benchmark.triple.HelloRequest;
+import org.hongxi.jaws.sample.benchmark.triple.TripleBenchmarkService;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -19,14 +21,17 @@ import java.util.concurrent.atomic.LongAdder;
 /**
  * Dubbo Triple RPC performance benchmark, tri protocol over a direct connection.
  *
- * <p>Triple is dubbo's HTTP/2 based protocol. The service is the same
- * {@code DemoService.hello} the jaws and dubbo benchmarks drive, so the numbers
- * are comparable; there is no registry ({@code RegistryConfig("N/A")}) and the
- * consumer dials {@code tri://host:port} directly.
+ * <p>Triple is dubbo's HTTP/2 based protocol. The service is the stub generated
+ * from {@code src/main/proto/triple_benchmark.proto}, so both sides run triple's
+ * native protobuf path: the generated {@code StubMethodDescriptor} marshals the
+ * payload with {@code Message.toByteArray()} (no wrapper codec, no pluggable
+ * serializer) and the provider dispatches through {@code StubInvoker} handlers
+ * instead of reflection. There is no registry ({@code RegistryConfig("N/A")})
+ * and the consumer dials {@code tri://host:port} directly.
  *
- * <p>The interface is a plain POJO rather than a protobuf stub, so triple falls
- * back to its wrapper codec and the payload is still serialized by
- * {@code serialization} - the same serializer the dubbo leg uses.
+ * <p>The call shape matches the one the jaws and dubbo benchmarks drive
+ * ({@code hello(name)} answering {@code "Hello, " + name}), so the numbers stay
+ * comparable; the payload encoding is what differs.
  *
  * <pre>
  * Deployment modes:
@@ -40,7 +45,6 @@ import java.util.concurrent.atomic.LongAdder;
  *   duration      - Measurement seconds, default 10 (only for all / consumer)
  *   port          - tri protocol port, default 20890
  *   host          - Provider address, consumer direct-connect target, default 127.0.0.1
- *   serialization - Serialization method, default fastjson2
  *   serverThreads - Provider business thread pool size, default 200
  *   sleep         - Simulated business processing time on provider side (ms), default 0 (no simulation)
  *
@@ -59,12 +63,13 @@ public class TripleBenchmark {
     private static final int DURATION_SECONDS = Integer.parseInt(System.getProperty("duration", "10"));
     private static final int PORT = Integer.parseInt(System.getProperty("port", "20890"));
     private static final String HOST = System.getProperty("host", "127.0.0.1");
-    private static final String SERIALIZATION = System.getProperty("serialization", "fastjson2");
     private static final int SERVER_THREADS = Integer.parseInt(System.getProperty("serverThreads", "200"));
     private static final int SLEEP_MS = Integer.parseInt(System.getProperty("sleep", "0"));
 
     private static final String BENCHMARK_RESULT = "benchmark";
     private static final String EXPECTED_RESULT = "Hello, " + BENCHMARK_RESULT;
+    private static final HelloRequest REQUEST =
+            HelloRequest.newBuilder().setName(BENCHMARK_RESULT).build();
 
     /**
      * One ApplicationConfig per process: dubbo runs in STRICT config mode and
@@ -93,7 +98,7 @@ public class TripleBenchmark {
             System.out.println("  duration : " + DURATION_SECONDS + "s");
         }
         System.out.println("  port     : " + PORT);
-        System.out.println("  serialize: " + SERIALIZATION);
+        System.out.println("  codec    : protobuf (generated triple stub)");
         System.out.println("  serverThr: " + SERVER_THREADS);
         System.out.println("  sleep    : " + (SLEEP_MS > 0 ? SLEEP_MS + "ms" : "N/A"));
         if (!"all".equals(ROLE)) {
@@ -114,24 +119,25 @@ public class TripleBenchmark {
             return;
         }
 
-        // 2. Create reference
-        ReferenceConfig<DemoService> reference = createReference();
-        DemoService demoService = reference.get();
+        // 2. Create reference; the interface extends DubboStub, so dubbo hands back
+        // the generated stub instead of a reflective proxy
+        ReferenceConfig<TripleBenchmarkService> reference = createReference();
+        TripleBenchmarkService benchmarkService = reference.get();
 
         // Verify invocation works
-        String testResult = demoService.hello(BENCHMARK_RESULT);
-        if (!testResult.contains(BENCHMARK_RESULT)) {
-            throw new RuntimeException("Sanity check failed: " + testResult);
+        HelloReply testReply = benchmarkService.sayHello(REQUEST);
+        if (!EXPECTED_RESULT.equals(testReply.getMessage())) {
+            throw new RuntimeException("Sanity check failed: " + testReply.getMessage());
         }
-        System.out.println("Sanity check passed: " + testResult + "\n");
+        System.out.println("Sanity check passed: " + testReply.getMessage() + "\n");
 
         // 3. Warm-up
         System.out.println("Warming up (" + WARMUP_SECONDS + "s)...");
-        runPhase(demoService, WARMUP_SECONDS, true);
+        runPhase(benchmarkService, WARMUP_SECONDS, true);
 
         // 4. Measurement
         System.out.println("Measuring (" + DURATION_SECONDS + "s, " + THREADS + " threads)...");
-        BenchmarkResult result = runPhase(demoService, DURATION_SECONDS, false);
+        BenchmarkResult result = runPhase(benchmarkService, DURATION_SECONDS, false);
 
         // 5. Print results
         printResult(result);
@@ -154,18 +160,14 @@ public class TripleBenchmark {
     }
 
     /*
-     * Export DemoService over the tri protocol
+     * Export the generated stub over the tri protocol
      */
     private static void exportService() {
-        ServiceConfig<DemoService> serviceConfig = new ServiceConfig<>();
-        DemoService impl = new DemoServiceImpl();
-        if (SLEEP_MS > 0) {
-            impl = new SleepDemoServiceImpl(impl, SLEEP_MS);
-        }
-        serviceConfig.setRef(impl);
+        ServiceConfig<TripleBenchmarkService> serviceConfig = new ServiceConfig<>();
+        serviceConfig.setRef(new TripleBenchmarkServiceImpl());
         serviceConfig.setApplication(APPLICATION);
         serviceConfig.setRegistry(new RegistryConfig("N/A"));
-        serviceConfig.setInterface(DemoService.class);
+        serviceConfig.setInterface(TripleBenchmarkService.class);
         serviceConfig.setGroup("benchmark");
         serviceConfig.setVersion("1.0");
         serviceConfig.setProtocol(createProtocolConfig());
@@ -175,17 +177,16 @@ public class TripleBenchmark {
     /*
      * Create ReferenceConfig, direct connect without a registry
      */
-    private static ReferenceConfig<DemoService> createReference() {
-        ReferenceConfig<DemoService> reference = new ReferenceConfig<>();
+    private static ReferenceConfig<TripleBenchmarkService> createReference() {
+        ReferenceConfig<TripleBenchmarkService> reference = new ReferenceConfig<>();
         reference.setApplication(APPLICATION);
         reference.setRegistry(new RegistryConfig("N/A"));
-        reference.setInterface(DemoService.class);
+        reference.setInterface(TripleBenchmarkService.class);
         reference.setGroup("benchmark");
         reference.setVersion("1.0");
-        // The serialization has to ride on the direct URL: the consumer picks the
-        // serializer for the request header, and ReferenceConfig has no setter for
-        // it, so the provider's ProtocolConfig cannot decide it for a direct connect.
-        reference.setUrl("tri://" + HOST + ":" + PORT + "?serialization=" + SERIALIZATION);
+        // The generated StubMethodDescriptor carries its own marshallers, so the
+        // direct URL needs no serialization parameter: the payload is protobuf.
+        reference.setUrl("tri://" + HOST + ":" + PORT);
         reference.setTimeout(30000);
         return reference;
     }
@@ -205,7 +206,6 @@ public class TripleBenchmark {
 
     private static ProtocolConfig createProtocolConfig() {
         ProtocolConfig protocol = new ProtocolConfig("tri", PORT);
-        protocol.setSerialization(SERIALIZATION);
         protocol.setThreads(SERVER_THREADS);
         return protocol;
     }
@@ -217,11 +217,34 @@ public class TripleBenchmark {
         }
     }
 
+    /**
+     * Provider implementation on the generated stub base: the generated
+     * {@code getInvoker} wires the method handlers, so the invocation path has
+     * neither a wrapper codec nor reflection.
+     */
+    private static class TripleBenchmarkServiceImpl
+            extends DubboTripleBenchmarkServiceTriple.TripleBenchmarkServiceImplBase {
+
+        @Override
+        public HelloReply sayHello(HelloRequest request) {
+            if (SLEEP_MS > 0) {
+                try {
+                    Thread.sleep(SLEEP_MS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            return HelloReply.newBuilder()
+                    .setMessage("Hello, " + request.getName())
+                    .build();
+        }
+    }
+
     /*
      * Run a test phase (warm-up or measurement)
      */
-    private static BenchmarkResult runPhase(DemoService demoService, int durationSeconds, boolean warmup)
-            throws InterruptedException {
+    private static BenchmarkResult runPhase(TripleBenchmarkService benchmarkService, int durationSeconds,
+                                            boolean warmup) throws InterruptedException {
         AtomicLong totalCalls = new AtomicLong(0);
         List<List<Long>> perThreadLatencies = new ArrayList<>(THREADS);
         for (int i = 0; i < THREADS; i++) {
@@ -248,8 +271,8 @@ public class TripleBenchmark {
                 while (System.nanoTime() < deadline) {
                     long start = System.nanoTime();
                     try {
-                        String result = demoService.hello(BENCHMARK_RESULT);
-                        if (!EXPECTED_RESULT.equals(result)) {
+                        HelloReply reply = benchmarkService.sayHello(REQUEST);
+                        if (!EXPECTED_RESULT.equals(reply.getMessage())) {
                             recordError("InvalidResponse");
                         } else if (!warmup) {
                             long elapsed = System.nanoTime() - start;
@@ -319,7 +342,7 @@ public class TripleBenchmark {
         System.out.println("  Results");
         System.out.println("--------------------------------------------");
         System.out.println("  Protocol     : tri");
-        System.out.println("  Serialization: " + SERIALIZATION);
+        System.out.println("  Codec        : protobuf (generated triple stub)");
         System.out.printf("  Threads      : %,d%n", THREADS);
         System.out.println("  Sleep        : " + (SLEEP_MS > 0 ? SLEEP_MS + "ms" : "N/A"));
         System.out.printf("  Total calls  : %,d%n", count);

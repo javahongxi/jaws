@@ -187,7 +187,7 @@ usage() {
     WARMUP             Warm-up seconds (default 5)
     DURATION           Measurement seconds (default 10)
     PORT               Protocol port (bench-jaws default 10010, bench-wire default 50051, bench-dubbo default 20880, bench-triple default 20890)
-    SERIALIZATION      Serialization method (default fastjson2, bench-jaws / bench-dubbo / bench-triple)
+    SERIALIZATION      Serialization method (default fastjson2, bench-jaws / bench-dubbo)
     TRANSPORT          Transport layer: netty (default) or http2 (bench-jaws only)
     COMPRESSION        Compression method (default empty, bench-wire only)
     SERVER_THREADS     Provider business thread pool size (bench-dubbo / bench-triple only, default 200)
@@ -2091,7 +2091,7 @@ cmd_bench_dubbo() {
 # Dubbo triple protocol benchmark (HTTP/2), same shape as cmd_bench_dubbo: one
 # foreground JVM per role, default port 20890 so it never collides with the
 # dubbo leg's 20880 (and its 20881 / 20882 metadata ports).
-# Env: ROLE, THREADS, WARMUP, DURATION, PORT, HOST, SERIALIZATION, SERVER_THREADS, SLEEP.
+# Env: ROLE, THREADS, WARMUP, DURATION, PORT, HOST, SERVER_THREADS, SLEEP.
 #
 cmd_bench_triple() {
     ensure_built
@@ -2101,7 +2101,6 @@ cmd_bench_triple() {
     local duration="${DURATION:-10}"
     local port="${PORT:-20890}"
     local host="${HOST:-127.0.0.1}"
-    local serialization="${SERIALIZATION:-fastjson2}"
     local server_threads="${SERVER_THREADS:-200}"
     local sleep_ms="${SLEEP:-0}"
     local cp
@@ -2112,13 +2111,12 @@ cmd_bench_triple() {
     if [ "$role" != "provider" ]; then
         load=" threads=$threads warmup=${warmup}s duration=${duration}s"
     fi
-    echo "Running Benchmark [triple] role=$role$load port=$port host=$host serialization=$serialization serverThreads=$server_threads sleep=${sleep_ms}ms"
+    echo "Running Benchmark [triple] role=$role$load port=$port host=$host serverThreads=$server_threads sleep=${sleep_ms}ms"
     echo "--------------------------------------------"
     local -a bench_args=(
         -Drole="$role"
         -Dport="$port"
         -Dhost="$host"
-        -Dserialization="$serialization"
         -DserverThreads="$server_threads"
         -Dsleep="$sleep_ms"
     )

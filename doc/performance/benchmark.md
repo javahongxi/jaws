@@ -66,7 +66,7 @@ SLEEP=5 ./run-sample.sh bench-jaws
 | `DURATION`       | 测量秒数                                                                                                      | 10           | 全部                                                              |
 | `PORT`           | 协议端口（bench-jaws 10010；bench-wire / bench-grpc 50051；bench-dubbo 20880；bench-triple 20890）            | 见左         | bench-jaws / bench-wire / bench-grpc / bench-dubbo / bench-triple |
 | `TRANSPORT`      | 传输层：`netty`（默认 TCP）或 `http2`                                                                         | netty        | 仅 bench-jaws                                                     |
-| `SERIALIZATION`  | 序列化方式（`fastjson2` / `hessian2` / `protostuff`；bench-dubbo / bench-triple 仅 `fastjson2` / `hessian2`） | fastjson2    | bench-jaws / bench-dubbo / bench-triple                           |
+| `SERIALIZATION`  | 序列化方式（`fastjson2` / `hessian2` / `protostuff`；bench-dubbo 仅 `fastjson2` / `hessian2`） | fastjson2    | bench-jaws / bench-dubbo                                           |
 | `COMPRESSION`    | 压缩方式（`gzip` 或空）                                                                                       | 空（不压缩） | 仅 bench-wire                                                     |
 | `DISPATCH`       | 消费端形态：`pipeline`（经 ReferenceConfig 代理）或 `direct`（`ManagedChannel` 直调）                         | pipeline     | 仅 bench-wire                                                     |
 | `SLEEP`          | Provider 端模拟业务耗时（毫秒）                                                                               | 0            | bench-injvm / bench-jaws / bench-dubbo / bench-triple             |
@@ -107,9 +107,9 @@ provider 角色只导出服务后阻塞，不消费 `THREADS` / `WARMUP` / `DURA
 
 **口径约定：分进程（`ROLE=provider` 长驻 + `ROLE=consumer` 多轮压测）为权威口径。** 详见「jaws + netty 吞吐演进」中的口径结论一节。跨日窗口的两次测量不可直接归因差值，须同窗口复测；本文各节 QPS 均标注采集日期与配置。
 
-## 当前性能口径（截至 2026-12-12）
+## 当前性能口径（截至 2026-12-13）
 
-同一硬件（macOS aarch64、8 核、loopback TCP）、同一负载（`hello(String)` 单字符串往返）、20 线程、DURATION=40s、各轮 0 错误（含返回值校验）。12-12 各腿（dubbo / jaws 同窗口 / hessian2 两组 / triple）均已确认三轮 0 错误；dubbo 行与 triple 行的预热时长未随本轮数据留存，见「dubbo 协议对照（2026-12-12）」与「triple 协议对照（2026-12-12）」。
+同一硬件（macOS aarch64、8 核、loopback TCP）、同一负载（单字符串往返；jaws / dubbo 腿为 `hello(String)`，triple 生成码腿为 `sayHello(HelloRequest)`）、20 线程、DURATION=40s、各轮 0 错误（含返回值校验）。12-12 各腿（dubbo / jaws 同窗口 / hessian2 两组 / triple POJO 口径）均已确认三轮 0 错误，12-13 triple 生成码口径同样三轮 0 错误；dubbo 行与两行 triple 的预热时长未随本轮数据留存，见「dubbo 协议对照（2026-12-12）」与「triple 协议对照」。
 
 | 配置（客户端 → 服务端） | 传输 / 序列化                 | 消费端口径                         | QPS                                    | 采集日 | 演进出处          |
 |-------------------------|-------------------------------|------------------------------------|----------------------------------------|--------|-------------------|
@@ -120,14 +120,15 @@ provider 角色只导出服务后阻塞，不消费 `THREADS` / `WARMUP` / `DURA
 | jaws → jaws（http2 腿） | HTTP/2 / fastjson2            | 管线（pipeline）                   | **87,350**                             | 09-24  | wire 演进         |
 | grpc-java → grpc-java   | HTTP/2 / protobuf             | 正统 gRPC 参照（eager pool）       | **70,334**                             | 09-26  | 互操作对照        |
 | dubbo → dubbo           | netty TCP / fastjson2         | 分进程长驻                         | 峰值 **111,700**，3 轮均值 **111,076** | 12-12  | dubbo 协议对照    |
-| tri → tri               | HTTP/2 / fastjson2（wrapper） | 分进程长驻                         | 峰值 **58,763**，3 轮均值 **57,699**   | 12-12  | triple 协议对照   |
+| tri → tri               | HTTP/2 / protobuf（生成码 stub） | 分进程长驻                      | 峰值 **60,625**，3 轮均值 **59,689**   | 12-13  | triple 协议对照   |
+| tri → tri（POJO 口径）  | HTTP/2 / fastjson2（wrapper） | 分进程长驻                         | 峰值 **58,763**，3 轮均值 **57,699**   | 12-12  | triple 协议对照   |
 
 要点：
 
 1. **同硬件下能力分三档**：纯 TCP 的 jaws + netty（约 14 万）> 走 HTTP/2 的 wire 传输（管线 89,945、Direct API 92,423、服务端天花板约 10.5 万，jaws-over-http2 腿同量级）。netty TCP 领先 HTTP/2 的差额是 HTTP/2 帧编解码 + 流多路复用 + 应用层双层流控的固有协议税。
 2. **wire 的瓶颈在客户端，不在服务端**：第三方 grpc-java 客户端打同一 wire 服务端能到约 10.5 万，而 wire 自有客户端（Direct API）打同一服务端约 9.2 万、经代理管线约 9.0 万——剩余差距在 wire 客户端核心栈（架构税），见「与 grpc-java 客户端的剩余差距归因」。
 3. **同为 TCP 二进制的 dubbo 协议约 11.1 万**：分进程 3 轮均值 111,076、峰值 111,700（12-12），低于 jaws + netty 的 14 万档，高于 wire 的 HTTP/2 各腿（8.7 万–10.5 万）。该差值跨采集窗口（09-07 vs 12-12），按本文纪律不作归因，仅作量级坐标。
-4. **dubbo triple（HTTP/2）约 5.8 万**：分进程 3 轮均值 57,699、峰值 58,763（12-12），低于 dubbo TCP 腿的 11.1 万，也低于 jaws 自研的 HTTP/2 各腿（8.7 万–10.5 万）。同为 HTTP/2，triple 落在最低档；该差值跨采集窗口，按本文纪律不作归因，仅作量级坐标。
+4. **dubbo triple（HTTP/2）约 6.0 万**：生成码（原生 protobuf stub）口径分进程 3 轮均值 59,689、峰值 60,625（12-13）；12-12 的 POJO + wrapper + fastjson2 口径为均值 57,699、峰值 58,763。两者均低于 dubbo TCP 腿的 11.1 万，也低于 jaws 自研的 HTTP/2 各腿（8.7 万–10.5 万），同为 HTTP/2，triple 仍落在最低档。两条 triple 口径既跨采集窗口又换了编解码路径，差值按本文纪律不作归因，仅作量级坐标。
 5. README 的「约 14 万」为钝表述，对应 jaws + netty 分进程稳态，继续有效。
 
 ## 序列化方式对比
@@ -541,9 +542,9 @@ ROLE=consumer THREADS=20 WARMUP=5 DURATION=40 ./run-sample.sh bench-dubbo
 3. **跨窗口不归因**：本节 `fastjson2` 组 121,966 与上一节 12-13 的 122,686 同为 jaws 线程池 + 内置 fastjson2，差 −0.6%，属跨窗口漂移，仅作一致性旁证。
 4. **剩余待查方向不变**：线程模型（`decode.in.io.thread=false` 的 IO↔业务线程往返、池形态已由上一节部分覆盖）、pipeline 层级与 handler 数量、每请求 `DefaultFuture` / `RpcContext` 生命周期成本，以及「差异一」中的帧头 `new byte[16]` 与 body 物化。
 
-## triple 协议对照（2026-12-12）
+## triple 协议对照
 
-**结论**：dubbo triple 协议（`tri://`，HTTP/2）分进程 3 轮均值 **57,699**、峰值 **58,763**、极差 3.9%，约为同窗口 jaws + netty 分进程均值 139,385 的 41.4%、dubbo 协议 111,076 的 52%，也低于 wire 的 HTTP/2 各腿（8.7 万–10.5 万）。jaws 腿对照值取 12-12 同窗口重测的 139,385（见「jaws 同窗口对照」子节），与 triple 腿同窗口。
+**结论**：dubbo triple 协议（`tri://`，HTTP/2）生成码口径（2026-12-13）分进程 3 轮均值 **59,689**、峰值 **60,625**、极差 2.7%，约为 12-12 同窗口 jaws + netty 分进程均值 139,385 的 42.8%、dubbo 协议 111,076 的 53.7%，仍低于 wire 的 HTTP/2 各腿（8.7 万–10.5 万）。jaws 腿对照值取 12-12 同窗口重测的 139,385（见「jaws 同窗口对照」子节）。12-12 的 POJO + wrapper 口径为均值 57,699、峰值 58,763；两条 triple 口径既跨采集窗口又换了编解码路径，按本文纪律不作归因。
 
 复现（两终端；provider 长驻，consumer 可多轮复用同一服务端）：
 
@@ -552,14 +553,26 @@ ROLE=provider ./run-sample.sh bench-triple                          # 终端 A�
 ROLE=consumer THREADS=20 DURATION=40 ./run-sample.sh bench-triple   # 终端 B
 ```
 
+### 生成码口径（2026-12-13）
+
+| 轮次   | 总调用    | QPS    |
+|--------|-----------|--------|
+| 第一轮 | 2,361,604 | 59,040 |
+| 第二轮 | 2,424,982 | 60,625 |
+| 第三轮 | 2,376,025 | 59,401 |
+
+均值 **59,689**，峰值 **60,625**，极差 1,585（2.7%）。配置：triple 协议直连（`RegistryConfig("N/A")`，consumer 直拨 `tri://host:port`，无注册中心）、生成码 stub（原生 protobuf 编解码，无 wrapper codec、无可插拔序列化）、20 线程、DURATION=40s、`sayHello(HelloRequest)` 单字符串往返，负载形状与上文各腿一致。默认端口 20890，避开 dubbo 腿的 20880 及其元数据端口（20881 / 20882）。
+
+错误：三轮 Errors 均为 0（含返回值校验）。预热时长未随本轮数据留存。
+
+### POJO + wrapper 口径（2026-12-12）
+
 | 轮次   | 总调用    | QPS    |
 |--------|-----------|--------|
 | 第一轮 | 2,350,533 | 58,763 |
 | 第二轮 | 2,260,456 | 56,511 |
 | 第三轮 | 2,312,903 | 57,823 |
 
-均值 **57,699**，峰值 **58,763**，极差 2,252（3.9%）。配置：triple 协议直连（`RegistryConfig("N/A")`，consumer 直拨 `tri://host:port`，无注册中心）、fastjson2 序列化、20 线程、DURATION=40s、`hello(String)` 单字符串往返，负载与上文各腿一致。默认端口 20890，避开 dubbo 腿的 20880 及其元数据端口（20881 / 20882）。
+均值 **57,699**，峰值 **58,763**，极差 2,252（3.9%）。配置同生成码口径，区别在服务接口：`DemoService` 是 POJO，triple 走 dubbo 的 wrapper codec，负载由 `serialization` 决定（consumer 侧直连 URL 参数，本轮为 fastjson2）。三轮 Errors 均为 0（含返回值校验）；预热时长未随本轮数据留存。
 
-错误：三轮 Errors 均为 0（含返回值校验）。预热时长未随本轮数据留存。
-
-harness 为随仓的 `TripleBenchmark`（`bench-triple`），与 dubbo / jaws / wire / grpc 各腿共用同一套 `runPhase` / `printResult` 骨架与同一个 `DemoService.hello`，依赖同为 `dubbo-all-shaded` 3.3.7（排除 `io.netty:netty-all`）。`DemoService` 是 POJO 而非 protobuf stub，triple 走 dubbo 的 wrapper codec，负载仍由 `serialization` 决定（consumer 侧直连 URL 参数）。
+harness 为随仓的 `TripleBenchmark`（`bench-triple`），与 dubbo / jaws / wire / grpc 各腿共用同一套 `runPhase` / `printResult` 骨架，依赖同为 `dubbo-all-shaded` 3.3.7（排除 `io.netty:netty-all`）。生成码口径下，服务接口来自 `src/main/proto/triple_benchmark.proto`，由 `protobuf-maven-plugin` + `org.apache.dubbo:dubbo-compiler` 在构建期生成 `TripleBenchmarkService`（继承 `DubboStub`）与 `DubboTripleBenchmarkServiceTriple`：provider 继承其 `ImplBase`，由生成码的 `getInvoker` 装配 `StubInvoker` 处理器（无反射）；consumer 侧 `ReferenceConfig` 直接拿到生成 stub。负载由生成码的 `StubMethodDescriptor` 以 `Message.toByteArray()` 编解码，因此 `bench-triple` 不再接受 `SERIALIZATION` 参数。
