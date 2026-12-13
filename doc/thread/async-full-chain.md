@@ -530,6 +530,45 @@ return responseFuture;
 
 于是"同步 vs 异步"的消费端分野，精确到代码就是**那一次 `.join()` / 物化**：走 `call()` 的 unary 在收敛层把异步拉平成同步值，走 `callAsync()` / `callStream()` 的把"未完成"原样交给上层。`call()` 与 `callStream()` 的差别从来不是"底层 IO 同步还是异步"，而是"要不要替调用方在 Reference / Filter 层等出一个确定的返回值"。也正因如此，这三条道是否都可达，取决于接口被允许声明哪些返回类型——jaws 协议三种返回类型都能写，三条路全通。
 
+### 6.4 回程解码全在 IO 线程：机制、取舍与影响边界
+
+§6.1 讲的是"结果如何从 IO 线程传到用户代码"，但漏了它的前置一环：**响应帧的 body 是谁解的**。答案与 §5 的服务端恰好相反——服务端 body 解码在业务线程，客户端 body 解码**全在 event loop 上**。
+
+根源是构造注入的差别。[NettyServer](https://github.com/javahongxi/jaws/blob/main/jaws-core/src/main/java/org/hongxi/jaws/transport/netty/NettyServer.java) 用四参构造把 `serverExecutor` 注入 `NettyChannelHandler`，`channelRead` 走 §5 贴过的 `serverExecutor.execute(...)` 分支；而 [NettyClient](https://github.com/javahongxi/jaws/blob/main/jaws-core/src/main/java/org/hongxi/jaws/transport/netty/NettyClient.java) 用的是单参构造 `new NettyChannelHandler(messageHandler)`，`serverExecutor` 保持 `null`，于是走 `else` 分支直接 `processFrame(ctx, frame)`。同一条 `NettyChannelHandler` 代码，两个角色、两种线程归属。
+
+于是消费端 event loop 上完整跑完这条回程：
+
+```
+NettyDecoder.decode()        切帧 + 解析 16 字节头（magic/version/flag/requestId/bodyLength）
+                             心跳帧就地丢弃；超长帧就地拒（仅请求帧回错误响应，响应帧只 drain 跳过）
+  → in.readRetainedSlice()   body 零拷贝切片，不拷贝、不解析
+  → processFrame()
+      → JawsCodec.decodeBody()   ★ 反序列化响应体（processTime / 结果类名 / 结果对象或异常）
+      → messageHandler（NettyClient 的 lambda）
+          → removeCallback(requestId)
+          → responseFuture.onSuccess(response) → complete()
+```
+
+对照两个方向（§6.2 的去程并排看）：**去程编码在业务线程，回程解码在 IO 线程**，这条链路天生不对称。去程把序列化留在业务线程是明确的收益——请求参数序列化开销不小，且业务线程本来就在场；回程则相反，见下。
+
+**为什么客户端不卸载：这不是缺失，是没有可卸载的地方。** `serverExecutor` 是服务端概念（业务线程池承接 provider 的业务方法），客户端 handler 根本不注入它——消费端没有"业务线程池"这一层，回程的终点要么是唤醒一个已 park 的请求线程，要么是就地跑用户回调（§6.1 表格）。同步调用占绝大多数时，业务线程此刻正 park 在 `FilterReferenceWrapper.call()` 的 `.join()`（或 `AbstractReference.call()` 里 `new DefaultResponse(response)` → `getValue()` → `get()`）上，IO 线程上的后续工作只剩"反序列化 + unpark 一次"——此时若为解码再 hop 一次，等于给**每一次**调用的回程白加一次线程切换与排队延迟。§9 的 store 实测是现成的反证：那边为了不让取数 + 编码 + 写帧压在 reput 命脉线程上，**主动加回**了一次 hop 到 `StoreWakeup` 池，代价被明确记为"多一次线程 hop"——hop 从来不是免费的，在短调用的回程上尤其不划算。
+
+**影响边界。** 判断"IO 线程解码有没有害"，看的不是它占不占 IO 线程，而是占多久、影响面多大：
+
+| 场景 | 影响 | 判定 |
+|---|---|---|
+| 响应体几 KB、序列化轻（fastjson2 / hessian2）、同步调用为主 | IO 线程只多一次反序列化 + 一次 unpark，无排队无切换 | **可忽略**，且是最优解 |
+| 大响应体（列表 / 文件 / 大对象图） | 反序列化期间该 event loop 被独占 | **不可忽略**，见下 |
+| 异步接口后接重回调 | 解码与回调同线程，链路叠加 | **不可忽略**，见下 |
+| 连接数远大于 loop 线程数 | 上述两条被放大 | 叠加放大 |
+
+两个真正需要警惕的放大点：
+
+1. **大 body 反序列化独占 event loop。** 所有 `NettyClient` 共享一个静态 `NioEventLoopGroup`（默认线程数 = CPU 核数 × 2），每条连接注册时固定绑定到其中一个 EventLoop 线程（§6.2），而一个 loop 通常承载多条连接。某条连接返回几十 MB 的响应，解析期间**同 loop 上其他连接的读写全部停摆**。伤害形态是尾延迟毛刺而非整体吞吐下降——因为被卡住的是同组连接的偶发请求，分位值上表现为 P99.9 抬升而 Avg 几乎不动（归因方法见 [tail-latency.md](../performance/tail-latency.md)）。
+2. **解码与回调同线程，链路更长。** §6.1 推论 2 已经警告"完成前注册的用户回调直接跑在 event loop 上"，现在解码也在同一条线程上，等于**从反序列化到用户回调全在一条线程上顺序跑完**，可被用户代码卡住的面比只跑回调更大。异步接口后面接一个慢逻辑或一次 `join()`，卡住的就是这条 loop 上所有多路复用的请求——这是 §5 服务端零阻塞原则在消费端的镜像，只是消费端多背了一层解码开销。
+
+**处置口径（记档，当前不动代码）。** 现状保持：客户端回程不卸载，编码留在业务线程、解码留在 IO 线程。只有命中"大响应体 + 高并发 + 小核数"组合，或在 `jaws-netty-client` 线程的 JFR / jstack 采样里看到反序列化帧、用户回调帧占比明显时，才考虑给客户端加一个**默认关闭**的解码 / 回调 executor——默认关闭是硬要求，否则等于给绝大多数常规场景白加一次 hop。真要加，还要注意 §6.1 表格第二行那条不确定性依然存在：回调由"完成线程"还是"注册线程"执行取决于完成与注册的先后，卸载后照样成立。
+
 ## 7. 容错层：FailbackRegistry 异步重试
 
 异步不仅体现在单次调用上，也体现在容错上——但 jaws 把"异步重试"收敛到了**注册中心层**这一处。`FailbackRegistry` 是所有具体注册中心（ZooKeeper / Nacos）的基类，给 register/unregister/subscribe/unsubscribe 加了失败补偿语义：失败的操作入队，由一个后台守护线程按固定周期重试；发现（lookup）在注册中心不可达时降级到上一次成功的结果。
