@@ -499,6 +499,48 @@ ROLE=consumer THREADS=20 WARMUP=5 DURATION=40 ./run-sample.sh bench-dubbo       
 2. **收益来源未区分**：jaws 池与 `fixed` 同时变了「池实现」与「线程数（200 → 20）」两个变量。要拆开需补跑 `fixed` + `threads=20`（纯线程数效应），或 dubbo 自带 `eager` + 放大 `queues`（纯池实现效应）。
 3. **dubbo 自带 `eager` 不能直接当对照**：其 `TaskQueue` 容量为 `queues <= 0 ? 1 : queues`，`queues=0` 时容量 1；`offer` 先判「有空闲线程就入队」，队列一旦占满且池已达 max 就直接 reject。实测 `corethreads=20` + 默认 `queues=0` 触发拒绝风暴——provider 侧 544 万次 `Thread pool is EXHAUSTED`，consumer 三轮各 8.6k~9.7k 个 `RpcException`，QPS 掉到约 5.3 万。jaws 池用无界队列 + 提交数门控，无此问题。
 
+### 元数据字段原生序列化对照（2026-12-13）
+
+**结论**：把 dubbo fastjson2 适配层的元数据字段从 `writeObject`（JSONB 往返）改为原生直写后，同窗口配对 6 轮（两组各 3 轮）给出 `jaws` 序列化均值 **123,292** vs 内置 `fastjson2` **121,966**，差 **+1,326（+1.09%）**；三轮配对差 +2,680 / +1,098 / +201 **同向为正**，方向可信，但幅度被 `jaws` 组自身轮间极差（2.01%）覆盖，配对 t ≈ 1.83（df=2，双尾临界值 4.30）**不显著**——本组只支持「方向为正、幅度待定」，不构成定论。对「差异二」的判定与 hessian2 交叉验证一致：**元数据降级不是 dubbo 与 jaws 之间约 2.8 万 QPS 差距的来源**。
+
+复现（两终端；`SERIALIZATION` 两端必须一致，否则一端内置 fastjson2、一端新实现，解码失败）：
+
+```bash
+# 终端 A（provider，jaws 线程池 + jaws 序列化）
+SERIALIZATION=jaws JAVA_TOOL_OPTIONS="-Dthreadpool=jaws -DcoreThreads=20" ROLE=provider ./run-sample.sh bench-dubbo
+# 终端 B（consumer，跑 3 轮）
+SERIALIZATION=jaws ROLE=consumer THREADS=20 WARMUP=5 DURATION=40 ./run-sample.sh bench-dubbo
+
+# 对照组：不带 SERIALIZATION 即内置 fastjson2，其余完全相同
+ROLE=provider JAVA_TOOL_OPTIONS="-Dthreadpool=jaws -DcoreThreads=20" ./run-sample.sh bench-dubbo
+ROLE=consumer THREADS=20 WARMUP=5 DURATION=40 ./run-sample.sh bench-dubbo
+```
+
+| 组（20 线程 / WARMUP=5s / DURATION=40s） | 轮次   | 总调用    | QPS     |
+|------------------------------------------|--------|-----------|---------|
+| `jaws`（元数据原生直写）                 | 第一轮 | 4,976,954 | 124,424 |
+| `jaws`                                   | 第二轮 | 4,940,148 | 123,504 |
+| `jaws`                                   | 第三轮 | 4,877,953 | 121,949 |
+| `fastjson2`（内置）                      | 第一轮 | 4,869,740 | 121,744 |
+| `fastjson2`                              | 第二轮 | 4,896,247 | 122,406 |
+| `fastjson2`                              | 第三轮 | 4,869,914 | 121,748 |
+
+| 组         | 均值        | 峰值        | 极差          | 每请求双端合计耗时（`1e6 / QPS`） |
+|------------|-------------|-------------|---------------|-----------------------------------|
+| `jaws`     | **123,292** | **124,424** | 2,475（2.01%） | 8.110 us                          |
+| `fastjson2` | **121,966** | **122,406** | 662（0.54%）   | 8.199 us                          |
+
+配置：dubbo 协议直连、20 线程、WARMUP=5s、DURATION=40s、`hello(String)` 单字符串往返，负载与上文各腿一致。两组 provider 均带 `JAVA_TOOL_OPTIONS="-Dthreadpool=jaws -DcoreThreads=20"`，**唯一变量是序列化实现**。六轮 Errors 均为 0（含返回值校验）。
+
+实现：`JawsSerialization` 注册为 dubbo `serialization` SPI 的 `jaws` 扩展，`writeBool/Byte/Short/Int/Long/Float/Double/UTF/Bytes` 全部直写 `DataOutputStream`（`writeUTF` 用 `int 长度 + UTF-8`，`-1` 表示 null，两端对称），**只有 `writeObject` 保留 JSONB**，feature 组合、`Fastjson2CreatorManager` / `Fastjson2SecurityManager`、类匹配校验均与 dubbo 原实现逐项对齐。content type id 取 30：dubbo 协议头只给序列化留 5 位（`SERIALIZATION_MASK = 0x1f`），内置已占 2/3/4/6/7/8/9/10/11/12/16/18/21/22/23/25/27/28/31，复用 23 会与内置 fastjson2 撞 id，而 `CodecSupport` 对撞 id 的后加载者只打 error 后静默丢弃。
+
+要点：
+
+1. **方向可信、幅度未定论**：三轮配对差全为正说明元数据 JSONB 往返确有可测成本；但配对差单调衰减（2,680 → 1,098 → 201），而采集顺序是先连跑 3 轮 `jaws` 再连跑 3 轮 `fastjson2`，顺序/漂移混淆的嫌疑很大。要坐实这 1.09% 需改成 ABAB 交错（两组交替各 3 轮）把漂移摊平。
+2. **与「差异二」的关系**：本组是「最小 patch 对照」的直接执行（把 `writeUTF` / `writeByte` 改原生写，不改协议布局），回收量级仅每请求 0.089us（8.199us → 8.110us），远小于解释 12-12 那 1.828us 差距所需的量级。与 hessian2 交叉验证（无元数据降级、差距未收窄）相互印证，**差异二维持证伪**。
+3. **跨窗口不归因**：本节 `fastjson2` 组 121,966 与上一节 12-13 的 122,686 同为 jaws 线程池 + 内置 fastjson2，差 −0.6%，属跨窗口漂移，仅作一致性旁证。
+4. **剩余待查方向不变**：线程模型（`decode.in.io.thread=false` 的 IO↔业务线程往返、池形态已由上一节部分覆盖）、pipeline 层级与 handler 数量、每请求 `DefaultFuture` / `RpcContext` 生命周期成本，以及「差异一」中的帧头 `new byte[16]` 与 body 物化。
+
 ## triple 协议对照（2026-12-12）
 
 **结论**：dubbo triple 协议（`tri://`，HTTP/2）分进程 3 轮均值 **57,699**、峰值 **58,763**、极差 3.9%，约为同窗口 jaws + netty 分进程均值 139,385 的 41.4%、dubbo 协议 111,076 的 52%，也低于 wire 的 HTTP/2 各腿（8.7 万–10.5 万）。jaws 腿对照值取 12-12 同窗口重测的 139,385（见「jaws 同窗口对照」子节），与 triple 腿同窗口。
