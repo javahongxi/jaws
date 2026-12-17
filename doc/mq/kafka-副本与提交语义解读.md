@@ -19,11 +19,11 @@ Kafka 的复制单元是 **partition**，不是 broker：
 
 Kafka 的三个关键位点：
 
-| 名称 | 含义 | 谁维护 |
-|---|---|---|
-| LEO（log end offset） | 下一条待写入的位置 | 每个副本各自维护 |
-| HW（high watermark） | 所有 ISR 副本都已复制到的位置 | leader 推进，follower 从响应同步 |
-| LSO（last stable offset） | 事务未决消息之前的最大可读位置 | leader 按未完成事务计算 |
+| 名称                      | 含义                           | 谁维护                           |
+|---------------------------|--------------------------------|----------------------------------|
+| LEO（log end offset）     | 下一条待写入的位置             | 每个副本各自维护                 |
+| HW（high watermark）      | 所有 ISR 副本都已复制到的位置  | leader 推进，follower 从响应同步 |
+| LSO（last stable offset） | 事务未决消息之前的最大可读位置 | leader 按未完成事务计算          |
 
 `acks` 的三档：
 
@@ -43,12 +43,12 @@ HW = min(leader LEO, ISR 内各 follower 的 LEO)
 
 对照 RocketMQ（刷盘篇 §3/§4）：
 
-| 维度 | Kafka | RocketMQ |
-|---|---|---|
-| 等待什么 | HW 越过本条消息（ISR 全员 LEO 的最小值） | 刷盘位点（SYNC_FLUSH）或 slave ack 票数（SYNC_MASTER） |
-| 是否 fsync | 热路径不 fsync，押副本冗余 | `SYNC_FLUSH` 显式等 `GroupCommitService` fsync |
-| 副本维度 | 分区级 ISR，动态集合 | broker 级主从，`inSyncReplicas` 是固定票数 |
-| 默认值 | `acks=all` + `min.insync.replicas=1` | `ASYNC_FLUSH` + `ASYNC_MASTER` + `inSyncReplicas=1` |
+| 维度       | Kafka                                    | RocketMQ                                               |
+|------------|------------------------------------------|--------------------------------------------------------|
+| 等待什么   | HW 越过本条消息（ISR 全员 LEO 的最小值） | 刷盘位点（SYNC_FLUSH）或 slave ack 票数（SYNC_MASTER） |
+| 是否 fsync | 热路径不 fsync，押副本冗余               | `SYNC_FLUSH` 显式等 `GroupCommitService` fsync         |
+| 副本维度   | 分区级 ISR，动态集合                     | broker 级主从，`inSyncReplicas` 是固定票数             |
+| 默认值     | `acks=all` + `min.insync.replicas=1`     | `ASYNC_FLUSH` + `ASYNC_MASTER` + `inSyncReplicas=1`    |
 
 RocketMQ 的 ack 是"两个正交旋钮"：刷盘模式决定本机是否 fsync，brokerRole 决定是否等从库；Kafka 的 `acks` 是一个旋钮，但 `min.insync.replicas` + ISR 动态收缩让它能按 topic 滑动持久性口径（选型篇 §1）。
 
@@ -88,17 +88,17 @@ follower 重启或重新加入时：
 
 ## 6. 对照总表
 
-| 维度 | Kafka | RocketMQ |
-|---|---|---|
-| 复制单元 | partition | broker（整条 CommitLog） |
-| 复制发起 | follower 主动 FETCH（与消费同栈） | master 主动推（独立 HA 栈） |
-| 提交判据 | HW = ISR 全员 LEO 最小值 | 刷盘位点 / slave ack 票数 |
-| 落后副本 | 自动踢出 ISR，不拖慢 `acks=all` | 不踢出，ack 等不到即超时 |
-| 持久性下限 | 副本冗余，热路径不 fsync | 本机 fsync（SYNC_FLUSH）与复制（SYNC_MASTER）两维正交 |
-| 自动选主 | controller 从 ISR 选 | 默认不自动，需 DLedger/controller |
-| 换主截断 | leader epoch（每批自带） | 默认无 epoch，controller 模式才有 |
-| 从副本读 | 默认不可，KIP-392 可选 | 默认可读，消费端降级 |
-| 索引复制 | 不复制，各副本本地建 | 不复制，从库从 CommitLog 重派发 |
+| 维度       | Kafka                             | RocketMQ                                              |
+|------------|-----------------------------------|-------------------------------------------------------|
+| 复制单元   | partition                         | broker（整条 CommitLog）                              |
+| 复制发起   | follower 主动 FETCH（与消费同栈） | master 主动推（独立 HA 栈）                           |
+| 提交判据   | HW = ISR 全员 LEO 最小值          | 刷盘位点 / slave ack 票数                             |
+| 落后副本   | 自动踢出 ISR，不拖慢 `acks=all`   | 不踢出，ack 等不到即超时                              |
+| 持久性下限 | 副本冗余，热路径不 fsync          | 本机 fsync（SYNC_FLUSH）与复制（SYNC_MASTER）两维正交 |
+| 自动选主   | controller 从 ISR 选              | 默认不自动，需 DLedger/controller                     |
+| 换主截断   | leader epoch（每批自带）          | 默认无 epoch，controller 模式才有                     |
+| 从副本读   | 默认不可，KIP-392 可选            | 默认可读，消费端降级                                  |
+| 索引复制   | 不复制，各副本本地建              | 不复制，从库从 CommitLog 重派发                       |
 
 ## 7. 验收问题（读完必须能答）
 

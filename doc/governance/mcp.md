@@ -6,21 +6,21 @@ Jaws 服务方法自动注册为 MCP（Model Context Protocol）工具，经 Sta
 
 实现位于 `org.hongxi.jaws.transport.http.mcp`，共三个类：
 
-| 类 | 职责 |
-|----|------|
-| `McpHandler` | `POST /mcp` 协议处理：Accept 校验、JSON-RPC 解析、方法分发 |
-| `McpToolRegistry` | 工具注册表：Provider 接口方法自动注册、参数解析与类型转换 |
+| 类                | 职责                                                            |
+|-------------------|-----------------------------------------------------------------|
+| `McpHandler`      | `POST /mcp` 协议处理：Accept 校验、JSON-RPC 解析、方法分发      |
+| `McpToolRegistry` | 工具注册表：Provider 接口方法自动注册、参数解析与类型转换       |
 | `McpMessageCodec` | JSON-RPC 2.0 编解码，基于 fastjson2 自包含，不依赖 MCP Java SDK |
 
 协议采用 **Stateless Streamable HTTP**（MCP spec 2026-07-28，即 Spring AI 所称 MODERN 协议）：无 initialize 握手、无 session、无 GET 监听流、无 DELETE，每个 POST 请求独立处理。无状态意味着任意实例都能应答任意请求，天然适配负载均衡与水平扩缩容，也与 Jaws 服务端"请求-响应"的执行模型同形。
 
 支持的方法：
 
-| 方法 | 行为 |
-|------|------|
-| `tools/list` | 返回全部工具的 name/description/inputSchema，附缓存提示 `ttlMs=60000`、`cacheScope=public`（工具按进程静态注册，可安全缓存） |
+| 方法         | 行为                                                                                                                          |
+|--------------|-------------------------------------------------------------------------------------------------------------------------------|
+| `tools/list` | 返回全部工具的 name/description/inputSchema，附缓存提示 `ttlMs=60000`、`cacheScope=public`（工具按进程静态注册，可安全缓存）  |
 | `tools/call` | 按 name 查找工具并执行，结果包装为 `{content: [{type: "text", text: ...}]}`；业务异常返回 `isError: true` 而非 JSON-RPC error |
-| `ping` | 返回空结果，用于连通性探测 |
+| `ping`       | 返回空结果，用于连通性探测                                                                                                    |
 
 其余方法返回 `-32601 Method not found`。请求 Accept 头须包含 `application/json` 或 `text/event-stream`，否则 400；响应一律为 `application/json`（无 SSE 流）。工具执行派发到 serverExecutor 业务线程池，不阻塞 Netty IO 线程；线程池打满时返回 503。
 

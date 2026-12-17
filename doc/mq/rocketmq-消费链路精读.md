@@ -26,17 +26,17 @@
 
 ### 1.1 `DefaultMQPushConsumerImpl.start()`（L923）装配九步
 
-| 步 | 行号 | 干什么 | 值得注意 |
-|---|---|---|---|
-| 校验/拷贝订阅 | L930-932 | `checkConfig`（只查 group 名合法性等，重复 group 是下一行 registerConsumer 拒的）+ `copySubscription`（L1212） | **对现代写法它实际只做一件事**：CLUSTERING 加订 `%RETRY%group`（L1226-1234，广播 break——④"广播无重试"的出处）。前两段空转：①订阅复制循环只对废弃的 `setSubscription(Map)` 有意义——现代 `subscribe()`（impl L1265）写进的就是同一个 `subscriptionInner` 表，5.x 已无 4.x 那种"从 consumer 表拷到 impl"的两张表；②listener 绑定被 `messageListenerInner != null` 短路——`registerMessageListener`（impl L737）早就置了它 |
-| **CLUSTERING 专属** | L934-936 | `changeInstanceNameToPID()` | 集群模式把 instanceName 改成 **PID**——clientId 必须每进程唯一，rebalance 才认得出"我"；广播不改（本地位点文件按 clientId 分目录，撞了会共享文件，这是广播用户的责任） |
-| 拿/建工厂 | L938 | `MQClientManager.getOrCreateMQClientInstance` | 按 clientId 复用——同 JVM 第二、三、N 个 consumer 共享一个 MQClientInstance（心跳/路由/拉取线程全共用） |
-| 装 rebalance/pullAPI | L940-950 | 注入 group/strategy/factory | `allocateMessageQueueStrategy` 默认**平均分配** |
-| **选 OffsetStore** | L952-967 | CLUSTERING → `RemoteBrokerOffsetStore`（L960） | 广播才走 LocalFile（L957）——发送篇 §6.4 两本账在这一行的分岔；L967 `load()`：集群版**空实现**（权威账本在 broker，本地无账可读；取账发生在 `readOffset(READ_FROM_STORE)` 按需拉，见 1.4），广播版回读本地 offsets.json |
-| **选消费服务** | L969-986 | 按 listener 类型 `instanceof` 分叉：`MessageListenerOrderly` → `consumeOrderly=true` + `ConsumeMessageOrderlyService`（L969-974）；`MessageListenerConcurrently` → `ConsumeMessageConcurrentlyService`（L975-978，本样本走这支） | **listener 类型就是消费引擎的开关**；它与 push/pop 正交，组合成 2×2 四引擎。POP 变体也被一并 new+start（L974/980-981、986）但 push 路径不消费它——双引擎并存的过渡形态。`consumeOrderly` 标志的伏笔遍布全篇：②闸门 7 走 span 还是 isLocked、ProcessQueue `processMsgTreeMap` 双树仅 orderly 启用、4.4 的 sendBack 失败语义、cleanExpiredMsg 对 orderly 直接 return |
-| 注册进工厂 | L988-994 | `registerConsumer(group, this)` | 同 JVM 同 group 二次注册抛 "has been created before"（L992） |
-| 工厂启动 | L997 | `mQClientFactory.start()` | 见 1.2 |
-| **start 末尾触发三连** | L1013-1016 | 更新订阅版路由 → `checkClientInBroker` → `sendHeartbeatToAllBrokerWithLock()` 成功才 `rebalanceImmediately()`（L1015-1016） | 第一次 rebalance 是**事件触发**，不等周期——心跳即注册，注册完立刻分队列 |
+| 步                     | 行号       | 干什么                                                                                                                                                                                                                           | 值得注意                                                                                                                                                                                                                                                                                                                                                                                                              |
+|------------------------|------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| 校验/拷贝订阅          | L930-932   | `checkConfig`（只查 group 名合法性等，重复 group 是下一行 registerConsumer 拒的）+ `copySubscription`（L1212）                                                                                                                   | **对现代写法它实际只做一件事**：CLUSTERING 加订 `%RETRY%group`（L1226-1234，广播 break——④"广播无重试"的出处）。前两段空转：①订阅复制循环只对废弃的 `setSubscription(Map)` 有意义——现代 `subscribe()`（impl L1265）写进的就是同一个 `subscriptionInner` 表，5.x 已无 4.x 那种"从 consumer 表拷到 impl"的两张表；②listener 绑定被 `messageListenerInner != null` 短路——`registerMessageListener`（impl L737）早就置了它 |
+| **CLUSTERING 专属**    | L934-936   | `changeInstanceNameToPID()`                                                                                                                                                                                                      | 集群模式把 instanceName 改成 **PID**——clientId 必须每进程唯一，rebalance 才认得出"我"；广播不改（本地位点文件按 clientId 分目录，撞了会共享文件，这是广播用户的责任）                                                                                                                                                                                                                                                 |
+| 拿/建工厂              | L938       | `MQClientManager.getOrCreateMQClientInstance`                                                                                                                                                                                    | 按 clientId 复用——同 JVM 第二、三、N 个 consumer 共享一个 MQClientInstance（心跳/路由/拉取线程全共用）                                                                                                                                                                                                                                                                                                                |
+| 装 rebalance/pullAPI   | L940-950   | 注入 group/strategy/factory                                                                                                                                                                                                      | `allocateMessageQueueStrategy` 默认**平均分配**                                                                                                                                                                                                                                                                                                                                                                       |
+| **选 OffsetStore**     | L952-967   | CLUSTERING → `RemoteBrokerOffsetStore`（L960）                                                                                                                                                                                   | 广播才走 LocalFile（L957）——发送篇 §6.4 两本账在这一行的分岔；L967 `load()`：集群版**空实现**（权威账本在 broker，本地无账可读；取账发生在 `readOffset(READ_FROM_STORE)` 按需拉，见 1.4），广播版回读本地 offsets.json                                                                                                                                                                                                |
+| **选消费服务**         | L969-986   | 按 listener 类型 `instanceof` 分叉：`MessageListenerOrderly` → `consumeOrderly=true` + `ConsumeMessageOrderlyService`（L969-974）；`MessageListenerConcurrently` → `ConsumeMessageConcurrentlyService`（L975-978，本样本走这支） | **listener 类型就是消费引擎的开关**；它与 push/pop 正交，组合成 2×2 四引擎。POP 变体也被一并 new+start（L974/980-981、986）但 push 路径不消费它——双引擎并存的过渡形态。`consumeOrderly` 标志的伏笔遍布全篇：②闸门 7 走 span 还是 isLocked、ProcessQueue `processMsgTreeMap` 双树仅 orderly 启用、4.4 的 sendBack 失败语义、cleanExpiredMsg 对 orderly 直接 return                                                     |
+| 注册进工厂             | L988-994   | `registerConsumer(group, this)`                                                                                                                                                                                                  | 同 JVM 同 group 二次注册抛 "has been created before"（L992）                                                                                                                                                                                                                                                                                                                                                          |
+| 工厂启动               | L997       | `mQClientFactory.start()`                                                                                                                                                                                                        | 见 1.2                                                                                                                                                                                                                                                                                                                                                                                                                |
+| **start 末尾触发三连** | L1013-1016 | 更新订阅版路由 → `checkClientInBroker` → `sendHeartbeatToAllBrokerWithLock()` 成功才 `rebalanceImmediately()`（L1015-1016）                                                                                                      | 第一次 rebalance 是**事件触发**，不等周期——心跳即注册，注册完立刻分队列                                                                                                                                                                                                                                                                                                                                               |
 
 ### 1.2 `MQClientInstance.start()`（L338-376）：起什么、多久跑一次
 
@@ -49,13 +49,13 @@ fetchNameServerAddr(未配地址才需要, L346-347) → mQClientAPIImpl.start(L
 - 注释 "Start push service"（L358）起的是**工厂内建 producer**（`CLIENT_INNER_PRODUCER` 组，L218）——但它**不承载任何管理面 RPC**（此话为早先错记，已纠）：心跳/提交位点/查位点/pull/ack 全部走 `MQClientAPIImpl` 自持的**那一个共享 `NettyRemotingClient`**（全类 116 处 `invoke*`；`updateConsumerOffset(Oneway)` L1538/1559）。内建 producer 的唯一实职是 **sendBack 的降级通道**：`sendMessageBack` 的 RPC（`consumerSendMessageBack` L772）抛错时，catch 里 `sendMessageBackAsNormalMessage`（L786-801）以普通生产者身份把消息直接 `send()` 进 `%RETRY%group`（带 originMsgId/RETRY_TOPIC/reconsumeTimes+1、**delayLevel=3+n 退避**）。同款调用点四处：push L801 / orderly L355 / popOrderly L268 / pull L679——非废弃遗产，是活的兜底路径。
 - 定时任务族（`startScheduledTask` L389-432，默认值 ClientConfig 实证）：
 
-| 任务 | 周期 | 默认值行号 |
-|---|---|---|
-| fetchNameServerAddr | 2min（仅未配 addr） | L390-397 |
-| 刷 topic 路由 | `pollNameServerInterval` **30s** | ClientConfig L58 |
-| cleanOfflineBroker + **心跳注册**（携带订阅关系→broker 由此认识这个 group） | `heartbeatBrokerInterval` **30s**，首次 1s 后 | L62 |
-| **persistAllConsumerOffset（提交位点）** | `persistConsumerOffsetInterval` **5s**，首次 10s | L66——发送篇 §6.4 broker 侧 5s 落盘，客户端侧 5s 上交，两头节拍巧合地同数 |
-| adjustThreadPool（消费线程池按堆积自适应） | 1min | L425-431 |
+| 任务                                                                        | 周期                                             | 默认值行号                                                               |
+|-----------------------------------------------------------------------------|--------------------------------------------------|--------------------------------------------------------------------------|
+| fetchNameServerAddr                                                         | 2min（仅未配 addr）                              | L390-397                                                                 |
+| 刷 topic 路由                                                               | `pollNameServerInterval` **30s**                 | ClientConfig L58                                                         |
+| cleanOfflineBroker + **心跳注册**（携带订阅关系→broker 由此认识这个 group） | `heartbeatBrokerInterval` **30s**，首次 1s 后    | L62                                                                      |
+| **persistAllConsumerOffset（提交位点）**                                    | `persistConsumerOffsetInterval` **5s**，首次 10s | L66——发送篇 §6.4 broker 侧 5s 落盘，客户端侧 5s 上交，两头节拍巧合地同数 |
+| adjustThreadPool（消费线程池按堆积自适应）                                  | 1min                                             | L425-431                                                                 |
 
 - **rebalance 不是定时任务，是独立线程**（RebalanceService L356 起）：`run()` 里 `waitForRunning(realWaitInterval)`，`waitInterval` 默认 **20s**（system property `rocketmq.client.rebalance.waitInterval`，L25-27），`minInterval` 1s（L28-30）；被 `rebalanceImmediately()` wakeup 时若距上次不足 1s，会**补足 minInterval 再跑**（L48-50）——所以 1.1 start 末尾的"立即 rebalance"实际最快 ~1s 后执行；`balanced` 结果还决定下轮间隔（未收敛就回到快档）。另一头 `rebalanceLater(500)`（MQClientInstance L1221-1226，就是延时 500ms 再 `rebalanceService.wakeup()`）服务的是**顺序消费独有**的场景：新队列入队生成 PullRequest 前，要先向 broker 申请队列锁（`lock(mq)` = `lockBatchMQ` RPC，1s 超时，RebalanceImpl L152-175；拿到才 `pq.setLocked(true)`），RPC 失败或没批到 → 该队列本轮不开工、置 `allMQLocked=false`（L468-470）→ 500ms 后催一轮 rebalance 重试锁。并发消费 `needLockMq=false`，此路径根本不触发。
 
@@ -121,16 +121,16 @@ fetchNameServerAddr(未配地址才需要, L346-347) → mQClientAPIImpl.start(L
 
 ### 2.2 闸门群（`DefaultMQPushConsumerImpl.pullMessage` L246 起，顺序即优先级）
 
-| # | 闸门 | 默认值/常量（已验） | 触发后的动作 |
-|---|---|---|---|
-| 1 | `processQueue.isDropped`（L248） | — | **丢弃不续装**（rebalance 已收回该队列，静默终接） |
-| 2 | 记 `lastPullTimestamp`（L253） | — | 给 ①1.3 的 `pullExpired` 自愈喂表——闸门1 和这道"打卡"是配对的 |
-| 3 | `makeSureStateOK`（L256） | — | 异常延迟重试（`pullTimeDelayMillsWhenException`，可配） |
-| 4 | `isPause()`（L263，suspend API） | 延迟 1s（L113） | 人工刹车 |
-| 5 | 条数缓存 `pullThresholdForQueue`（L272） | **1000 条**（Consumer L185） | 延迟 **50ms** 重投（L105）+ 每 1000 次限流打一条 warn |
-| 6 | 体积缓存 `pullThresholdSizeForQueue`（L282） | **100 MiB**（L200） | 同上 |
-| 7 | 并发专属：`getMaxSpan()`（L293） | `consumeConcurrentlyMaxSpan=2000`（L179） | 同上——TreeMap 首尾 offset 跨度封顶：并发消费允许乱序 ack，但若最老一条迟迟不 ack，窗口内堆积会无界，**span 是"提交位点被卡住"的间接测度** |
-| — | 顺序专属（L303-332，本线跳过） | — | orderly 查 pq.isLocked、首拉 `computePullFromWhere` 校正 nextOffset、brokerBusy 告警 |
+| # | 闸门                                         | 默认值/常量（已验）                       | 触发后的动作                                                                                                                              |
+|---|----------------------------------------------|-------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------|
+| 1 | `processQueue.isDropped`（L248）             | —                                         | **丢弃不续装**（rebalance 已收回该队列，静默终接）                                                                                        |
+| 2 | 记 `lastPullTimestamp`（L253）               | —                                         | 给 ①1.3 的 `pullExpired` 自愈喂表——闸门1 和这道"打卡"是配对的                                                                             |
+| 3 | `makeSureStateOK`（L256）                    | —                                         | 异常延迟重试（`pullTimeDelayMillsWhenException`，可配）                                                                                   |
+| 4 | `isPause()`（L263，suspend API）             | 延迟 1s（L113）                           | 人工刹车                                                                                                                                  |
+| 5 | 条数缓存 `pullThresholdForQueue`（L272）     | **1000 条**（Consumer L185）              | 延迟 **50ms** 重投（L105）+ 每 1000 次限流打一条 warn                                                                                     |
+| 6 | 体积缓存 `pullThresholdSizeForQueue`（L282） | **100 MiB**（L200）                       | 同上                                                                                                                                      |
+| 7 | 并发专属：`getMaxSpan()`（L293）             | `consumeConcurrentlyMaxSpan=2000`（L179） | 同上——TreeMap 首尾 offset 跨度封顶：并发消费允许乱序 ack，但若最老一条迟迟不 ack，窗口内堆积会无界，**span 是"提交位点被卡住"的间接测度** |
+| — | 顺序专属（L303-332，本线跳过）               | —                                         | orderly 查 pq.isLocked、首拉 `computePullFromWhere` 校正 nextOffset、brokerBusy 告警                                                      |
 
 注意 5/6/7 的处罚是 **50ms 重投**而不是丢弃——拉取"饿"而不是"死"，消费推进后 50ms 内就能恢复全速。①表里 `pullThresholdForTopic` 就是在这被均摊成 per-queue 值（RebalancePushImpl.messageQueueChanged L65-79）。
 
@@ -296,10 +296,10 @@ new ThreadPoolExecutor(consumeThreadMin, consumeThreadMax, 60s, new LinkedBlocki
 
 核心变量是 `context.getAckIndex()`（ConsumeConcurrentlyContext 默认 MAX，等价"全成功"）：
 
-| status | ackIndex | 后果 |
-|---|---|---|
+| status          | ackIndex                                        | 后果                              |
+|-----------------|-------------------------------------------------|-----------------------------------|
 | CONSUME_SUCCESS | 尾部（可被批量 listener `setAckIndex(k)` 前移） | `[ackIndex+1 .. end]` 走 sendBack |
-| RECONSUME_LATER | **强制 -1** | 全量 sendBack |
+| RECONSUME_LATER | **强制 -1**                                     | 全量 sendBack                     |
 
 - sendBack 前置 `containsMessage` 复核（L243，全文件唯一调用点）：判据是 `msgTreeMap.containsKey(msg.getQueueOffset())`（L347-355，读锁内）——已被 TTL 摘出树的**跳过 sendBack**（消息没丢：listener 已消费过它，只是不再回发重试）。
 - `sendMessageBack` → `CONSUMER_SEND_MSG_BACK` RPC → **发送篇 ①.4 拆过的 `consumerSendMsgBack`**（换 topic 为 `%RETRY%group`、延迟等级由 broker 按 reconsumeTimes 定）——②埋的"重试从哪进"在这闭合。失败降级共三层：①正常 RPC；②RPC 抛错 → impl 层 `sendMessageBackAsNormalMessage`（L786-801）借**内建 producer** 直接 `send()` 进 `%RETRY%group`（delayLevel=3+n）；③连降级 send 也失败返回 false → service 层 `reconsumeTimes+1` 本地重投（L252-258）。

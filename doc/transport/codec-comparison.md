@@ -71,14 +71,14 @@ Bytes 12-15 : body length
 
 ### 设计差异分析
 
-| 维度 | Jaws | Dubbo | 评价 |
-|------|------|-------|------|
-| 版本号 | header 有独立 version 字节 | 无 header 版字段，版本在 body 内 writeUTF 传递 | **Jaws 更优**：header 层即可完成版本校验，无需解析 body |
-| 序列化方式 | 嵌入 flag 高 5 位，通过 `@SpiMeta(number)` + `ExtensionLoader.getExtensionByNumber()` 查找 | 嵌入 flag 低 5 位 | **持平**：双方均支持每消息独立序列化方式 |
-| 响应状态 | flag 低 2 位区分 void/exception/normal | status 字节支持多种状态码 | **各有优势**：Jaws 在 header 即可判断响应类型；Dubbo 状态粒度更细 |
-| 心跳/事件 | `FLAG_EVENT` (bit 2) 原生支持 | FLAG_EVENT 位原生支持 | **持平** |
-| 双向标记 | 无 | FLAG_TWOWAY 位 | **Dubbo 更优**：支持单向调用 |
-| 帧结构 | 单层，简洁直接 | 单层 | **持平** |
+| 维度       | Jaws                                                                                       | Dubbo                                          | 评价                                                              |
+|------------|--------------------------------------------------------------------------------------------|------------------------------------------------|-------------------------------------------------------------------|
+| 版本号     | header 有独立 version 字节                                                                 | 无 header 版字段，版本在 body 内 writeUTF 传递 | **Jaws 更优**：header 层即可完成版本校验，无需解析 body           |
+| 序列化方式 | 嵌入 flag 高 5 位，通过 `@SpiMeta(number)` + `ExtensionLoader.getExtensionByNumber()` 查找 | 嵌入 flag 低 5 位                              | **持平**：双方均支持每消息独立序列化方式                          |
+| 响应状态   | flag 低 2 位区分 void/exception/normal                                                     | status 字节支持多种状态码                      | **各有优势**：Jaws 在 header 即可判断响应类型；Dubbo 状态粒度更细 |
+| 心跳/事件  | `FLAG_EVENT` (bit 2) 原生支持                                                              | FLAG_EVENT 位原生支持                          | **持平**                                                          |
+| 双向标记   | 无                                                                                         | FLAG_TWOWAY 位                                 | **Dubbo 更优**：支持单向调用                                      |
+| 帧结构     | 单层，简洁直接                                                                             | 单层                                           | **持平**                                                          |
 
 ## 四、数据流与效率对比
 
@@ -155,15 +155,15 @@ Codec 层内部 0 次额外 body 拷贝，但 header 读取有 1 次 `byte[16]` 
 
 ### 效率小结
 
-| 维度 | Jaws | Dubbo |
-|------|------|-------|
-| JawsCodec | 直接操作 Netty `ByteBuf` | 操作自建 `ChannelBuffer` 抽象 |
-| 编码路径（Codec 层） | 0 次中间分配，body 直写 ByteBuf | 0 次中间分配，body 直写 ChannelBuffer |
-| 编码路径（Netty 桥接） | 无桥接层 | 1 次 HeapChannelBuffer 分配 + toByteBuffer() 转换 |
-| 解码路径（Codec 层） | 0 次中间分配，`retainedSlice` + `ByteBufInputStream` | 0 次中间 body 拷贝，`ChannelBufferInputStream` |
-| 解码路径（Netty 桥接） | 无桥接层 | 1-2 次 buffer 转换/拷贝（`toByteBuffer()` + 残留合并） |
-| 底层内存 | Netty 池化/非池化 `ByteBuf` | 默认 `HeapChannelBuffer` = `new byte[]`，无池化 |
-| 内存管理 | Netty 引用计数 + 内存池 | JVM GC |
+| 维度                   | Jaws                                                 | Dubbo                                                  |
+|------------------------|------------------------------------------------------|--------------------------------------------------------|
+| JawsCodec              | 直接操作 Netty `ByteBuf`                             | 操作自建 `ChannelBuffer` 抽象                          |
+| 编码路径（Codec 层）   | 0 次中间分配，body 直写 ByteBuf                      | 0 次中间分配，body 直写 ChannelBuffer                  |
+| 编码路径（Netty 桥接） | 无桥接层                                             | 1 次 HeapChannelBuffer 分配 + toByteBuffer() 转换      |
+| 解码路径（Codec 层）   | 0 次中间分配，`retainedSlice` + `ByteBufInputStream` | 0 次中间 body 拷贝，`ChannelBufferInputStream`         |
+| 解码路径（Netty 桥接） | 无桥接层                                             | 1-2 次 buffer 转换/拷贝（`toByteBuffer()` + 残留合并） |
+| 底层内存               | Netty 池化/非池化 `ByteBuf`                          | 默认 `HeapChannelBuffer` = `new byte[]`，无池化        |
+| 内存管理               | Netty 引用计数 + 内存池                              | JVM GC                                                 |
 
 Jaws 的编解码路径**优于** Dubbo：
 - **编码**：Jaws 采用「预留 header 空间 + body 直写 ByteBuf + 回填 header」模式，全程在 Netty ByteBuf 上操作，0 次中间分配。Dubbo 在 Codec 层同样零拷贝，但 NettyCodecAdapter 桥接层需额外分配 HeapChannelBuffer 并转换为 Netty ChannelBuffer

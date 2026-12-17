@@ -97,11 +97,11 @@
 
 ### 7. 三种队列分工明确
 
-| 队列 | 类型 | 用途 |
-|------|------|------|
-| `taskQueue` | MPSC 无锁队列 | `execute()` 提交的普通任务，核心热路径 |
+| 队列                 | 类型          | 用途                                         |
+|----------------------|---------------|----------------------------------------------|
+| `taskQueue`          | MPSC 无锁队列 | `execute()` 提交的普通任务，核心热路径       |
 | `scheduledTaskQueue` | PriorityQueue | `schedule()` 定时/延时任务，按到期时间堆排序 |
-| `tailTasks` | MPSC 无锁队列 | 每轮事件循环收尾时执行的清理任务 |
+| `tailTasks`          | MPSC 无锁队列 | 每轮事件循环收尾时执行的清理任务             |
 
 - **scheduledTaskQueue 为什么敢用非并发的 PriorityQueue**：它只被 EventLoop 自己的线程访问（外部 schedule 会先包装成任务投递到 taskQueue），线程封闭省掉了锁。
 - **三者的协作流程**：每轮 `runAllTasks()` 前先把 scheduledTaskQueue 中已到期的任务搬运进 taskQueue，然后统一按入队顺序执行；tailTasks 在整轮 I/O + 任务处理完后执行，用于对象池延迟回收这类"不着急、但每轮都该做一次"的收尾工作。

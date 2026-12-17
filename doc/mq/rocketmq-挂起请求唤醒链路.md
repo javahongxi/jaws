@@ -127,10 +127,10 @@ consumer onSuccess ──► listener 消费 + 立即续装下一发 pull
 
 ## 涉及源码文件
 
-| 角色 | 文件 |
-|---|---|
-| 挂起入口 | `broker/.../processor/DefaultPullMessageResultHandler.java`（L172-187） |
-| 挂起表 + 裁决 + 兜底扫描 | `broker/.../longpolling/PullRequestHoldService.java` |
-| 事件扇出 | `broker/.../longpolling/NotifyMessageArrivingListener.java` |
-| 派发线程 + 通知门 | `store/.../DefaultMessageStore.java`（ReputMessageService L2655、notifyMessageArriveIfNecessary L2644） |
-| 唤醒重入 | `broker/.../processor/PullMessageProcessor.java`（executeRequestWhenWakeup L806、tryCommitOffset L792） |
+| 角色                     | 文件                                                                                                    |
+|--------------------------|---------------------------------------------------------------------------------------------------------|
+| 挂起入口                 | `broker/.../processor/DefaultPullMessageResultHandler.java`（L172-187）                                 |
+| 挂起表 + 裁决 + 兜底扫描 | `broker/.../longpolling/PullRequestHoldService.java`                                                    |
+| 事件扇出                 | `broker/.../longpolling/NotifyMessageArrivingListener.java`                                             |
+| 派发线程 + 通知门        | `store/.../DefaultMessageStore.java`（ReputMessageService L2655、notifyMessageArriveIfNecessary L2644） |
+| 唤醒重入                 | `broker/.../processor/PullMessageProcessor.java`（executeRequestWhenWakeup L806、tryCommitOffset L792） |

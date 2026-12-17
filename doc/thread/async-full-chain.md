@@ -455,12 +455,12 @@ NettyChannelHandler → removeCallback        │
 
 那执行权交接在哪？推迟到了用户侧，取决于用户怎么消费这个 future：
 
-| 消费方式 | 后续代码跑在哪 | 有无执行权交接 |
-|---|---|---|
-| 完成前注册 `whenComplete`/`thenAccept` | IO 线程（完成线程就地执行回调） | 无 |
-| 完成后才注册回调 | 注册线程 | 隐式交接 |
-| 在自己线程上 `join()`/`get()` | 阻塞的用户线程被唤醒 | 显式交接 |
-| `thenApplyAsync(fn, executor)` | 指定线程池 | 显式交接 |
+| 消费方式                               | 后续代码跑在哪                  | 有无执行权交接 |
+|----------------------------------------|---------------------------------|----------------|
+| 完成前注册 `whenComplete`/`thenAccept` | IO 线程（完成线程就地执行回调） | 无             |
+| 完成后才注册回调                       | 注册线程                        | 隐式交接       |
+| 在自己线程上 `join()`/`get()`          | 阻塞的用户线程被唤醒            | 显式交接       |
+| `thenApplyAsync(fn, executor)`         | 指定线程池                      | 显式交接       |
 
 注意第二行：`CompletableFuture` 的回调由「完成线程」或「注册线程」执行，取决于完成和注册谁先谁后——这是一个容易被忽略的不确定性。
 
@@ -501,12 +501,12 @@ return responseFuture;
 
 两个方向对照：
 
-| | 请求方向（业务 → IO） | 响应方向（IO → 业务） |
-|---|---|---|
-| 交接载体 | EventLoop 的 MPSC 任务队列 | `CompletableFuture.complete()` |
-| 交出去的东西 | WriteTask + ByteBuf | Response 结果值 |
-| 执行权 | 业务线程投完任务即走，IO 线程执行写 | 同步：unpark 业务线程；异步：IO 线程就地跑回调 |
-| 完成通知 | ChannelFuture listener（IO 线程回调） | whenComplete 回调链 / 唤醒 join |
+|              | 请求方向（业务 → IO）                 | 响应方向（IO → 业务）                          |
+|--------------|---------------------------------------|------------------------------------------------|
+| 交接载体     | EventLoop 的 MPSC 任务队列            | `CompletableFuture.complete()`                 |
+| 交出去的东西 | WriteTask + ByteBuf                   | Response 结果值                                |
+| 执行权       | 业务线程投完任务即走，IO 线程执行写   | 同步：unpark 业务线程；异步：IO 线程就地跑回调 |
+| 完成通知     | ChannelFuture listener（IO 线程回调） | whenComplete 回调链 / 唤醒 join                |
 
 一句话：**去程是"投递任务"，回程是"完成 future"**。去程业务线程不等待——这正是 §0 里那次 +34% 异步化改造的点：原来对 `writeAndFlush` 的 future 调 `awaitUninterruptibly`，业务线程先等字节落 socket 再等响应，阻塞两次；改成投完即走后才挣来那笔跃迁。
 
@@ -522,11 +522,11 @@ return responseFuture;
 
 三者并排：
 
-| 返回类型 | Cluster 入口 | 收敛层动作 | 有无塌缩点 |
-|---|---|---|---|
-| 同步值（如 `String`） | `call()` | 末尾 `.join()`（或 `call()` 内物化） | **有**：future → Response |
-| `CompletableFuture` | `callAsync()` | 直接返回 future | 无：透传到用户 |
-| `StreamSource` | `callStream()` | 直接返回 Source | 无：透传到用户 |
+| 返回类型              | Cluster 入口   | 收敛层动作                           | 有无塌缩点                |
+|-----------------------|----------------|--------------------------------------|---------------------------|
+| 同步值（如 `String`） | `call()`       | 末尾 `.join()`（或 `call()` 内物化） | **有**：future → Response |
+| `CompletableFuture`   | `callAsync()`  | 直接返回 future                      | 无：透传到用户            |
+| `StreamSource`        | `callStream()` | 直接返回 Source                      | 无：透传到用户            |
 
 于是"同步 vs 异步"的消费端分野，精确到代码就是**那一次 `.join()` / 物化**：走 `call()` 的 unary 在收敛层把异步拉平成同步值，走 `callAsync()` / `callStream()` 的把"未完成"原样交给上层。`call()` 与 `callStream()` 的差别从来不是"底层 IO 同步还是异步"，而是"要不要替调用方在 Reference / Filter 层等出一个确定的返回值"。也正因如此，这三条道是否都可达，取决于接口被允许声明哪些返回类型——jaws 协议三种返回类型都能写，三条路全通。
 
@@ -555,12 +555,12 @@ NettyDecoder.decode()        切帧 + 解析 16 字节头（magic/version/flag/r
 
 **影响边界。** 判断"IO 线程解码有没有害"，看的不是它占不占 IO 线程，而是占多久、影响面多大：
 
-| 场景 | 影响 | 判定 |
-|---|---|---|
+| 场景                                                        | 影响                                                | 判定                   |
+|-------------------------------------------------------------|-----------------------------------------------------|------------------------|
 | 响应体几 KB、序列化轻（fastjson2 / hessian2）、同步调用为主 | IO 线程只多一次反序列化 + 一次 unpark，无排队无切换 | **可忽略**，且是最优解 |
-| 大响应体（列表 / 文件 / 大对象图） | 反序列化期间该 event loop 被独占 | **不可忽略**，见下 |
-| 异步接口后接重回调 | 解码与回调同线程，链路叠加 | **不可忽略**，见下 |
-| 连接数远大于 loop 线程数 | 上述两条被放大 | 叠加放大 |
+| 大响应体（列表 / 文件 / 大对象图）                          | 反序列化期间该 event loop 被独占                    | **不可忽略**，见下     |
+| 异步接口后接重回调                                          | 解码与回调同线程，链路叠加                          | **不可忽略**，见下     |
+| 连接数远大于 loop 线程数                                    | 上述两条被放大                                      | 叠加放大               |
 
 两个真正需要警惕的放大点：
 
@@ -669,12 +669,12 @@ Consumer Netty Event Loop
 
 于是同一个挂起场景，两家的唤醒路径长成两种形状（存储侧的这组对照 [store.md](../store/store.md) §4.6 已记，这里升到框架层）：
 
-| | jaws（§9 的挂起 pull） | RocketMQ 经典 pull 挂起 |
-|---|---|---|
-| 异步契约所在层 | 服务方法签名返回 `CompletableFuture`，框架探测并把响应串在其下游 | 无签名级契约；散在客户端回调对象与 broker"返回 null" |
-| "暂不回复"如何表达 | 交出 **incomplete future**，写响应已挂在它的下游 `thenAccept` | `processRequest` **返回 null**，手动把 request+channel 存进 hold 表 |
-| 唤醒后如何回包 | `complete(...)` → 触发 future 下游那条已挂好的 `handle/thenAccept` 链跑一遍取数 + 编码 + `writeAndFlush`（§9 已把它从 reput 摘到专用 `StoreWakeup` 池）| `executeRequestWhenWakeup` → **重投 `pullMessageExecutor` 重跑一遍 `processRequest`**（`brokerAllowSuspend=false`）→ 手动 `writeResponse` |
-| 唤醒时刻的线程成本 | 一次 hop 到 `StoreWakeup` 池，跑的是**已注册好的回调链**，不重跑业务逻辑 | 一次 hop 到 `pullMessageExecutor`，**重跑整条 `processRequest`** 再同步取数组包 |
+|                    | jaws（§9 的挂起 pull）                                                                                                                                  | RocketMQ 经典 pull 挂起                                                                                                                   |
+|--------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------|
+| 异步契约所在层     | 服务方法签名返回 `CompletableFuture`，框架探测并把响应串在其下游                                                                                        | 无签名级契约；散在客户端回调对象与 broker"返回 null"                                                                                      |
+| "暂不回复"如何表达 | 交出 **incomplete future**，写响应已挂在它的下游 `thenAccept`                                                                                           | `processRequest` **返回 null**，手动把 request+channel 存进 hold 表                                                                       |
+| 唤醒后如何回包     | `complete(...)` → 触发 future 下游那条已挂好的 `handle/thenAccept` 链跑一遍取数 + 编码 + `writeAndFlush`（§9 已把它从 reput 摘到专用 `StoreWakeup` 池） | `executeRequestWhenWakeup` → **重投 `pullMessageExecutor` 重跑一遍 `processRequest`**（`brokerAllowSuspend=false`）→ 手动 `writeResponse` |
+| 唤醒时刻的线程成本 | 一次 hop 到 `StoreWakeup` 池，跑的是**已注册好的回调链**，不重跑业务逻辑                                                                                | 一次 hop 到 `pullMessageExecutor`，**重跑整条 `processRequest`** 再同步取数组包                                                           |
 
 **分野一句话：RocketMQ 的"稍后写响应"是重放式的**——事件只负责"催"，消息本体和那次回包永远靠把原始请求重新投回线程池、再同步跑一遍 `processRequest` 拿返回值来兑现；**jaws 是完成式的**——回包早就作为 future 的下游回调挂好了，唤醒只是 `complete`，触发那条已挂好的链，既不重放业务逻辑，也不依赖 `processRequest` 的同步返回值。两者都省掉了"睡着的线程"，如今也都在唤醒点付一次**线程池 hop**——区别只在 hop 过去之后是"重跑整条 `processRequest`"（RocketMQ）还是"顺已挂好的回调链走一趟"（jaws）。这层 hop，jaws 一度想省掉：最早它让 reput 线程 `complete` 时就地把写帧跑完、零交接。但 §9 末"取舍"第一条实测发现，挂起路径上"就地"会把取数 + 编码 + 写帧的 CPU/堆开销按消费者组扇出串行压在唯一的派发线程上、拖慢全局可见性水位，于是**反转、向 RocketMQ 看齐**，把 `complete` 摘给专用 `StoreWakeup` 池。殊途同归后两家守的其实是同一条底线——派发线程 `ReputMessageService` 是全 broker 可见性的命脉，不该被一次拉取的取数与写帧卡住；只是 RocketMQ 用"重放请求"承接唤醒，jaws 用"重放一条已挂好的 future 回调链"承接，后者更轻，也不用再维护第二套同步 `processRequest` 形状。仍是两种各自自洽的权衡，不是谁对谁错。
 
@@ -684,11 +684,11 @@ Consumer Netty Event Loop
 
 Dubbo 的异步演进经历了三个阶段：
 
-| 阶段 | 机制 | 问题 |
-|------|------|------|
-| Dubbo 2.x | `async=true` 配置 + `RpcResult` 包装 | 异步是配置项而不是类型系统的一部分，消费端需要额外配置 |
+| 阶段           | 机制                                      | 问题                                                                  |
+|----------------|-------------------------------------------|-----------------------------------------------------------------------|
+| Dubbo 2.x      | `async=true` 配置 + `RpcResult` 包装      | 异步是配置项而不是类型系统的一部分，消费端需要额外配置                |
 | Dubbo 3.x 早期 | `AsyncRpcResult` 返回 `CompletableFuture` | Provider 端全链路异步，但消费端仍需通过 `RpcContext.getFuture()` 获取 |
-| Dubbo 3.x 成熟 | 接口方法返回 `CompletableFuture` 即异步 | 与 jaws 同构：方法签名即调用模式 |
+| Dubbo 3.x 成熟 | 接口方法返回 `CompletableFuture` 即异步   | 与 jaws 同构：方法签名即调用模式                                      |
 
 jaws 直接跳到了最终形态：**消费端不需要任何配置或注解，接口方法的返回类型就是调用模式的声明**。这和 Dubbo 3.x 的最终方向一致，但 jaws 的实现路径更短——因为没有历史包袱。
 

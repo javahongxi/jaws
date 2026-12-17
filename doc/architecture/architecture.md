@@ -41,15 +41,15 @@ jaws-stream-api → jaws-core → jaws-wire → jaws-wire-proto
 
 `jaws-core` 的包目录本身就是分层图，从最底"收发字节"往上：
 
-| 层          | 包                                                       | 干什么                                           | 关键类 / 深入文档                                                                                                                                                                         |
-|-------------|----------------------------------------------------------|--------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| 传输        | `transport/{netty,http,http2,adaptive}`、`serialization` | 连接与字节收发、编解码；四种协议单端口自适应分诊 | `TransportResolver`、`ProtocolDetectionHandler`、`JawsCodec`；[wire-grpc-compat](../transport/wire-grpc-compat.md)、[netty-performance](../transport/netty-performance.md)、[codec-comparison](../transport/codec-comparison.md) |
-| 协议        | `protocol`（`jaws` / Injvm）                             | export/refer 端点装配，绑定传输层 Server/Client  | `JawsProtocol`、`JawsExporter`、`JawsReference`                                                                                                                                           |
-| 过滤链      | `filter`                                                 | 调用拦截链，refer/export 时逐层包装              | `ProtocolFilterWrapper`、`FilterChainBuilder`；[observability](../governance/observability.md)、[token-auth](../governance/token-auth.md)                                                                             |
-| 集群        | `cluster/{directory,router,loadbalance,support}`         | 选址、路由链、6 种 LB、3 种容错、预热            | `AdaptiveLoadBalance`(P2C)、`RouterChain`；[warm-up](../governance/warm-up.md)                                                                                                                          |
-| 服务发现    | `registry`                                               | Registry SPI                                     | `FailbackRegistry`；[registry-comparison](../registry/registry-comparison.md)、[harbor-vs-nacos](../registry/harbor-vs-nacos.md)                                                                                  |
-| 代理        | `proxy`                                                  | 把 `Cluster` 包成用户接口；泛化                  | `JdkProxyFactory`、`GenericInvocationHandler`；[generic-invocation](../governance/generic-invocation.md)                                                                                                |
-| 配置        | `config`                                                 | 声明式编排、优雅停机                             | `ServiceConfig`、`ReferenceConfig`；[graceful-shutdown](../governance/graceful-shutdown.md)                                                                                                             |
+| 层       | 包                                                       | 干什么                                           | 关键类 / 深入文档                                                                                                                                                                                                                |
+|----------|----------------------------------------------------------|--------------------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| 传输     | `transport/{netty,http,http2,adaptive}`、`serialization` | 连接与字节收发、编解码；四种协议单端口自适应分诊 | `TransportResolver`、`ProtocolDetectionHandler`、`JawsCodec`；[wire-grpc-compat](../transport/wire-grpc-compat.md)、[netty-performance](../transport/netty-performance.md)、[codec-comparison](../transport/codec-comparison.md) |
+| 协议     | `protocol`（`jaws` / Injvm）                             | export/refer 端点装配，绑定传输层 Server/Client  | `JawsProtocol`、`JawsExporter`、`JawsReference`                                                                                                                                                                                  |
+| 过滤链   | `filter`                                                 | 调用拦截链，refer/export 时逐层包装              | `ProtocolFilterWrapper`、`FilterChainBuilder`；[observability](../governance/observability.md)、[token-auth](../governance/token-auth.md)                                                                                        |
+| 集群     | `cluster/{directory,router,loadbalance,support}`         | 选址、路由链、6 种 LB、3 种容错、预热            | `AdaptiveLoadBalance`(P2C)、`RouterChain`；[warm-up](../governance/warm-up.md)                                                                                                                                                   |
+| 服务发现 | `registry`                                               | Registry SPI                                     | `FailbackRegistry`；[registry-comparison](../registry/registry-comparison.md)、[harbor-vs-nacos](../registry/harbor-vs-nacos.md)                                                                                                 |
+| 代理     | `proxy`                                                  | 把 `Cluster` 包成用户接口；泛化                  | `JdkProxyFactory`、`GenericInvocationHandler`；[generic-invocation](../governance/generic-invocation.md)                                                                                                                         |
+| 配置     | `config`                                                 | 声明式编排、优雅停机                             | `ServiceConfig`、`ReferenceConfig`；[graceful-shutdown](../governance/graceful-shutdown.md)                                                                                                                                      |
 
 贯穿各层的抽象在 `rpc` 包：`Protocol` / `Caller` / `Request` / `Response`——`Caller` 统一消费端与 provider 端的调用抽象（`Reference` / `Provider` 各为其一端实现，对标 Dubbo 的 `Invoker`）；上表的过滤链正是套在 `Caller` 上的装饰器（消费端在集群选址之后、真实发包之前，provider 端在 dispatch 之后、反射调业务之前）。全框架的异步是一根贯穿调用时序七段的 `CompletableFuture` 线（这七段是按一次调用的时序切片，与上表的七层静态分层非一一对应：传输层按请求/响应方向算两段，provider 侧业务执行独立成层），见 [async-full-chain](../thread/async-full-chain.md)。应用级服务发现由集群层提供兼容支持，集群层会自动识别是否开启了应用级服务发现。
 
@@ -72,15 +72,15 @@ Jaws 名字里的 "Jaws（咬合）" 有纵横两义：纵向是 core 仿 Dubbo 
 
 ## 6. 文档地图
 
-| 想深入                                            | 去这篇                                                                     |
-|---------------------------------------------------|----------------------------------------------------------------------------|
-| 全链路异步（调用时序七段）                        | [async-full-chain.md](../thread/async-full-chain.md)                                 |
-| gRPC 线格式与互通                                 | [wire-grpc-compat.md](../transport/wire-grpc-compat.md)                                 |
-| 编解码 / 协议头                                   | [codec-comparison.md](../transport/codec-comparison.md)                                 |
-| 内置注册中心 ↔ Nacos                              | [harbor-vs-nacos.md](../registry/harbor-vs-nacos.md)                                   |
-| 与 Dubbo 全维度对比                               | [dubbo-comparison.md](dubbo-comparison.md)                                 |
-| 注册中心实现（ZK / Nacos）                        | [registry-comparison.md](../registry/registry-comparison.md)                           |
-| 动态配置 / 优雅停机 / 预热 / 鉴权 / 可观测 / 泛化 | 对应同名文档                                                               |
+| 想深入                                            | 去这篇                                                                                                 |
+|---------------------------------------------------|--------------------------------------------------------------------------------------------------------|
+| 全链路异步（调用时序七段）                        | [async-full-chain.md](../thread/async-full-chain.md)                                                   |
+| gRPC 线格式与互通                                 | [wire-grpc-compat.md](../transport/wire-grpc-compat.md)                                                |
+| 编解码 / 协议头                                   | [codec-comparison.md](../transport/codec-comparison.md)                                                |
+| 内置注册中心 ↔ Nacos                              | [harbor-vs-nacos.md](../registry/harbor-vs-nacos.md)                                                   |
+| 与 Dubbo 全维度对比                               | [dubbo-comparison.md](dubbo-comparison.md)                                                             |
+| 注册中心实现（ZK / Nacos）                        | [registry-comparison.md](../registry/registry-comparison.md)                                           |
+| 动态配置 / 优雅停机 / 预热 / 鉴权 / 可观测 / 泛化 | 对应同名文档                                                                                           |
 | 传输层性能 / 压测                                 | [netty-performance.md](../transport/netty-performance.md)、[benchmark.md](../performance/benchmark.md) |
 
 > 源码：[github.com/javahongxi/jaws](https://github.com/javahongxi/jaws)（Apache-2.0，Java 17+）。

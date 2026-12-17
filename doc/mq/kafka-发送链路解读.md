@@ -60,17 +60,17 @@
 
 ## 5. 与 RocketMQ 发送链路的逐维对照
 
-| 维度 | Kafka | RocketMQ |
-|---|---|---|
-| 路由来源 | 客户端元数据缓存（`metadata.max.age.ms=5min`），自己算 leader | NameServer 拉 `topicRouteData`，默认 30 秒刷新 |
-| 选队列/分区 | 有 key 哈希，无 key 粘性；不感知 broker 延迟 | `MQFaultStrategy` 结合随机与延迟规避，可自定义 selector |
-| 重试落点 | **同分区**重试（刷新元数据找新 leader） | **换队列/换 broker** 重试（默认 2 次） |
-| 攒批 | 客户端按 partition 攒批（`batch.size` + `linger.ms`），批级压缩 | 默认逐条发送；`send(Collection)` 由调用方组批并按 4 MB 切分，5.x 自动攒批默认关闭 |
-| 线程模型 | 业务线程入队即返回，Sender 单线程发 I/O | 同步发送调用线程阻塞等 ack；异步发送回调用 remoting 线程 |
-| 幂等 | 内建，默认开启（PID + sequence） | 无内建，业务去重 |
-| ack 判据 | `acks` × ISR（`all` 等 HW） | 刷盘模式 × brokerRole（等 fsync / 等 slave 票） |
-| 连接 | 每 broker 一条连接，多路复用 + 在途上限 5 | 每 broker 一条连接，remoting 线程池处理回包 |
-| 失败语义 | 分区级错误码，按分区重试 | 整个 send 调用失败后换队列重试，可能重复 |
+| 维度        | Kafka                                                           | RocketMQ                                                                          |
+|-------------|-----------------------------------------------------------------|-----------------------------------------------------------------------------------|
+| 路由来源    | 客户端元数据缓存（`metadata.max.age.ms=5min`），自己算 leader   | NameServer 拉 `topicRouteData`，默认 30 秒刷新                                    |
+| 选队列/分区 | 有 key 哈希，无 key 粘性；不感知 broker 延迟                    | `MQFaultStrategy` 结合随机与延迟规避，可自定义 selector                           |
+| 重试落点    | **同分区**重试（刷新元数据找新 leader）                         | **换队列/换 broker** 重试（默认 2 次）                                            |
+| 攒批        | 客户端按 partition 攒批（`batch.size` + `linger.ms`），批级压缩 | 默认逐条发送；`send(Collection)` 由调用方组批并按 4 MB 切分，5.x 自动攒批默认关闭 |
+| 线程模型    | 业务线程入队即返回，Sender 单线程发 I/O                         | 同步发送调用线程阻塞等 ack；异步发送回调用 remoting 线程                          |
+| 幂等        | 内建，默认开启（PID + sequence）                                | 无内建，业务去重                                                                  |
+| ack 判据    | `acks` × ISR（`all` 等 HW）                                     | 刷盘模式 × brokerRole（等 fsync / 等 slave 票）                                   |
+| 连接        | 每 broker 一条连接，多路复用 + 在途上限 5                       | 每 broker 一条连接，remoting 线程池处理回包                                       |
+| 失败语义    | 分区级错误码，按分区重试                                        | 整个 send 调用失败后换队列重试，可能重复                                          |
 
 最值得记的三条差异：
 

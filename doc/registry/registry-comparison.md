@@ -4,12 +4,12 @@
 
 ## 一、底层存储模型
 
-| 维度 | Nacos | ZooKeeper |
-|------|-------|-----------|
-| **数据模型** | 扁平化服务模型（serviceName + group + instances） | 树形层级路径模型（类似文件系统） |
-| **路径结构** | `jaws/{path}` 作为 serviceName，group 来自 URL | `/jaws/{group}/{path}/server/{host:port}` 多层路径 |
-| **数据存储** | URL 参数全部存入 Instance 的 `metadata` Map | URL 完整字符串作为 ZK 节点的 data（byte[]） |
-| **节点类型** | 无区分，instance 只有 ephemeral 属性 | 区分 `AVAILABLE_SERVER` 和 `CLIENT` 两种节点类型 |
+| 维度         | Nacos                                             | ZooKeeper                                          |
+|--------------|---------------------------------------------------|----------------------------------------------------|
+| **数据模型** | 扁平化服务模型（serviceName + group + instances） | 树形层级路径模型（类似文件系统）                   |
+| **路径结构** | `jaws/{path}` 作为 serviceName，group 来自 URL    | `/jaws/{group}/{path}/server/{host:port}` 多层路径 |
+| **数据存储** | URL 参数全部存入 Instance 的 `metadata` Map       | URL 完整字符串作为 ZK 节点的 data（byte[]）        |
+| **节点类型** | 无区分，instance 只有 ephemeral 属性              | 区分 `AVAILABLE_SERVER` 和 `CLIENT` 两种节点类型   |
 
 **ZK 路径层级**（见 `ZkPathUtils`）：
 
@@ -87,12 +87,12 @@ if (connectionState == ConnectionState.RECONNECTED) {
 
 ## 五、服务发现（doDiscover）
 
-| 维度 | Nacos | ZooKeeper |
-|------|-------|-----------|
-| **API** | `namingService.getAllInstances(serviceName, group)` | `curator.getChildren().forPath(parentPath)` |
-| **数据解析** | 从 metadata 直接构建 URL | 逐个子节点 `getData` 读取 byte[] 再反序列化 URL |
-| **容错** | metadata 无 protocol 时用 refUrl 兜底 | 节点 data 解析失败时用节点名解析 host:port 兜底 |
-| **路径不存在** | Nacos SDK 内部处理 | 需先 `checkExists` 再 `getChildren` |
+| 维度           | Nacos                                               | ZooKeeper                                       |
+|----------------|-----------------------------------------------------|-------------------------------------------------|
+| **API**        | `namingService.getAllInstances(serviceName, group)` | `curator.getChildren().forPath(parentPath)`     |
+| **数据解析**   | 从 metadata 直接构建 URL                            | 逐个子节点 `getData` 读取 byte[] 再反序列化 URL |
+| **容错**       | metadata 无 protocol 时用 refUrl 兜底               | 节点 data 解析失败时用节点名解析 host:port 兜底 |
+| **路径不存在** | Nacos SDK 内部处理                                  | 需先 `checkExists` 再 `getChildren`             |
 
 ## 六、并发控制
 
@@ -104,34 +104,34 @@ if (connectionState == ConnectionState.RECONNECTED) {
 
 ## 七、动态配置对比
 
-| 维度 | NacosDynamicConfiguration | ZookeeperDynamicConfiguration |
-|------|---------------------------|-------------------------------|
-| **存储** | Nacos ConfigService；key→dataId，group 固定为 `JAWS_CONFIG` | ZK 节点，路径 `/jaws/dynamic-config/{key}` |
-| **读写** | `getConfig` / `publishConfig` | `getData` / `setData` / `create` / `delete` |
-| **监听** | Nacos `Listener` 回调 | `CuratorCache` 监听节点变化 |
+| 维度         | NacosDynamicConfiguration                                   | ZookeeperDynamicConfiguration                         |
+|--------------|-------------------------------------------------------------|-------------------------------------------------------|
+| **存储**     | Nacos ConfigService；key→dataId，group 固定为 `JAWS_CONFIG` | ZK 节点，路径 `/jaws/dynamic-config/{key}`            |
+| **读写**     | `getConfig` / `publishConfig`                               | `getData` / `setData` / `create` / `delete`           |
+| **监听**     | Nacos `Listener` 回调                                       | `CuratorCache` 监听节点变化                           |
 | **连接复用** | 独立创建 `ConfigService`（与注册用 NamingService 不同实例） | 独立创建 `CuratorFramework`（与注册用客户端不同实例） |
-| **删除配置** | `removeConfig` | `curator.delete()` |
+| **删除配置** | `removeConfig`                                              | `curator.delete()`                                    |
 
 ## 八、Factory 创建对比
 
-| 维度 | NacosRegistryFactory | ZookeeperRegistryFactory |
-|------|----------------------|--------------------------|
-| **客户端** | `NamingFactory.createNamingService(Properties)` | `CuratorFrameworkFactory.builder().build()` |
-| **重试策略** | Nacos SDK 内部管理 | `ExponentialBackoffRetry(1000, 3)` 显式配置 |
-| **认证** | username/password 放入 Properties | `digest` 模式 ACL 认证 |
-| **超时** | 不在 NamingService 属性里设（gRPC 的 serverCheck/keepAlive 超时走 `GrpcClientConfig` + 系统属性 `nacos.remote.client.grpc.*`） | `sessionTimeoutMs` + `connectionTimeoutMs` 分离 |
+| 维度         | NacosRegistryFactory                                                                                                           | ZookeeperRegistryFactory                        |
+|--------------|--------------------------------------------------------------------------------------------------------------------------------|-------------------------------------------------|
+| **客户端**   | `NamingFactory.createNamingService(Properties)`                                                                                | `CuratorFrameworkFactory.builder().build()`     |
+| **重试策略** | Nacos SDK 内部管理                                                                                                             | `ExponentialBackoffRetry(1000, 3)` 显式配置     |
+| **认证**     | username/password 放入 Properties                                                                                              | `digest` 模式 ACL 认证                          |
+| **超时**     | 不在 NamingService 属性里设（gRPC 的 serverCheck/keepAlive 超时走 `GrpcClientConfig` + 系统属性 `nacos.remote.client.grpc.*`） | `sessionTimeoutMs` + `connectionTimeoutMs` 分离 |
 
 ## 九、总结
 
-| 特性 | Nacos | ZooKeeper |
-|------|-------|-----------|
-| **数据模型** | 扁平，面向服务注册设计 | 通用协调服务 |
-| **实例活性** | v2：服务端以 gRPC 连接活性判临时实例（1.x 才是 HTTP 心跳） | 会话超时 + 临时节点自动消失 |
-| **变更通知** | 推送全量实例列表 | Watch 通知 + 客户端重新拉取 |
-| **重连恢复** | SDK 内部处理，应用层无感 | 应用层监听 `RECONNECTED` 手动恢复 |
-| **消费者感知** | 不记录消费者信息 | 创建 CLIENT 临时节点标记消费者 |
-| **配置中心** | 原生 ConfigService 支持 | 用节点 data 模拟，需自建路径规范 |
-| **代码复杂度** | 较低（`NacosRegistry` 约 235 行），API 更高级 | 较高（`ZookeeperRegistry` 约 368 行），需手动管理节点生命周期 |
+| 特性           | Nacos                                                      | ZooKeeper                                                     |
+|----------------|------------------------------------------------------------|---------------------------------------------------------------|
+| **数据模型**   | 扁平，面向服务注册设计                                     | 通用协调服务                                                  |
+| **实例活性**   | v2：服务端以 gRPC 连接活性判临时实例（1.x 才是 HTTP 心跳） | 会话超时 + 临时节点自动消失                                   |
+| **变更通知**   | 推送全量实例列表                                           | Watch 通知 + 客户端重新拉取                                   |
+| **重连恢复**   | SDK 内部处理，应用层无感                                   | 应用层监听 `RECONNECTED` 手动恢复                             |
+| **消费者感知** | 不记录消费者信息                                           | 创建 CLIENT 临时节点标记消费者                                |
+| **配置中心**   | 原生 ConfigService 支持                                    | 用节点 data 模拟，需自建路径规范                              |
+| **代码复杂度** | 较低（`NacosRegistry` 约 235 行），API 更高级              | 较高（`ZookeeperRegistry` 约 368 行），需手动管理节点生命周期 |
 
 简而言之：**Nacos 实现更简洁**，因为 Nacos SDK 封装了更多服务注册的高层语义；**ZooKeeper 实现更底层**，需要手动处理节点创建/删除、会话重连、消费者标记等细节，但控制粒度也更细。
 

@@ -17,17 +17,17 @@
 
 ## 二、服务注册与发现
 
-| 能力维度                     | Jaws                        | Dubbo                                    | 差距评估   |
-|------------------------------|-----------------------------|------------------------------------------|------------|
-| **ZooKeeper**                | 支持（Curator）             | 支持                                     | **持平**   |
-| **Nacos**                    | 支持                        | 支持                                     | **持平**   |
-| **Redis**                    | 不支持                      | 支持                                     | 中等差距   |
-| **Consul**                   | 不支持                      | 支持                                     | 中等差距   |
-| **Kubernetes**               | 不支持                      | 支持（Native K8s Service）               | 中等差距   |
-| **多注册中心**               | 支持同时注册/发现到多个中心 | 支持                                     | **持平**   |
-| **per-service 指定注册中心** | 不支持（全局统一）          | 支持（`@DubboService(registryIds=...)`） | **有差距** |
-| **服务分组/版本**            | group + version             | group + version                          | **持平**   |
-| **元数据服务**               | instance 模式内置 MetadataService（local 元数据拉取）；无 MetadataReport 抽象 | 独立的 MetadataReport 抽象               | 中等差距   |
+| 能力维度                     | Jaws                                                                                 | Dubbo                                    | 差距评估   |
+|------------------------------|--------------------------------------------------------------------------------------|------------------------------------------|------------|
+| **ZooKeeper**                | 支持（Curator）                                                                      | 支持                                     | **持平**   |
+| **Nacos**                    | 支持                                                                                 | 支持                                     | **持平**   |
+| **Redis**                    | 不支持                                                                               | 支持                                     | 中等差距   |
+| **Consul**                   | 不支持                                                                               | 支持                                     | 中等差距   |
+| **Kubernetes**               | 不支持                                                                               | 支持（Native K8s Service）               | 中等差距   |
+| **多注册中心**               | 支持同时注册/发现到多个中心                                                          | 支持                                     | **持平**   |
+| **per-service 指定注册中心** | 不支持（全局统一）                                                                   | 支持（`@DubboService(registryIds=...)`） | **有差距** |
+| **服务分组/版本**            | group + version                                                                      | group + version                          | **持平**   |
+| **元数据服务**               | instance 模式内置 MetadataService（local 元数据拉取）；无 MetadataReport 抽象        | 独立的 MetadataReport 抽象               | 中等差距   |
 | **应用级服务发现**           | 最小切片已支持（registerMode=instance，local 元数据模式；remote/双注册等边界见专文） | 支持应用级 + 接口级双模型                | 中等差距   |
 
 ### 多注册中心实现细节
@@ -44,11 +44,11 @@ Jaws 已具备多注册中心能力：
 
 Jaws 是接口级注册：每个接口向注册中心注册一条全量 URL（含全部方法参数），实例信息与元数据混在一起。Dubbo 3 的应用级发现把两者分开存储，以 Nacos 为例走的是两条完全不同的通道（源码核实于 Dubbo 3.3 `dubbo-metadata-report-nacos` / `dubbo-registry-api`）：
 
-| 数据 | Nacos 通道 | 存储形态 | 生命周期 |
-|---|---|---|---|
-| 实例信息（ip/port + revision 等少量 metadata） | naming 临时实例（Distro AP） | 内存 | 随连接/心跳，掉线即删 |
-| 应用元数据 MetadataInfo（接口列表、方法参数等重数据） | config 配置项（dataId=应用名，group=revision） | DB 持久化（config_info） | 显式删除才消失 |
-| 接口→应用名映射 | config 配置项（group=mapping，CAS 写入） | DB 持久化 | 同上 |
+| 数据                                                  | Nacos 通道                                     | 存储形态                 | 生命周期              |
+|-------------------------------------------------------|------------------------------------------------|--------------------------|-----------------------|
+| 实例信息（ip/port + revision 等少量 metadata）        | naming 临时实例（Distro AP）                   | 内存                     | 随连接/心跳，掉线即删 |
+| 应用元数据 MetadataInfo（接口列表、方法参数等重数据） | config 配置项（dataId=应用名，group=revision） | DB 持久化（config_info） | 显式删除才消失        |
+| 接口→应用名映射                                       | config 配置项（group=mapping，CAS 写入）       | DB 持久化                | 同上                  |
 
 源码要点：
 
@@ -121,15 +121,15 @@ Jaws 已实现标签路由能力：
 
 ## 五、协议与多协议支持
 
-| 能力维度           | Jaws                                                                   | Dubbo                                                        | 差距评估        |
-|--------------------|------------------------------------------------------------------------|--------------------------------------------------------------|-----------------|
-| **自有协议**       | jaws（二进制）                                                         | dubbo（二进制）                                              | **持平**        |
-| **传输层**         | Netty（默认）/ HTTP/2（可选，基于 Netty 自研，支持三种流式）           | Netty                                                        | **Jaws 更灵活** |
-| **应用层协议**     | jaws（二进制）/ wire（gRPC 线格式，protobuf 序列化，三种流式互通）     | dubbo（二进制）/ Triple（兼容 gRPC，IDL + 流式）             | **持平**        |
-| **REST/HTTP**      | 注解驱动 REST 路由（Spring Web + JAX-RS 双注解兼容）                   | 原生 rest 协议（JAX-RS）/ Triple REST（Spring MVC + JAX-RS） | **基本持平**    |
-| **Injvm**          | 支持                                                                   | 支持                                                         | **持平**        |
-| **多协议同时暴露** | 支持同一端口自适应 jaws / HTTP/2 / HTTP/1.1 / TLS（ALPN）四种协议（AdaptiveServer） | 支持同一端口多协议自动路由（Port Unification Server）        | **持平**        |
-| **MCP 桥接**       | 支持（内置 core，接口方法自动注册为工具，Stateless Streamable HTTP，详见 [MCP 支持](../governance/mcp.md)） | 支持（Dubbo MCP Server）                                     | **基本持平**  |
+| 能力维度           | Jaws                                                                                                        | Dubbo                                                        | 差距评估        |
+|--------------------|-------------------------------------------------------------------------------------------------------------|--------------------------------------------------------------|-----------------|
+| **自有协议**       | jaws（二进制）                                                                                              | dubbo（二进制）                                              | **持平**        |
+| **传输层**         | Netty（默认）/ HTTP/2（可选，基于 Netty 自研，支持三种流式）                                                | Netty                                                        | **Jaws 更灵活** |
+| **应用层协议**     | jaws（二进制）/ wire（gRPC 线格式，protobuf 序列化，三种流式互通）                                          | dubbo（二进制）/ Triple（兼容 gRPC，IDL + 流式）             | **持平**        |
+| **REST/HTTP**      | 注解驱动 REST 路由（Spring Web + JAX-RS 双注解兼容）                                                        | 原生 rest 协议（JAX-RS）/ Triple REST（Spring MVC + JAX-RS） | **基本持平**    |
+| **Injvm**          | 支持                                                                                                        | 支持                                                         | **持平**        |
+| **多协议同时暴露** | 支持同一端口自适应 jaws / HTTP/2 / HTTP/1.1 / TLS（ALPN）四种协议（AdaptiveServer）                         | 支持同一端口多协议自动路由（Port Unification Server）        | **持平**        |
+| **MCP 桥接**       | 支持（内置 core，接口方法自动注册为工具，Stateless Streamable HTTP，详见 [MCP 支持](../governance/mcp.md)） | 支持（Dubbo MCP Server）                                     | **基本持平**    |
 
 ### REST 协议架构差异
 

@@ -18,14 +18,14 @@
 
 Kafka（KRaft 时代）的 controller 组成 Raft quorum，**集群元数据本身是一条被共识复制的日志**：topic 创建、分区副本分配、leader 变更都是日志条目，多数派确认才生效。broker 向 controller 心跳并增量拉取元数据日志；客户端从**任意 broker** 获取元数据（broker 是 controller 日志的只读副本）。ZooKeeper 时代同理——元数据的权威在 ZK，controller 是唯一写入者。
 
-| 维度 | RocketMQ NameServer | Kafka controller（KRaft） |
-|---|---|---|
-| 一致性模型 | AP：各节点独立，无同步 | CP：Raft 复制日志，多数派 |
-| 数据来源 | broker 周期推送（30s） | controller 日志 + broker 心跳/拉取 |
-| 节点角色 | 全对等，无 leader | quorum 内有 active controller |
-| 故障判定 | 各节点独立按 120s 超时剔除 | controller 按 broker 心跳租约判定，变更走日志 |
+| 维度       | RocketMQ NameServer                 | Kafka controller（KRaft）                     |
+|------------|-------------------------------------|-----------------------------------------------|
+| 一致性模型 | AP：各节点独立，无同步              | CP：Raft 复制日志，多数派                     |
+| 数据来源   | broker 周期推送（30s）              | controller 日志 + broker 心跳/拉取            |
+| 节点角色   | 全对等，无 leader                   | quorum 内有 active controller                 |
+| 故障判定   | 各节点独立按 120s 超时剔除          | controller 按 broker 心跳租约判定，变更走日志 |
 | 不一致窗口 | 有（注册/剔除到达时差），客户端兜底 | 元数据变更线性一致；broker 侧缓存仍有传播延迟 |
-| 实现复杂度 | 极低（无状态登记处，几千行） | 高（共识 + 日志复制 + 快照） |
+| 实现复杂度 | 极低（无状态登记处，几千行）        | 高（共识 + 日志复制 + 快照）                  |
 
 NameServer 用"放弃强一致"换来了极低的运维与实现成本：它挂了不丢数据（broker 下一轮注册就重建），脑裂无所谓（路由本来就是各记各的）。Kafka 必须强一致，因为**leader 归属是排他性决策**——两个 controller 各认一个 leader 就是双写；而 NameServer 登记的只是"哪些 broker 声称能服务哪些 topic"，短暂多记/少记由客户端重试消化。
 
@@ -40,13 +40,13 @@ NameServer 用"放弃强一致"换来了极低的运维与实现成本：它挂�
 
 真正的分布差异在**物理存储组织**与**副本**：
 
-| 维度 | RocketMQ | Kafka |
-|---|---|---|
-| 逻辑分片 | MessageQueue，每 broker 独立建若干 | partition，建 topic 时统一分配到 broker |
-| 分片归属 | 单队列单 broker | 单分区 leader 单 broker，**副本跨 broker** |
-| 物理日志 | 全 broker 一条 CommitLog，所有 topic 混写 | 每分区独立 log 目录（segment 文件） |
+| 维度         | RocketMQ                                  | Kafka                                            |
+|--------------|-------------------------------------------|--------------------------------------------------|
+| 逻辑分片     | MessageQueue，每 broker 独立建若干        | partition，建 topic 时统一分配到 broker          |
+| 分片归属     | 单队列单 broker                           | 单分区 leader 单 broker，**副本跨 broker**       |
+| 物理日志     | 全 broker 一条 CommitLog，所有 topic 混写 | 每分区独立 log 目录（segment 文件）              |
 | topic 很多时 | 仍是一条日志顺序写（高 topic 数优势来源） | 分区日志多路并发写，topic/分区数大时退化为随机写 |
-| 分片数变更 | 各 broker 独立改队列数（影响顺序消息） | 分区只能增不能减，增分区破坏 key 路由 |
+| 分片数变更   | 各 broker 独立改队列数（影响顺序消息）    | 分区只能增不能减，增分区破坏 key 路由            |
 
 ## 3. 复制与故障切换：broker 级 vs 分区级
 
@@ -56,14 +56,14 @@ NameServer 用"放弃强一致"换来了极低的运维与实现成本：它挂�
 
 **Kafka：复制单位是分区。** 每个分区独立配置副本数与 ISR，`acks=all + min.insync.replicas` 定义持久性口径；broker 挂了，controller 把它上面的所有 leader 分区**自动**切到各自 ISR 里的存活副本——故障切换是分区粒度、自动、秒级的。代价是 `unclean.leader.election` 的两难：ISR 全灭时要么不可用（保一致），要么选落后副本（保可用、丢数据）。
 
-| 维度 | RocketMQ | Kafka |
-|---|---|---|
-| 复制粒度 | broker 组（整条 CommitLog） | 分区（每分区独立 ISR） |
-| 副本配置 | 部署形态决定（一主一从/一主多从/DLedger 组） | 每 topic 一个 replication.factor |
-| 自动选主 | 传统主从无；DLedger/controller 模式有 | 原生有，controller 主导 |
-| master/leader 挂掉的写入 | 重试其他 broker 组（该组队列暂不可写） | 分区 leader 切换后原地恢复 |
-| 持久性口径 | SYNC_FLUSH / SYNC_MASTER（刷盘与复制精读 §2~4） | acks + min.insync.replicas |
-| 读扩展 | slave 可读（消费端自动降级拉 slave） | follower 默认不供读（KIP-392 允许就近读） |
+| 维度                     | RocketMQ                                        | Kafka                                     |
+|--------------------------|-------------------------------------------------|-------------------------------------------|
+| 复制粒度                 | broker 组（整条 CommitLog）                     | 分区（每分区独立 ISR）                    |
+| 副本配置                 | 部署形态决定（一主一从/一主多从/DLedger 组）    | 每 topic 一个 replication.factor          |
+| 自动选主                 | 传统主从无；DLedger/controller 模式有           | 原生有，controller 主导                   |
+| master/leader 挂掉的写入 | 重试其他 broker 组（该组队列暂不可写）          | 分区 leader 切换后原地恢复                |
+| 持久性口径               | SYNC_FLUSH / SYNC_MASTER（刷盘与复制精读 §2~4） | acks + min.insync.replicas                |
+| 读扩展                   | slave 可读（消费端自动降级拉 slave）            | follower 默认不供读（KIP-392 允许就近读） |
 
 一个推论：RocketMQ 里"某 broker 组全挂"丢的是**该组队列的写入能力**，topic 整体仍可写（其他组的队列还在）；Kafka 里"某分区 ISR 全挂"丢的是**该分区的可用性**，topic 整体仍可写（其他分区还在）。两者都用"分片冗余"换整体可用，只是分片的复制组织方式不同。
 
@@ -71,11 +71,11 @@ NameServer 用"放弃强一致"换来了极低的运维与实现成本：它挂�
 
 易混点澄清："发消息要等 KRaft 多数派确认才返回"——**不对**。KRaft 的 Raft 组只复制低频元数据（§1.2），消息数据走完全独立的一条路：producer 从任意 broker 拿元数据定位分区 leader → 发往 leader → leader 顺序 append 本地 log（进 page cache，ack 不要求 fsync）→ follower 持续从 leader 拉取（fetch）→ 按 acks 口径回 ack。一条消息只进**一个分区**，复制发生在该分区的几个副本之间，不存在"消息写到多个分区"。
 
-| acks | leader 何时回 ack | 持久性 |
-|---|---|---|
-| 0 | 不等，发出去就算 | 可能丢 |
-| 1 | 本地 append 完成即回 | leader 挂且未复制出去就丢 |
-| all（-1，3.0 起默认） | **ISR 里所有副本**都追到这条消息的 offset（HW 推进过它）才回 | ISR 内不丢 |
+| acks                  | leader 何时回 ack                                            | 持久性                    |
+|-----------------------|--------------------------------------------------------------|---------------------------|
+| 0                     | 不等，发出去就算                                             | 可能丢                    |
+| 1                     | 本地 append 完成即回                                         | leader 挂且未复制出去就丢 |
+| all（-1，3.0 起默认） | **ISR 里所有副本**都追到这条消息的 offset（HW 推进过它）才回 | ISR 内不丢                |
 
 两处语义钉死：`acks=all` 等的是 **ISR 全员**确认，不是 Raft 式"过半"确认；`min.insync.replicas` 也不是投票门槛，而是**准入下限**——ISR 成员数掉到阈值以下时 leader 直接拒写（NotEnoughReplicas），宁可不可用也不降级持久性。
 
@@ -87,11 +87,11 @@ NameServer 用"放弃强一致"换来了极低的运维与实现成本：它挂�
 
 "leader"一词在 Kafka 里指三种完全不同的角色：
 
-| 角色 | 粒度 | 职责 | 数量 |
-|---|---|---|---|
-| 分区 leader（数据面） | 每分区一个 | 该分区唯一读写入口，follower 从它 fetch | 全集群成千上万，**散在所有 broker** |
-| active controller（控制面） | 集群一个 | 元数据权威（§1.2），KRaft quorum 的 Raft leader 担任 | 1 |
-| consumer group leader（客户端） | 每消费组一个 | rebalance 时执行分配算法（assignor），结果交 coordinator broker 下发 | 组内某个普通 consumer |
+| 角色                            | 粒度         | 职责                                                                 | 数量                                |
+|---------------------------------|--------------|----------------------------------------------------------------------|-------------------------------------|
+| 分区 leader（数据面）           | 每分区一个   | 该分区唯一读写入口，follower 从它 fetch                              | 全集群成千上万，**散在所有 broker** |
+| active controller（控制面）     | 集群一个     | 元数据权威（§1.2），KRaft quorum 的 Raft leader 担任                 | 1                                   |
+| consumer group leader（客户端） | 每消费组一个 | rebalance 时执行分配算法（assignor），结果交 coordinator broker 下发 | 组内某个普通 consumer               |
 
 平时说"Kafka 的 leader"默认指第一种。**数据面没有"leader server"**：broker 全对等，每台同时对一部分分区是 leader、对另一部分是 follower——leader 是"帽子"不是"身份"。controller 建 topic 时按副本列表排布（列表首个是 **preferred leader**），目标是各 broker 的 leader 数均衡；故障切换会打破均衡（挂掉 broker 的帽子全扣到存活副本上），所以有 preferred leader election（`auto.leader.rebalance.enable`）周期性把帽子还回去，`leader.imbalance.per.broker.percentage` 度量倾斜。
 
@@ -112,12 +112,12 @@ NameServer 用"放弃强一致"换来了极低的运维与实现成本：它挂�
 
 **RocketMQ**：分配单位是 MessageQueue，**broker 边界被抹平**——rebalance（RebalanceService，默认每 20s，实例上下线/broker 增减也触发）从路由把所有 broker 的队列展开成一个排序列表，与组内排序后的 consumerId 一起交给分配策略。以"2 broker × 各 16 队列 = 32 队列"为例，默认 `AllocateMessageQueueAveragely`（L37-45）做连续切片：`mod = 32 % N`，前 mod 个实例各分 ⌈32/N⌉ 个，其余各分 ⌊32/N⌋ 个：
 
-| 实例数 N | 每实例队列数 |
-|---|---|
-| 1 | 32（一个实例吃全部，完全合法） |
-| 16 | 2 |
-| 32 | 1（并行度拉满） |
-| >32 | 多余实例分不到队列，空转（集群模式） |
+| 实例数 N | 每实例队列数                         |
+|----------|--------------------------------------|
+| 1        | 32（一个实例吃全部，完全合法）       |
+| 16       | 2                                    |
+| 32       | 1（并行度拉满）                      |
+| >32      | 多余实例分不到队列，空转（集群模式） |
 
 实例数按吞吐需求定，不需要对齐"每 broker 16 个"；每个实例对自己分到的队列各起长轮询拉取，通常同时连着多台 broker。两个变体：顺序消费加 broker 端队列锁（同一队列同一时刻只被一个实例消费，上限不变）；广播模式每实例消费全部队列，不存在分配。位点存 broker 端。
 
@@ -132,15 +132,15 @@ NameServer 用"放弃强一致"换来了极低的运维与实现成本：它挂�
 
 ## 6. 收束
 
-| 问题 | RocketMQ | Kafka |
-|---|---|---|
-| 元数据节点间同步吗 | 不同步，broker 注册到所有节点 | 同步，Raft 复制日志 |
-| broker 失联谁摘除 | 各 NameServer 独立按 120s 超时摘路由 | controller 判定，leader 变更走日志 |
-| topic 跨 broker 吗 | 跨（每 broker 各建队列） | 跨（分区分配到多 broker） |
-| 什么不跨 broker | 单个 MessageQueue | 单个分区的 leader |
-| 复制单位 | broker 组整条 CommitLog | 分区 ISR |
-| 自动故障切换 | 传统主从无（DLedger/controller 有） | 原生分区级自动选主 |
-| 扩容搬数据吗 | 不搬，新队列接新写入 | 要显式 reassignment |
+| 问题               | RocketMQ                             | Kafka                              |
+|--------------------|--------------------------------------|------------------------------------|
+| 元数据节点间同步吗 | 不同步，broker 注册到所有节点        | 同步，Raft 复制日志                |
+| broker 失联谁摘除  | 各 NameServer 独立按 120s 超时摘路由 | controller 判定，leader 变更走日志 |
+| topic 跨 broker 吗 | 跨（每 broker 各建队列）             | 跨（分区分配到多 broker）          |
+| 什么不跨 broker    | 单个 MessageQueue                    | 单个分区的 leader                  |
+| 复制单位           | broker 组整条 CommitLog              | 分区 ISR                           |
+| 自动故障切换       | 传统主从无（DLedger/controller 有）  | 原生分区级自动选主                 |
+| 扩容搬数据吗       | 不搬，新队列接新写入                 | 要显式 reassignment                |
 
 **验收问题**（读完必须能答）：
 

@@ -28,10 +28,10 @@ worker 线程**，该线程同步读 body、跑 Servlet、写 response——业�
 
 NIO connector 启动后固定存在的线程只有两个（`NioEndpoint.bind`，NioEndpoint.java:300-304）：
 
-| 线程 | 数量 | 职责 |
-| --- | --- | --- |
-| Acceptor | 1 | `serverSock.accept()`，受 `maxConnections` 门闩约束，把新连接注册进 Poller |
-| Poller | 1（daemon，名字 `<connector>-Poller`） | `selector.select()` 循环，连接可读/可写时派发事件或唤醒阻塞中的 worker |
+| 线程     | 数量                                   | 职责                                                                       |
+|----------|----------------------------------------|----------------------------------------------------------------------------|
+| Acceptor | 1                                      | `serverSock.accept()`，受 `maxConnections` 门闩约束，把新连接注册进 Poller |
+| Poller   | 1（daemon，名字 `<connector>-Poller`） | `selector.select()` 循环，连接可读/可写时派发事件或唤醒阻塞中的 worker     |
 
 worker 池在 `AbstractEndpoint.createExecutor`（AbstractEndpoint.java:1215-1226）创建：
 `ThreadPoolExecutor(minSpareThreads=10, maxThreads=200, TaskQueue)`，线程名 `http-nio-<port>-exec-N`。
@@ -83,13 +83,13 @@ keep-alive 等待期间 `readTimeout` 被设成 `keepAliveTimeout`
 
 ### 2.5 默认参数与过载链条
 
-| 参数 | 默认值 | 含义 |
-| --- | --- | --- |
-| `maxThreads` | 200 | worker 上限 = 同时在途的阻塞请求上限 |
-| `minSpareThreads` | 10 | 常驻 worker |
-| `maxConnections` | 8192（AbstractEndpoint.java:584） | 连接数门闩，Acceptor 达到上限即停 accept |
-| `acceptCount` | 100（AbstractEndpoint.java:751） | OS backlog，门闩满后新连接在此排队，再满则拒绝 |
-| `maxQueueSize` | `Integer.MAX_VALUE`（AbstractEndpoint.java:913） | worker 池任务队列容量，默认无界 |
+| 参数              | 默认值                                           | 含义                                           |
+|-------------------|--------------------------------------------------|------------------------------------------------|
+| `maxThreads`      | 200                                              | worker 上限 = 同时在途的阻塞请求上限           |
+| `minSpareThreads` | 10                                               | 常驻 worker                                    |
+| `maxConnections`  | 8192（AbstractEndpoint.java:584）                | 连接数门闩，Acceptor 达到上限即停 accept       |
+| `acceptCount`     | 100（AbstractEndpoint.java:751）                 | OS backlog，门闩满后新连接在此排队，再满则拒绝 |
+| `maxQueueSize`    | `Integer.MAX_VALUE`（AbstractEndpoint.java:913） | worker 池任务队列容量，默认无界                |
 
 **并发超过 200 时是等待，不是拒绝**。worker 池用的 `TaskQueue` 的 offer 语义与 JDK 默认队列
 **相反**（TaskQueue.java:65-84）：线程数未达 max 时 offer 返回 false，逼 `ThreadPoolExecutor`
@@ -124,17 +124,17 @@ tomcat 自身也有 `useVirtualThreads` 开关（AbstractEndpoint.java:1217-1218
 
 ## 三、线程数量与内存画像
 
-| 场景 | 线程数 |
-| --- | --- |
-| 空闲连接 C | 2（Acceptor+Poller），不随 C 增长 |
-| 在途请求 R | 2 + min(R, 200) |
-| 上限 | 200 worker + 8192 连接 + 100 backlog |
+| 场景       | 线程数                               |
+|------------|--------------------------------------|
+| 空闲连接 C | 2（Acceptor+Poller），不随 C 增长    |
+| 在途请求 R | 2 + min(R, 200)                      |
+| 上限       | 200 worker + 8192 连接 + 100 backlog |
 
-| 项 | 成本 |
-| --- | --- |
-| 空闲连接 | NioChannel + 读写缓冲 + Poller 注册，**不占线程** |
+| 项       | 成本                                                                                                  |
+|----------|-------------------------------------------------------------------------------------------------------|
+| 空闲连接 | NioChannel + 读写缓冲 + Poller 注册，**不占线程**                                                     |
 | 在途请求 | processor 有缓存复用（`processorCache`，AbstractEndpoint.processSocket）；body 大小上限靠 Spring 配置 |
-| 线程栈 | 至多 200 × 1MB（平台线程）；虚拟线程模式下栈在堆上，成本画像另算 |
+| 线程栈   | 至多 200 × 1MB（平台线程）；虚拟线程模式下栈在堆上，成本画像另算                                      |
 
 对照 Go 侧：gin ≈ C + 在途数（连接即 goroutine，空闲也常驻）。tomcat 空闲连接不贵，
 **贵的是"每加一点并发就多一个 worker"**——并发承载是有界池，过载形态是排队而非膨胀。

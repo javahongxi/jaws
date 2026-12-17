@@ -46,12 +46,12 @@ L129→L131 的程序序里，赢家已"持锁"而 owner 尚是旧值/null——
 
 ### 1.2 四份 tryLock 系 CAS 的经济账（行号实测）
 
-| 位置 | 守卫 | 重入 | 为什么这样设计 |
-|---|---|---|---|
-| `tryLock()` L126-129 | `c == 0` 预判 | 有 | API 常拿锁被占当答案，volatile 读挡掉注定失败的原子指令（arm 上 CAS fail 不便宜：LL/SC 重试环+独占监视器） |
-| 非公平 `initialTryLock` L225 | **无守卫裸 CAS**，注释 *"first attempt is unguarded"* | 有 | 主场景无竞争，CAS 一发即中，预读纯属多一次 load；赌的是赢 |
-| 非公平 `tryAcquire` L242 | `getState() == 0` | **无**（注释 *"non-reentrant cases after initialTryLock prescreen"*） | 处在"锁大概率被他人持有"的唤醒重试语境，省 fail 路径；重入已被 prescreen 截流，模板只答"空枪能否上膛" |
-| 公平 `tryAcquire` L279-281 | `!hasQueuedPredecessors()` | 无 | 见下文谓词分工 |
+| 位置                         | 守卫                                                  | 重入                                                                  | 为什么这样设计                                                                                             |
+|------------------------------|-------------------------------------------------------|-----------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------|
+| `tryLock()` L126-129         | `c == 0` 预判                                         | 有                                                                    | API 常拿锁被占当答案，volatile 读挡掉注定失败的原子指令（arm 上 CAS fail 不便宜：LL/SC 重试环+独占监视器） |
+| 非公平 `initialTryLock` L225 | **无守卫裸 CAS**，注释 *"first attempt is unguarded"* | 有                                                                    | 主场景无竞争，CAS 一发即中，预读纯属多一次 load；赌的是赢                                                  |
+| 非公平 `tryAcquire` L242     | `getState() == 0`                                     | **无**（注释 *"non-reentrant cases after initialTryLock prescreen"*） | 处在"锁大概率被他人持有"的唤醒重试语境，省 fail 路径；重入已被 prescreen 截流，模板只答"空枪能否上膛"      |
+| 公平 `tryAcquire` L279-281   | `!hasQueuedPredecessors()`                            | 无                                                                    | 见下文谓词分工                                                                                             |
 
 公平锁 prescreen 与模板的谓词**宽窄不同是必须的**：prescreen 问"队列全空吗"（`!hasQueuedThreads()`，L263，tail 一眼）；模板问"头名是不是我"（L1318-1325：`head.next.waiter != current`）。因为同一个模板还要伺候**入队后被唤醒的自己**——排队者醒来重试时队列当然非空，若只认"全空"，队头永远叫不应自己，公平锁会死锁在自己的规则上。`!= current` 一词同时放行两种身份："没人排队的新人"与"排到队头的旧人"。
 

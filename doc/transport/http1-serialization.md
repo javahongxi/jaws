@@ -61,12 +61,12 @@ HttpResponses.write(ctx, response, keepAlive);   // writeAndFlush(FullHttpRespon
 
 把它变成 `HTTP/1.1 200 OK\r\n...\r\n\r\n{json}` 文本字节流的，是 pipeline 里的 `http_codec`（即 `HttpResponseEncoder`）。**这与 jaws"封帧在 write 之前手动做完"不同**——HTTP 把封帧延迟到了 writeAndFlush 的管线内部。
 
-| 维度 | jaws 二进制 | HTTP/1.1 |
-|---|---|---|
-| 对象 → 负载 | Hessian2 流式二进制，零拷贝进 ByteBuf | Fastjson2 → JSON 文本 |
-| 可读性 | 不可读 | 文本可读（curl / 浏览器直连） |
-| 封帧方式 | JawsCodec 手动写 16B 头 + 回填；交给 write 的已是字节 | 交 `FullHttpResponse` 对象，由 `HttpResponseEncoder` 在管线内编成字节 |
-| 头/体边界 | 定长二进制头里的 `bodyLength` 字段 | 文本 `Content-Length` / chunked + CRLF |
+| 维度        | jaws 二进制                                           | HTTP/1.1                                                              |
+|-------------|-------------------------------------------------------|-----------------------------------------------------------------------|
+| 对象 → 负载 | Hessian2 流式二进制，零拷贝进 ByteBuf                 | Fastjson2 → JSON 文本                                                 |
+| 可读性      | 不可读                                                | 文本可读（curl / 浏览器直连）                                         |
+| 封帧方式    | JawsCodec 手动写 16B 头 + 回填；交给 write 的已是字节 | 交 `FullHttpResponse` 对象，由 `HttpResponseEncoder` 在管线内编成字节 |
+| 头/体边界   | 定长二进制头里的 `bodyLength` 字段                    | 文本 `Content-Length` / chunked + CRLF                                |
 
 ## 三、用 JDK HttpClient 调 jaws `/invoke`：分层吻合，实现另有一套
 
@@ -87,12 +87,12 @@ HttpResponse<String> invokeResp = httpClient.send(
 
 逐段对照前面的三段式模型：
 
-| 阶段 | jaws Netty 侧 | JDK HttpClient 侧 | 是否一致 |
-|---|---|---|---|
-| 对象 → JSON 文本 | 业务代码 `toJSONString` | **调用方自己**拼 body（示例里手写成文本块） | 概念一致 |
-| JSON → HTTP 报文封帧 | Netty `HttpResponseEncoder` handler | JDK `sun.net.http` 内部拼请求行/头/CRLF/body | 概念一致，实现不同 |
-| 字节 → socket 缓冲 | Netty `unsafe → SocketChannel.write` | JDK `SocketChannel.write` | 落到内核本质相同 |
-| socket 缓冲 → 对端 | 内核 TCP 分段、拥塞控制 | 同左 | 完全相同 |
+| 阶段                 | jaws Netty 侧                        | JDK HttpClient 侧                            | 是否一致           |
+|----------------------|--------------------------------------|----------------------------------------------|--------------------|
+| 对象 → JSON 文本     | 业务代码 `toJSONString`              | **调用方自己**拼 body（示例里手写成文本块）  | 概念一致           |
+| JSON → HTTP 报文封帧 | Netty `HttpResponseEncoder` handler  | JDK `sun.net.http` 内部拼请求行/头/CRLF/body | 概念一致，实现不同 |
+| 字节 → socket 缓冲   | Netty `unsafe → SocketChannel.write` | JDK `SocketChannel.write`                    | 落到内核本质相同   |
+| socket 缓冲 → 对端   | 内核 TCP 分段、拥塞控制              | 同左                                         | 完全相同           |
 
 **要点与纠正**：
 
@@ -174,13 +174,13 @@ body 合入见 `encodeContentNonChunk`：能塞进同一块就 `buf.writeBytes(c
 
 ### 4.5 与 JawsCodec 的写原语对照
 
-| | JawsCodec（二进制） | HttpResponseEncoder（文本） |
-|---|---|---|
-| 载体 | 往 `ByteBuf` 写 | 同左 |
+|            | JawsCodec（二进制）                       | HttpResponseEncoder（文本）                                                 |
+|------------|-------------------------------------------|-----------------------------------------------------------------------------|
+| 载体       | 往 `ByteBuf` 写                           | 同左                                                                        |
 | 变长字符串 | `ObjectOutput.writeUTF`（长度前缀 + UTF） | `writeCharSequence(..., US_ASCII)` / `writeAscii`（定界符分隔，无长度前缀） |
-| 头/体定界 | header 里的 `bodyLength`（int） | `\r\n`、`: `、`Content-Length` 头（文本） |
-| 指针操控 | `writerIndex` 预留 + 回填 | `ensureWritable` + `setShortBE` + `writerIndex(offset)` |
-| body 合入 | 序列化直接写进同一 `out` | `writeBytes(content)` 或 composite 挂块 |
+| 头/体定界  | header 里的 `bodyLength`（int）           | `\r\n`、`: `、`Content-Length` 头（文本）                                   |
+| 指针操控   | `writerIndex` 预留 + 回填                 | `ensureWritable` + `setShortBE` + `writerIndex(offset)`                     |
+| body 合入  | 序列化直接写进同一 `out`                  | `writeBytes(content)` 或 composite 挂块                                     |
 
 > **为什么 HTTP 不用 writeUTF**：`writeUTF` 是 `DataOutput` / Hessian 那种"2 字节长度前缀 + 修正 UTF-8"的二进制串编码，靠长度前缀定位串边界。HTTP/1.1 是文本协议，字符串边界靠 `\r\n`、`: ` 等**定界符**划分，直接把 ASCII 字符铺进 ByteBuf 即可，长度前缀既无必要也不符合报文格式。
 

@@ -89,11 +89,11 @@
 
 ## 8. 三档写通道：一致性档位按部署形态选
 
-| 形态 | 写通道 | JRaft | 集群同步 |
-|---|---|---|---|
-| 单机 derby | `StandaloneDatabaseOperateImpl` 直写 | 不经 | 无 |
+| 形态           | 写通道                                                                                                                                                     | JRaft                 | 集群同步                                 |
+|----------------|------------------------------------------------------------------------------------------------------------------------------------------------------------|-----------------------|------------------------------------------|
+| 单机 derby     | `StandaloneDatabaseOperateImpl` 直写                                                                                                                       | 不经                  | 无                                       |
 | 集群内嵌 derby | `DistributedDatabaseOperateImpl`：`protocol.write/writeAsync` 多数派提交后应用到本地 derby（`:431/:475`），`DerbySnapshotOperation` 做 raft 快照（`:502`） | **config 数据面专属** | raft 复制 + 事件链**被 gate 关闭**（§2） |
-| 生产外置 DB | `ExternalConfigInfoPersistServiceImpl` 直写 | 不经 | 门铃 + 轮询 + 全量（§4） |
+| 生产外置 DB    | `ExternalConfigInfoPersistServiceImpl` 直写                                                                                                                | 不经                  | 门铃 + 轮询 + 全量（§4）                 |
 
 口径精确化：「JRaft 只用于开发测试」对 **config 数据面**成立，但 JRaft 在**元数据 CP 面**（`SERVICE_METADATA`、持久实例、鉴权/命名空间，生产也用）常驻。一句话：**配置写面的一致性档位是选出来的——内嵌选共识，生产选共享权威，单机什么都不选**。
 

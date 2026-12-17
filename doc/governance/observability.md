@@ -43,9 +43,9 @@ observability starter 已经带上 sentinel-core；只想治理不想上报指�
 
 ### 规则下发：两个配置 key
 
-| key | 作用域 |
-| --- | --- |
-| `jaws.sentinel.rules` | 全局，对任意资源生效 |
+| key                              | 作用域                                         |
+|----------------------------------|------------------------------------------------|
+| `jaws.sentinel.rules`            | 全局，对任意资源生效                           |
 | `jaws.sentinel.rules.<接口全名>` | 接口级，首次有调用打到该接口时开始监听并读一次 |
 
 所有已监听 scope 的规则在每次变更后**求并集整体重推**（sentinel-core 的 RuleManager 每次 load 都是
@@ -123,11 +123,11 @@ observability starter 已经带上 sentinel-core；只想治理不想上报指�
 被挡了多少、哪个资源正在断、规则到底下发没有——三个 meter 回答这三个问题，标签风格与
 `jaws.rpc.*` 一致（`service` 取接口简单名，`method` 取方法名）：
 
-| meter | 类型 | 标签 | 含义 |
-| --- | --- | --- | --- |
-| `jaws.rpc.governance.refused` | Counter | `service`、`method`、`rule` | 被规则拒绝的调用数，`rule` 取 `flow`/`degrade`/`system`/`authority`/`other` |
-| `jaws.rpc.governance.circuit-open` | Gauge | `service`、`method` | 该资源熔断中为 1，**半开探测期间同样算 1** |
-| `jaws.rpc.governance.rules` | Gauge | `rule` | 各类型当前加载的规则条数 |
+| meter                              | 类型    | 标签                        | 含义                                                                        |
+|------------------------------------|---------|-----------------------------|-----------------------------------------------------------------------------|
+| `jaws.rpc.governance.refused`      | Counter | `service`、`method`、`rule` | 被规则拒绝的调用数，`rule` 取 `flow`/`degrade`/`system`/`authority`/`other` |
+| `jaws.rpc.governance.circuit-open` | Gauge   | `service`、`method`         | 该资源熔断中为 1，**半开探测期间同样算 1**                                  |
+| `jaws.rpc.governance.rules`        | Gauge   | `rule`                      | 各类型当前加载的规则条数                                                    |
 
 `rules` 全为 0 与 `refused` 为 0 是两回事：前者说明规则从未下发，后者说明下发了但没命中，这是两类
 不同的事故。熔断状态取自 sentinel-core 自己的 `EventObserverRegistry` 回调而非轮询，规则被撤回时

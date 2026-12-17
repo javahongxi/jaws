@@ -24,17 +24,17 @@ GC 日志是定位 Full GC 原因的第一手证据，但**通常只能定位到
 [gc] GC(42) Pause Full (G1 Compaction Pause)     # G1 的 Full GC 自带这个名字
 ```
 
-| GC 日志关键字 | 常见含义 | 排查方向 | 机理回指 |
-|---|---|---|---|
-| `Allocation Failure` | 新生代分配失败，晋升时老年代放不下 | 看晋升速率、新生代/老年代比例、是否有大对象 | jvm-1.md 1.3 分配路径 |
-| `Ergonomics` | JVM 自适应策略触发（Parallel 系） | 可能是堆大小、分代比例、GC 参数不合理 | jvm-1.md 2.1 时间线 |
-| `Metadata GC Threshold` | 元空间达到 committed 上限 | 检查动态代理、CGLIB、反射、热部署、类加载泄漏 | jvm-1.md 1.1（Metaspace 取代 PermGen） |
-| `System.gc()` | 显式调用 | 查代码或第三方库是否主动调用；21 上 `-XX:+ExplicitGCInvokesConcurrent` 可降级为并发回收 | — |
-| `Promotion Failed` / `Tenure Failure` | 晋升失败：老年代没有**连续**空间容纳存活对象 | 老年代碎片、对象晋升过快 | jvm-1.md 2.1（标记-清除碎片） |
-| `Concurrent Mode Failure` | **CMS 专属**：并发回收追不上分配速度，退化串行 Full GC | CMS 下老年代预留空间不足（`-XX:CMSInitiatingOccupancyFraction`） | jvm-1.md 2.1（CMS 14 已移除，新日志无此档） |
-| `Pause Full (G1 Compaction Pause)` | G1 兜底 Full GC：evacuation 失败或巨型对象分配不出空间 | 巨型对象（>50% Region）、Region 碎片、分配压力 | jvm-1.md 1.3（Humongous） |
-| `G1 Humongous Allocation` | 巨型对象分配触发的回收（不一定是 Full） | 大数组/大 payload 直进老年代，检查业务侧大对象来源 | jvm-1.md 四（Netty 池化天然绕开） |
-| `Heap Dump Initiated GC` | `jmap -dump:live` / `jcmd GC.heap_dump` 触发 | 是排查动作本身触发的，不算故障 | 本文三 |
+| GC 日志关键字                         | 常见含义                                               | 排查方向                                                                                | 机理回指                                    |
+|---------------------------------------|--------------------------------------------------------|-----------------------------------------------------------------------------------------|---------------------------------------------|
+| `Allocation Failure`                  | 新生代分配失败，晋升时老年代放不下                     | 看晋升速率、新生代/老年代比例、是否有大对象                                             | jvm-1.md 1.3 分配路径                       |
+| `Ergonomics`                          | JVM 自适应策略触发（Parallel 系）                      | 可能是堆大小、分代比例、GC 参数不合理                                                   | jvm-1.md 2.1 时间线                         |
+| `Metadata GC Threshold`               | 元空间达到 committed 上限                              | 检查动态代理、CGLIB、反射、热部署、类加载泄漏                                           | jvm-1.md 1.1（Metaspace 取代 PermGen）      |
+| `System.gc()`                         | 显式调用                                               | 查代码或第三方库是否主动调用；21 上 `-XX:+ExplicitGCInvokesConcurrent` 可降级为并发回收 | —                                           |
+| `Promotion Failed` / `Tenure Failure` | 晋升失败：老年代没有**连续**空间容纳存活对象           | 老年代碎片、对象晋升过快                                                                | jvm-1.md 2.1（标记-清除碎片）               |
+| `Concurrent Mode Failure`             | **CMS 专属**：并发回收追不上分配速度，退化串行 Full GC | CMS 下老年代预留空间不足（`-XX:CMSInitiatingOccupancyFraction`）                        | jvm-1.md 2.1（CMS 14 已移除，新日志无此档） |
+| `Pause Full (G1 Compaction Pause)`    | G1 兜底 Full GC：evacuation 失败或巨型对象分配不出空间 | 巨型对象（>50% Region）、Region 碎片、分配压力                                          | jvm-1.md 1.3（Humongous）                   |
+| `G1 Humongous Allocation`             | 巨型对象分配触发的回收（不一定是 Full）                | 大数组/大 payload 直进老年代，检查业务侧大对象来源                                      | jvm-1.md 四（Netty 池化天然绕开）           |
+| `Heap Dump Initiated GC`              | `jmap -dump:live` / `jcmd GC.heap_dump` 触发           | 是排查动作本身触发的，不算故障                                                          | 本文三                                      |
 
 口径提醒：同一事件在不同收集器、不同大版本下**措辞不一样**（8 的 Parallel 打
 `Pause Full (Ergonomics)`，G1 在 8 与 17/21 的行格式也不同），跨版本对比日志前先对一下

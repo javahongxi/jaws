@@ -15,11 +15,11 @@ jaws 有两个彼此独立的维度，不要混为一谈：
 
 ## 二、帧结构：一次一元调用发了几帧
 
-| 传输 | 请求 | 响应（一元成功） | 收尾方式 |
-|---|---|---|---|
-| **裸 TCP** | 1 帧（自定义头 + body） | 1 帧 | 单帧即完整消息 |
-| **jaws over HTTP/2** | HEADERS + DATA(`endStream=true`) | HEADERS + DATA(`endStream=true`) | DATA 带 endStream，**无 trailers** |
-| **gRPC（wire）** | HEADERS + DATA(5 字节 prefix + 消息) | HEADERS + DATA + **HEADERS(trailers)** | 结尾独立 trailers 帧 |
+| 传输                 | 请求                                 | 响应（一元成功）                       | 收尾方式                           |
+|----------------------|--------------------------------------|----------------------------------------|------------------------------------|
+| **裸 TCP**           | 1 帧（自定义头 + body）              | 1 帧                                   | 单帧即完整消息                     |
+| **jaws over HTTP/2** | HEADERS + DATA(`endStream=true`)     | HEADERS + DATA(`endStream=true`)       | DATA 带 endStream，**无 trailers** |
+| **gRPC（wire）**     | HEADERS + DATA(5 字节 prefix + 消息) | HEADERS + DATA + **HEADERS(trailers)** | 结尾独立 trailers 帧               |
 
 一次一元往返的帧数：裸 TCP = 1+1；jaws-over-h2 = 2+2；gRPC = 2+3。
 
@@ -38,21 +38,21 @@ jaws-over-h2 的帧证据：客户端 `Http2Client` 发 `DefaultHttp2HeadersFram
 
 ### HEADERS 字段并排对照（jaws-over-h2 vs gRPC）
 
-| HEADERS 字段 | jaws-over-h2 | gRPC（wire） |
-|---|---|---|
-| `:method` | POST | POST |
-| `:scheme` | http / https | http / https |
-| `:authority` | host:port | host:port |
-| `:path` | **固定 `/jaws/rpc`**（路由在 payload，镜像头辅助） | **`/package.Service/Method`**（每方法变化，网关靠它路由） |
-| `content-type` | `application/jaws` | `application/grpc(+proto / grpc-web)` |
-| 序列化 | `x-jaws-serialization`（hessian2/fastjson2/…） | 隐含 protobuf；`grpc-encoding` 只管消息压缩 |
-| 接口 / 方法 / 参数签名 | `x-jaws-interface` / `x-jaws-method` / `x-jaws-param-desc`（**从 payload 镜像**，供网关可见） | 编码在 `:path` 里，无独立镜像头 |
-| 分组 / 版本 | `x-jaws-group` / `x-jaws-version`（可选） | 无对应（走自定义 metadata） |
-| 流式模式 | `x-jaws-streaming`（unary/server/bidi/client） | 由调用类型决定，无专门头 |
-| 超时 | 框架层处理（不在头里） | `grpc-timeout` |
-| 压缩协商 | — | `grpc-encoding` / `grpc-accept-encoding` |
-| trailers 预告 | **无**（用 endStream 收尾） | `te: trailers` |
-| 状态 | HTTP `:status`（200/400/500/503）+ 结果/异常在 body | HTTP `:status` + **`grpc-status`/`grpc-message` 在结尾 trailers 帧** |
+| HEADERS 字段           | jaws-over-h2                                                                                  | gRPC（wire）                                                         |
+|------------------------|-----------------------------------------------------------------------------------------------|----------------------------------------------------------------------|
+| `:method`              | POST                                                                                          | POST                                                                 |
+| `:scheme`              | http / https                                                                                  | http / https                                                         |
+| `:authority`           | host:port                                                                                     | host:port                                                            |
+| `:path`                | **固定 `/jaws/rpc`**（路由在 payload，镜像头辅助）                                            | **`/package.Service/Method`**（每方法变化，网关靠它路由）            |
+| `content-type`         | `application/jaws`                                                                            | `application/grpc(+proto / grpc-web)`                                |
+| 序列化                 | `x-jaws-serialization`（hessian2/fastjson2/…）                                                | 隐含 protobuf；`grpc-encoding` 只管消息压缩                          |
+| 接口 / 方法 / 参数签名 | `x-jaws-interface` / `x-jaws-method` / `x-jaws-param-desc`（**从 payload 镜像**，供网关可见） | 编码在 `:path` 里，无独立镜像头                                      |
+| 分组 / 版本            | `x-jaws-group` / `x-jaws-version`（可选）                                                     | 无对应（走自定义 metadata）                                          |
+| 流式模式               | `x-jaws-streaming`（unary/server/bidi/client）                                                | 由调用类型决定，无专门头                                             |
+| 超时                   | 框架层处理（不在头里）                                                                        | `grpc-timeout`                                                       |
+| 压缩协商               | —                                                                                             | `grpc-encoding` / `grpc-accept-encoding`                             |
+| trailers 预告          | **无**（用 endStream 收尾）                                                                   | `te: trailers`                                                       |
+| 状态                   | HTTP `:status`（200/400/500/503）+ 结果/异常在 body                                           | HTTP `:status` + **`grpc-status`/`grpc-message` 在结尾 trailers 帧** |
 
 **读法**：jaws-over-h2 的 HEADERS 其实**不薄**——一组 `x-jaws-*` 镜像头 + content-type/serialization/streaming。它相对 gRPC 真正省的是：`:path` 固定（不随方法变）、无 `te:trailers`、**无结尾 trailers 帧**、无 5 字节消息前缀。而 gRPC 把路由信息塞进 `:path`，jaws 改用**独立镜像头**表达，目的是让网关既能路由、又不必解析 payload。
 
@@ -149,13 +149,13 @@ TCP 用 32 位序列号给每个**字节**编号（不是给报文编号）。�
 
 设 MSS = 1448 字节（1500 − 20 IP − 20 TCP − 12 timestamp 选项），CUBIC，RTT = 100ms，服务端在一条 h2 连接上并发推 4 个 stream：
 
-| 字节范围 | 承载内容 | 状态 |
-|---|---|---|
-| 0–1447 | S1 响应第 1 段 | 已交付 |
-| 1448–2895 | S2 响应 | **网络中丢失** |
-| 2896–4343 | S3 响应 | 滞留内核 |
-| 4344–5791 | S4 响应 | 滞留内核 |
-| 5792–7239 | S1 响应续 | 滞留内核 |
+| 字节范围  | 承载内容       | 状态           |
+|-----------|----------------|----------------|
+| 0–1447    | S1 响应第 1 段 | 已交付         |
+| 1448–2895 | S2 响应        | **网络中丢失** |
+| 2896–4343 | S3 响应        | 滞留内核       |
+| 4344–5791 | S4 响应        | 滞留内核       |
+| 5792–7239 | S1 响应续      | 滞留内核       |
 
 S3、S4、S1 续帧在语法上完全独立、HPACK 索引可解、流控额度充足——应用层仍拿不到，因为它们排在一个缺失的字节区间之后。
 

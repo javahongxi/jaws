@@ -98,10 +98,10 @@ setIndex(key, k);
 
 **take() 里的三行"等"（L1163-1195）**——到期判断 `delay <= 0` 之外，未到期时线程全在这三行里：
 
-| 行 | 谁在等 | 等什么 |
-|---|---|---|
-| L1170 `available.await()` | 任何线程，堆空时 | 不定时，直到 `offer` 的 signal |
-| L1177 `available.await()` | follower（已有人是 leader） | 不定时，直到 leader 到点交棒 signal / 新队首 signal |
+| 行                                  | 谁在等                                 | 等什么                                                                    |
+|-------------------------------------|----------------------------------------|---------------------------------------------------------------------------|
+| L1170 `available.await()`           | 任何线程，堆空时                       | 不定时，直到 `offer` 的 signal                                            |
+| L1177 `available.await()`           | follower（已有人是 leader）            | 不定时，直到 leader 到点交棒 signal / 新队首 signal                       |
 | L1182 `available.awaitNanos(delay)` | **leader**（第一个到达等待分支的线程） | 定时 `delay` 纳秒——整个堆唯一的闹钟本体，时长就是 `getDelay` 返回的剩余量 |
 
 **leader 是什么**：不是选举协议，就是一个 `private Thread leader` 字段（L947）——leader-follower 模式（DNS 服务器文献起源）的"leader"指**代表全堆承担精确定时等待的那个人**：谁先走到 L1178 的 else 分支，谁把自己写进字段（L1180）去 `awaitNanos(delay)`；后来者看到 `leader != null` 就退化成 follower 睡不定时 `await()`，靠点名叫醒。收益：N 个 worker 等同一个到期时刻时，`parkNanos` 定时器只挂 1 次，而不是 N 次到点唤醒后 N-1 次空手而归——"堆里任何时刻最多一次精确定时"。

@@ -33,12 +33,12 @@ grpc-java 把连接级职责全部折叠进共享 event loop，把 RPC 级职责
 grpc-go 每连接常驻 reader / loopy writer / keepalive 三个 goroutine；grpc-java 把这三件事全部放进
 **共享的 Netty event loop**：
 
-| 职责 | grpc-java 的承载 |
-| --- | --- |
-| 读帧、解帧、流控、分发 | worker event loop（`NettyServerHandler` 跑在 channel 绑定的 event loop 上） |
-| 写帧、帧聚合 | 同一个 event loop（Netty pipeline 出站） |
-| keepalive / 空闲超时 | `KeepAliveManager`，定时任务直接调度在 `ctx.executor()`（event loop）上（NettyServerHandler.java:431），**不是独立线程** |
-| deadline 定时 | 全 JVM 共享的单线程 `grpc-timer-%d`（GrpcUtil.java:579-587，daemon） |
+| 职责                   | grpc-java 的承载                                                                                                         |
+|------------------------|--------------------------------------------------------------------------------------------------------------------------|
+| 读帧、解帧、流控、分发 | worker event loop（`NettyServerHandler` 跑在 channel 绑定的 event loop 上）                                              |
+| 写帧、帧聚合           | 同一个 event loop（Netty pipeline 出站）                                                                                 |
+| keepalive / 空闲超时   | `KeepAliveManager`，定时任务直接调度在 `ctx.executor()`（event loop）上（NettyServerHandler.java:431），**不是独立线程** |
+| deadline 定时          | 全 JVM 共享的单线程 `grpc-timer-%d`（GrpcUtil.java:579-587，daemon）                                                     |
 
 event loop 默认数量（netty/Utils.java:124-134、490-507）：boss 1 个，worker **= CPU 核数**——
 grpc 特意把 Netty 默认的 2×核数减半（注释写明线程成本含 FD 与 PooledByteBufAllocator chunk）。
@@ -50,11 +50,11 @@ grpc 特意把 Netty 默认的 2×核数减半（注释写明线程成本含 FD 
 的默认行为——这是 gRPC 长连接模型的设计意图：连接昂贵，靠多路复用摊销，能留则留。
 默认存在的是**探活而非回收**：
 
-| 机制 | 默认值 | 行为 |
-| --- | --- | --- |
-| 服务端 keepalive PING | 空闲 **2 小时**后发（GrpcUtil.java:237） | **20 秒**内无 ACK 判死关闭（:242）；对端活着就不动 |
-| 客户端 keepalive | 整体禁用（`KEEPALIVE_TIME_NANOS_DISABLED`，GrpcUtil.java:232） | 需显式 `keepAliveTime(...)` 开启 |
-| 对端 PING 保护 | `permitKeepAliveTime` 默认 **5 分钟**（GrpcUtil.java:247-248） | 无数据穿插且过频的 PING 累计 strike，达上限发 `GOAWAY ENHANCE_YOUR_CALM (too_many_pings)` 断连 |
+| 机制                  | 默认值                                                         | 行为                                                                                           |
+|-----------------------|----------------------------------------------------------------|------------------------------------------------------------------------------------------------|
+| 服务端 keepalive PING | 空闲 **2 小时**后发（GrpcUtil.java:237）                       | **20 秒**内无 ACK 判死关闭（:242）；对端活着就不动                                             |
+| 客户端 keepalive      | 整体禁用（`KEEPALIVE_TIME_NANOS_DISABLED`，GrpcUtil.java:232） | 需显式 `keepAliveTime(...)` 开启                                                               |
+| 对端 PING 保护        | `permitKeepAliveTime` 默认 **5 分钟**（GrpcUtil.java:247-248） | 无数据穿插且过频的 PING 累计 strike，达上限发 `GOAWAY ENHANCE_YOUR_CALM (too_many_pings)` 断连 |
 
 表中第一行与第三行是**同一 PING 机制的出/入两个方向**：前者是 KeepAliveManager
 "我探你活没活"（本端发出），后者是 KeepAliveEnforcer"我管你怎么探我"（本端收到，
@@ -192,11 +192,11 @@ event loop 解帧 → SerializingExecutor 入队 → 池线程醒来跑 handler 
 
 ### 6.3 过载形态与线程数量估算
 
-| 场景 | grpc-java | Jaws |
-| --- | --- | --- |
-| 空闲连接 C | 1 + 核数（event loop）+ 1（timer），不随 C 增长 | boss 1 + worker 默认 2×核数，不随 C 增长 |
-| 在途请求 R | event loop + timer + 池活跃线程 ≈ R（cached pool 无界） | event loop + 池活跃线程 ≤ maxWorkerThreads（有界） |
-| 过载形态 | 慢 handler 不"排队"而是**持续创建新线程** → 线程膨胀 → `OutOfMemoryError: unable to create native thread` 或调度恶化 | 池满即拒（`SERVICE_REJECT` / 503 / UNAVAILABLE），延迟不雪崩，客户端立刻 failover |
+| 场景       | grpc-java                                                                                                            | Jaws                                                                              |
+|------------|----------------------------------------------------------------------------------------------------------------------|-----------------------------------------------------------------------------------|
+| 空闲连接 C | 1 + 核数（event loop）+ 1（timer），不随 C 增长                                                                      | boss 1 + worker 默认 2×核数，不随 C 增长                                          |
+| 在途请求 R | event loop + timer + 池活跃线程 ≈ R（cached pool 无界）                                                              | event loop + 池活跃线程 ≤ maxWorkerThreads（有界）                                |
+| 过载形态   | 慢 handler 不"排队"而是**持续创建新线程** → 线程膨胀 → `OutOfMemoryError: unable to create native thread` 或调度恶化 | 池满即拒（`SERVICE_REJECT` / 503 / UNAVAILABLE），延迟不雪崩，客户端立刻 failover |
 
 grpc-java 默认 cached pool 无界，生产上应显式 `executor(...)` 换有界池，把过载形态拉回
 "排队 + 拒绝"——Jaws 默认就是这个形状（`EagerThreadPoolExecutor` 的"先扩线程再排队"语义
@@ -204,11 +204,11 @@ grpc-java 默认 cached pool 无界，生产上应显式 `executor(...)` 换有�
 
 ### 6.4 内存画像
 
-| 项 | grpc-java |
-| --- | --- |
+| 项       | grpc-java                                                           |
+|----------|---------------------------------------------------------------------|
 | 空闲连接 | 连接级 HPACK 表 + Http2Connection 状态 + 池化 ByteBuf，**不占线程** |
-| 在途请求 | 每 stream 状态 + 未消费消息积压在入站缓冲；默认接收消息上限 4MB |
-| 线程栈 | event loop 固定；cached pool 线程数不设防 |
+| 在途请求 | 每 stream 状态 + 未消费消息积压在入站缓冲；默认接收消息上限 4MB     |
+| 线程栈   | event loop 固定；cached pool 线程数不设防                           |
 
 ## 七、泄漏与故障形态
 

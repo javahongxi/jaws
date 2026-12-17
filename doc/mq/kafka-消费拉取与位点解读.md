@@ -15,14 +15,14 @@
 
 拉取相关的限额：
 
-| 配置 | 默认 | 作用 |
-|---|---|---|
-| `fetch.min.bytes` | 1 | broker 攒够多少字节才回包 |
-| `fetch.max.wait.ms` | 500 | 攒不够时最多等多久 |
-| `fetch.max.bytes` | 50 MiB | 单次 fetch 响应总上限 |
-| `max.partition.fetch.bytes` | 1 MiB | 单分区响应上限（首条超限的批仍会返回，`minOneMessage`） |
-| `max.poll.records` | 500 | 单次 poll 返回给应用的最大条数 |
-| `max.poll.interval.ms` | 5 分钟 | 两次 poll 的最大间隔，超时被踢出组（rebalance 篇 §1） |
+| 配置                        | 默认   | 作用                                                    |
+|-----------------------------|--------|---------------------------------------------------------|
+| `fetch.min.bytes`           | 1      | broker 攒够多少字节才回包                               |
+| `fetch.max.wait.ms`         | 500    | 攒不够时最多等多久                                      |
+| `fetch.max.bytes`           | 50 MiB | 单次 fetch 响应总上限                                   |
+| `max.partition.fetch.bytes` | 1 MiB  | 单分区响应上限（首条超限的批仍会返回，`minOneMessage`） |
+| `max.poll.records`          | 500    | 单次 poll 返回给应用的最大条数                          |
+| `max.poll.interval.ms`      | 5 分钟 | 两次 poll 的最大间隔，超时被踢出组（rebalance 篇 §1）   |
 
 这里的长轮询在 **broker 端**：请求挂在 `DelayedFetch`，不占客户端线程；客户端 `poll` 是同步阻塞在 `NetworkClient.poll` 上等响应。
 
@@ -37,12 +37,12 @@ Kafka 的位点分两层：
 
 默认行为：
 
-| 配置 | 默认 | 含义 |
-|---|---|---|
-| `enable.auto.commit` | true | 后台按周期自动提交 |
-| `auto.commit.interval.ms` | 5000 | 自动提交周期 |
-| `auto.offset.reset` | latest | 无位点或位点越界时的起点 |
-| `isolation.level` | read_uncommitted | 是否只读已提交事务 |
+| 配置                      | 默认             | 含义                     |
+|---------------------------|------------------|--------------------------|
+| `enable.auto.commit`      | true             | 后台按周期自动提交       |
+| `auto.commit.interval.ms` | 5000             | 自动提交周期             |
+| `auto.offset.reset`       | latest           | 无位点或位点越界时的起点 |
+| `isolation.level`         | read_uncommitted | 是否只读已提交事务       |
 
 提交是**分区级批量 offset**，不是消息级 ack：一批处理到一半失败，要么整批重放（不提交），要么自己 seek 到失败位置。启动或 rebalance 后，客户端用 `OffsetFetch` 从 coordinator 取回 committed offset，没有才按 `auto.offset.reset` 决定起点。
 
@@ -71,17 +71,17 @@ RocketMQ 的事务消息走另一条路：半消息 + 回查，只有 commit 的
 
 ## 5. 与 RocketMQ 消费链路的逐维对照
 
-| 维度 | Kafka | RocketMQ |
-|---|---|---|
-| 取数模型 | 客户端拉 + broker DelayedFetch 长轮询（`fetch.min.bytes`/`fetch.max.wait.ms`） | 客户端拉 + broker 挂起（`PullRequestHoldService`，上限 15s，5s 扫描兜底） |
-| 唤醒条件 | 数据量达标、HW 推进或超时 | reput 把 CQ 建好后的到达事件 |
-| 单批条数 | `max.poll.records=500`（响应上限另受字节数约束） | `pullBatchSize=32`，消费批默认 1 条 |
-| 位点权威 | 客户端 position，提交到 `__consumer_offsets` | broker 端 offsetTable，客户端 5s oneway 上报 + broker 落盘 |
-| 失败语义 | 无协议级 ack，seek 重放或应用自建重试/DLQ | 消息级 ack，失败进 `%RETRY%`，超限进 `%DLQ%` |
-| 单条失败影响 | 阻塞该分区后续消息 | 并发消费不阻塞其他消息 |
-| 位点丢失窗口 | 自动提交先于处理完成即丢 | 双 5s 节拍，崩溃最多回退约 10 秒已消费量 |
-| 读隔离 | `read_uncommitted` 默认，`read_committed` 读到 LSO | 无隔离级别概念，commit 后才可见 |
-| 并行单位 | 分区（组内一个分区一个消费者） | 队列（顺序消费加队列锁） |
+| 维度         | Kafka                                                                          | RocketMQ                                                                  |
+|--------------|--------------------------------------------------------------------------------|---------------------------------------------------------------------------|
+| 取数模型     | 客户端拉 + broker DelayedFetch 长轮询（`fetch.min.bytes`/`fetch.max.wait.ms`） | 客户端拉 + broker 挂起（`PullRequestHoldService`，上限 15s，5s 扫描兜底） |
+| 唤醒条件     | 数据量达标、HW 推进或超时                                                      | reput 把 CQ 建好后的到达事件                                              |
+| 单批条数     | `max.poll.records=500`（响应上限另受字节数约束）                               | `pullBatchSize=32`，消费批默认 1 条                                       |
+| 位点权威     | 客户端 position，提交到 `__consumer_offsets`                                   | broker 端 offsetTable，客户端 5s oneway 上报 + broker 落盘                |
+| 失败语义     | 无协议级 ack，seek 重放或应用自建重试/DLQ                                      | 消息级 ack，失败进 `%RETRY%`，超限进 `%DLQ%`                              |
+| 单条失败影响 | 阻塞该分区后续消息                                                             | 并发消费不阻塞其他消息                                                    |
+| 位点丢失窗口 | 自动提交先于处理完成即丢                                                       | 双 5s 节拍，崩溃最多回退约 10 秒已消费量                                  |
+| 读隔离       | `read_uncommitted` 默认，`read_committed` 读到 LSO                             | 无隔离级别概念，commit 后才可见                                           |
+| 并行单位     | 分区（组内一个分区一个消费者）                                                 | 队列（顺序消费加队列锁）                                                  |
 
 三条最值得记的差异：
 

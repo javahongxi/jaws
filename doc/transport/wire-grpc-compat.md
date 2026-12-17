@@ -104,12 +104,12 @@ wire 把 gRPC 的运维约定逐条补齐，这也是"能不能上生产对接"�
 反验）与 `SERVER=grpc`（纯 grpc-java netty 服务端参照）。同一负载（`hello(String)`）、
 20 线程、WARMUP=5s、DURATION=40s、分进程长驻、各轮 0 错误：
 
-| 客户端 → 服务端 | QPS | 说明 |
-|------|-----|------|
-| grpc-java → wire 服务端（互操作） | 103,851 / 105,544 / 105,506 | 均值 **104,967**，第三方客户端反验口径 |
-| wire 客户端 → wire 服务端（管线消费端） | 87,333 / 87,466 / 87,434 | 均值 87,411 |
-| wire 客户端 → wire 服务端（Direct API 消费端） | 90,323 / 91,810 / 90,915 | 均值 **91,016**，绕过 ReferenceConfig 代理层 |
-| grpc-java → grpc-java（正统 gRPC 参照） | 66,160 / 63,516 | 均值 64,838；换有界业务池持平 |
+| 客户端 → 服务端                                | QPS                         | 说明                                         |
+|------------------------------------------------|-----------------------------|----------------------------------------------|
+| grpc-java → wire 服务端（互操作）              | 103,851 / 105,544 / 105,506 | 均值 **104,967**，第三方客户端反验口径       |
+| wire 客户端 → wire 服务端（管线消费端）        | 87,333 / 87,466 / 87,434    | 均值 87,411                                  |
+| wire 客户端 → wire 服务端（Direct API 消费端） | 90,323 / 91,810 / 90,915    | 均值 **91,016**，绕过 ReferenceConfig 代理层 |
+| grpc-java → grpc-java（正统 gRPC 参照）        | 66,160 / 63,516             | 均值 64,838；换有界业务池持平                |
 
 两个方向都值得读。**互操作 10.5 万**说明 wire 服务端在第三方客户端全文压下仍高于
 正统 grpc-java 服务端（6.5 万）——grpc-java 服务端的开销大头在每 RPC 的回调穿越层
@@ -128,24 +128,24 @@ wire 有两副面孔。**管线模式**走 core 的配置与协议链（`Service
 
 **只在 Direct API 侧**
 
-| 能力 | 锚点 |
-| --- | --- |
-| `NameResolver` / `DnsNameResolver`（30s 重解析）/ `Passthrough` | `ManagedChannel.java:960-987`、`DnsNameResolver.java:57-104` |
-| 客户端 LB（`round_robin` / `pick_first`）与地址级 failover | `LoadBalancerRegistry.java:23`、`ManagedChannel.java:619-657` |
-| 每调用 `WireCallOptions`（deadline、compressor 覆盖） | `WireCallOptions.java:34-50` → `WireClient.java:810-845`；`WireReference.java:58-95` 一律走默认 |
-| 客户端拦截器、自定义压缩/解压注册表、`ClientStreamTracer` | 只有 `ManagedChannel.java:585-592` 装配；管线侧 `WireTransportFactory.java:48` 是裸 `new WireClient(url)` |
-| 连通性状态机（`getState` / `notifyWhenStateChanged`）与通道排水 | `ManagedChannel.java:266-431` |
-| 精确 `/{service}/{method}` 路由，头部阶段即回 NOT_FOUND | `WireHandlerRegistry.java:37-40`；管线 `resolvePath` 恒 true（`WireCallDispatcher.java:600-605`），靠方法名回退找 provider，服务名/group/version 不参与匹配 |
-| 服务端把取消暴露给业务（`isCancelled()`） | `WireCallDispatcher.java:547-550`（两模式的业务 handler 都收不到取消通知） |
+| 能力                                                            | 锚点                                                                                                                                                        |
+|-----------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `NameResolver` / `DnsNameResolver`（30s 重解析）/ `Passthrough` | `ManagedChannel.java:960-987`、`DnsNameResolver.java:57-104`                                                                                                |
+| 客户端 LB（`round_robin` / `pick_first`）与地址级 failover      | `LoadBalancerRegistry.java:23`、`ManagedChannel.java:619-657`                                                                                               |
+| 每调用 `WireCallOptions`（deadline、compressor 覆盖）           | `WireCallOptions.java:34-50` → `WireClient.java:810-845`；`WireReference.java:58-95` 一律走默认                                                             |
+| 客户端拦截器、自定义压缩/解压注册表、`ClientStreamTracer`       | 只有 `ManagedChannel.java:585-592` 装配；管线侧 `WireTransportFactory.java:48` 是裸 `new WireClient(url)`                                                   |
+| 连通性状态机（`getState` / `notifyWhenStateChanged`）与通道排水 | `ManagedChannel.java:266-431`                                                                                                                               |
+| 精确 `/{service}/{method}` 路由，头部阶段即回 NOT_FOUND         | `WireHandlerRegistry.java:37-40`；管线 `resolvePath` 恒 true（`WireCallDispatcher.java:600-605`），靠方法名回退找 provider，服务名/group/version 不参与匹配 |
+| 服务端把取消暴露给业务（`isCancelled()`）                       | `WireCallDispatcher.java:547-550`（两模式的业务 handler 都收不到取消通知）                                                                                  |
 
 **只在管线侧**
 
-| 能力 | 锚点 |
-| --- | --- |
-| 注册中心注册与目录刷新 | `ServiceConfig.java:243-256`、`ConsumerCoordinator.java:109-121` |
-| 集群容错（failover/failfast/failsafe）、Router 链、Filter 链、RpcContext attachment 自动注入 | `cluster/support/*`、`proxy/ReferenceInvoker.java:105-110,168-173` |
-| 6 种负载均衡策略（random / roundRobin / leastActive / leastLoad / adaptive / consistentHash） | `META-INF/services/org.hongxi.jaws.cluster.LoadBalance` |
-| 服务端 unary 的**主动超时**：阻塞型 handler 也会被计时打断 | `WireCallDispatcher.java:730` 的 `future.orTimeout`；Direct 侧只在解码前查一次 `isDeadlineExceeded()`（`:305-308`） |
+| 能力                                                                                          | 锚点                                                                                                                |
+|-----------------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------|
+| 注册中心注册与目录刷新                                                                        | `ServiceConfig.java:243-256`、`ConsumerCoordinator.java:109-121`                                                    |
+| 集群容错（failover/failfast/failsafe）、Router 链、Filter 链、RpcContext attachment 自动注入  | `cluster/support/*`、`proxy/ReferenceInvoker.java:105-110,168-173`                                                  |
+| 6 种负载均衡策略（random / roundRobin / leastActive / leastLoad / adaptive / consistentHash） | `META-INF/services/org.hongxi.jaws.cluster.LoadBalance`                                                             |
+| 服务端 unary 的**主动超时**：阻塞型 handler 也会被计时打断                                    | `WireCallDispatcher.java:730` 的 `future.orTimeout`；Direct 侧只在解码前查一次 `isDeadlineExceeded()`（`:305-308`） |
 
 **两边都有，但默认值或配置面不同**
 

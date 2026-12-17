@@ -14,12 +14,12 @@
 
 因为它们恰好占满了分布式基础设施的四条主干：
 
-| 内核 | 对标物 | jaws 里的实现 | 亲手写到的深度 |
-|------|--------|---------------|----------------|
-| RPC 框架 | Dubbo | `jaws-core` | 七层骨架 + SPI 扩展 + 集群容错，全链路异步 |
-| 线级协议 | gRPC | `jaws-wire` | HTTP/2 帧 → gRPC 线格式，**零 grpc-java 依赖** |
-| 注册中心 | Nacos | `jaws-harbor` | 手写 Nacos gRPC 协议，真 nacos-client 直连跑通 |
-| 消息存储 | RocketMQ | `jaws-store` | mmap CommitLog + ConsumeQueue + 组提交 + 长轮询 |
+| 内核     | 对标物   | jaws 里的实现 | 亲手写到的深度                                  |
+|----------|----------|---------------|-------------------------------------------------|
+| RPC 框架 | Dubbo    | `jaws-core`   | 七层骨架 + SPI 扩展 + 集群容错，全链路异步      |
+| 线级协议 | gRPC     | `jaws-wire`   | HTTP/2 帧 → gRPC 线格式，**零 grpc-java 依赖**  |
+| 注册中心 | Nacos    | `jaws-harbor` | 手写 Nacos gRPC 协议，真 nacos-client 直连跑通  |
+| 消息存储 | RocketMQ | `jaws-store`  | mmap CommitLog + ConsumeQueue + 组提交 + 长轮询 |
 
 判断"玩转"的标准我也定得很朴素：**不是会调用，而是能被对端验收。** wire 要能让 `grpcurl` 和 grpc-java 打穿；harbor 要能让官方 `nacos-client`（内部是 grpc-java 内核）注册、订阅、收推送、注销全程无感；store 要能扛住 RocketMQ 同款负载形状压出可归因的极限数字。
 

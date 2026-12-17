@@ -352,16 +352,16 @@ entry#0 @filePos=20,000,060: keyHash=480860217 (match=true)  phyOffset=0  timeDi
 
 ### 6.1 store 根目录文件地图
 
-| 路径 | 尺寸/命名规则 | 角色 |
-|---|---|---|
-| `commitlog/00000000000000000000` | **1,073,741,824 B = 1G**/文件；文件名 = 起始**物理**偏移（20 位补零） | 消息主体，全局顺序追加；`AllocateMappedFileService` **提前预建**下一个 1G 文件 |
-| `consumequeue/<topic>/<qid>/00000000000000000000` | **6,000,000 B = 300,000 × 20**/文件；文件名 = 起始**逻辑字节地址**（=首单元序号×20） | 消费索引；**懒建**（写满才造下一个，对比 commitlog 的预建） |
-| `index/20260929235534917` | **420,000,040 B = 40 + 5,000,000×4 + 20,000,000×20**；文件名 = 创建时刻 | key/uniqKey/tag → 物理偏移的磁盘级哈希索引，服务 `mqadmin queryMessage` 类按 key/时间查 |
-| `config/consumerOffset.json` | 全量 JSON 重写 | 集群消费位点权威账本（另有 RocksDB/V2 变体） |
-| `config/topics.json`、`subscriptionGroup.json` | 同机制周期落盘 | topic/订阅组元数据 |
-| `checkpoint` | 三类位点(phy/logic/ckpt) | 崩溃恢复锚 |
-| `abort` / `abort.bak` / `lock` | 存在性/文件锁 | 非优雅退出标记；单实例锁 |
-| `timerwheel/`、`rocksdbstore/` | — | 定时消息状态机；RocksDB 系存储组件地盆 |
+| 路径                                              | 尺寸/命名规则                                                                        | 角色                                                                                    |
+|---------------------------------------------------|--------------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------|
+| `commitlog/00000000000000000000`                  | **1,073,741,824 B = 1G**/文件；文件名 = 起始**物理**偏移（20 位补零）                | 消息主体，全局顺序追加；`AllocateMappedFileService` **提前预建**下一个 1G 文件          |
+| `consumequeue/<topic>/<qid>/00000000000000000000` | **6,000,000 B = 300,000 × 20**/文件；文件名 = 起始**逻辑字节地址**（=首单元序号×20） | 消费索引；**懒建**（写满才造下一个，对比 commitlog 的预建）                             |
+| `index/20260929235534917`                         | **420,000,040 B = 40 + 5,000,000×4 + 20,000,000×20**；文件名 = 创建时刻              | key/uniqKey/tag → 物理偏移的磁盘级哈希索引，服务 `mqadmin queryMessage` 类按 key/时间查 |
+| `config/consumerOffset.json`                      | 全量 JSON 重写                                                                       | 集群消费位点权威账本（另有 RocksDB/V2 变体）                                            |
+| `config/topics.json`、`subscriptionGroup.json`    | 同机制周期落盘                                                                       | topic/订阅组元数据                                                                      |
+| `checkpoint`                                      | 三类位点(phy/logic/ckpt)                                                             | 崩溃恢复锚                                                                              |
+| `abort` / `abort.bak` / `lock`                    | 存在性/文件锁                                                                        | 非优雅退出标记；单实例锁                                                                |
+| `timerwheel/`、`rocksdbstore/`                    | —                                                                                    | 定时消息状态机；RocksDB 系存储组件地盆                                                  |
 
 **CQ 文件"6M 是预占位"**：`map(READ_WRITE, 0, fileSize)` 一创建就撑满 6,000,000，未写区全 0——实证的 7 月标本文件 `du` 显示 APFS 真分配了 5.7M（Linux ext4 下通常是稀疏洞），但逻辑上**只有 1 个非零单元**。文件尺寸 ≠ 已写量，300,000 只是滚动天花板。CQ 内**不存 wrotePosition**，重启 load 扫尾部非零单元恢复。
 

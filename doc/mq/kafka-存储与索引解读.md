@@ -8,27 +8,27 @@
 
 Kafka 的存储单元是 partition，不是 broker 上的全局文件。每个 `<topic>-<partition>` 目录下是一串**按 baseOffset 命名的 segment**（`LogFileUtils`）：
 
-| 文件 | 作用 | 由谁维护 |
-|---|---|---|
-| `00000000000000000000.log` | 日志本体，文件名 = 该段第一条消息的 offset | `FileRecords` + `FileChannel` |
-| 同名 `.index` | 稀疏 offset 索引（8B/条） | `OffsetIndex`（mmap） |
-| 同名 `.timeindex` | 稀疏时间戳索引（12B/条） | `TimeIndex`（mmap） |
-| `<offset>.snapshot` | 幂等 producer 状态快照（按状态位点命名，不随段名） | `ProducerStateManager` |
-| `leader-epoch-checkpoint` | 每任 leader 的 epoch 与起始 offset | `LeaderEpochFileCache` |
-| `partition.metadata` | topicId 等身份信息 | `UnifiedLog` |
+| 文件                       | 作用                                               | 由谁维护                      |
+|----------------------------|----------------------------------------------------|-------------------------------|
+| `00000000000000000000.log` | 日志本体，文件名 = 该段第一条消息的 offset         | `FileRecords` + `FileChannel` |
+| 同名 `.index`              | 稀疏 offset 索引（8B/条）                          | `OffsetIndex`（mmap）         |
+| 同名 `.timeindex`          | 稀疏时间戳索引（12B/条）                           | `TimeIndex`（mmap）           |
+| `<offset>.snapshot`        | 幂等 producer 状态快照（按状态位点命名，不随段名） | `ProducerStateManager`        |
+| `leader-epoch-checkpoint`  | 每任 leader 的 epoch 与起始 offset                 | `LeaderEpochFileCache`        |
+| `partition.metadata`       | topicId 等身份信息                                 | `UnifiedLog`                  |
 
 关键默认值（`LogConfig` 与 `ServerLogConfigs`）：
 
-| 配置 | 默认 | 含义 |
-|---|---|---|
-| `segment.bytes` | 1 GiB | 单段大小上限 |
-| `segment.ms` | 7 天 | 按时间强制滚动 |
-| `index.interval.bytes` | 4096 | 每写满约 4 KiB 记一条索引 |
-| `segment.index.bytes` | 10 MiB | 单段索引文件上限（约 131 万条 8B 条目） |
-| `retention.ms` / `retention.bytes` | 7 天 / -1 | 按时间删段，不按容量删 |
-| `cleanup.policy` | delete | 默认不压缩 |
-| `delete.retention.ms` | 24 小时 | compaction 下墓碑的保留窗口 |
-| `min.cleanable.dirty.ratio` | 0.5 | 脏数据占比达到一半才清理 |
+| 配置                               | 默认      | 含义                                    |
+|------------------------------------|-----------|-----------------------------------------|
+| `segment.bytes`                    | 1 GiB     | 单段大小上限                            |
+| `segment.ms`                       | 7 天      | 按时间强制滚动                          |
+| `index.interval.bytes`             | 4096      | 每写满约 4 KiB 记一条索引               |
+| `segment.index.bytes`              | 10 MiB    | 单段索引文件上限（约 131 万条 8B 条目） |
+| `retention.ms` / `retention.bytes` | 7 天 / -1 | 按时间删段，不按容量删                  |
+| `cleanup.policy`                   | delete    | 默认不压缩                              |
+| `delete.retention.ms`              | 24 小时   | compaction 下墓碑的保留窗口             |
+| `min.cleanable.dirty.ratio`        | 0.5       | 脏数据占比达到一半才清理                |
 
 滚动的判据在 `LogSegment.shouldRoll(RollParams)`：段大小将超、`segment.ms` 到期、**offset 索引或时间索引写满**、offset 差值溢出，任一成立就滚到新段，新段 baseOffset 取当前 LEO。默认参数下 1 GiB 段只需约 26 万条索引（约 2 MiB），索引先满的情况通常不会发生——`index.interval.bytes` 调小后才需要关注。
 
@@ -47,14 +47,14 @@ Kafka 的 broker 追加入口是 `KafkaApis.handleProduceRequest` → `ReplicaMa
 
 逐维对照 RocketMQ 的写路径（发送篇 §4）：
 
-| 维度 | Kafka | RocketMQ |
-|---|---|---|
-| 锁粒度 | 每 partition 一把 | 全局 `putMessageLock` + 每队列 `topicQueueLock`（编码在全局锁外，成因篇 §1.3） |
-| 数据写入方式 | `FileChannel.write` 进 page cache | mmap 切片 memcpy 进 page cache（成因篇 §1.2） |
+| 维度         | Kafka                                                 | RocketMQ                                                                                    |
+|--------------|-------------------------------------------------------|---------------------------------------------------------------------------------------------|
+| 锁粒度       | 每 partition 一把                                     | 全局 `putMessageLock` + 每队列 `topicQueueLock`（编码在全局锁外，成因篇 §1.3）              |
+| 数据写入方式 | `FileChannel.write` 进 page cache                     | mmap 切片 memcpy 进 page cache（成因篇 §1.2）                                               |
 | 索引写入时机 | **同一次 append 内联**，写路径只写一份原文 + 稀疏索引 | 写完 CommitLog 后由 `ReputMessageService` **异步派发**，再写 CQ 与 IndexFile（发送篇 §4.3） |
-| 索引角色 | 可选加速结构，丢了可重建 | ConsumeQueue 是消费必经索引，没有它无法按队列消费 |
-| 写放大 | 日志 + 8B/4KiB 索引（约 0.2%） | 日志 + 20B/条 CQ（消息较小时占比可观）+ 有 key 时的 IndexFile |
-| 消费可见性 | 追加成功后立即可见（受 HW/隔离级别约束） | 要等 reput 把 CQ 建出来才可拉取 |
+| 索引角色     | 可选加速结构，丢了可重建                              | ConsumeQueue 是消费必经索引，没有它无法按队列消费                                           |
+| 写放大       | 日志 + 8B/4KiB 索引（约 0.2%）                        | 日志 + 20B/条 CQ（消息较小时占比可观）+ 有 key 时的 IndexFile                               |
+| 消费可见性   | 追加成功后立即可见（受 HW/隔离级别约束）              | 要等 reput 把 CQ 建出来才可拉取                                                             |
 
 一句话：**Kafka 把"建索引"算进写成本，换读路径只有一次寻址；RocketMQ 把"建索引"挪出写路径，换写吞吐对 topic 数不敏感，代价是读侧两段式寻址与派发延迟。**
 
@@ -90,13 +90,13 @@ RocketMQ 有三层"文件"：
 
 角色对照：
 
-| 维度 | Kafka OffsetIndex | RocketMQ ConsumeQueue | RocketMQ IndexFile |
-|---|---|---|---|
-| 数据结构 | 稀疏 (offset, position) 对 | 每条消息一个 20B 定长单元 | 哈希表 + 链式索引项 |
-| 查找复杂度 | 二分 + 最多扫 4 KiB | 数组下标 O(1) | 哈希 O(1) 后链式遍历 |
-| 是否消费必经 | 是（但可重建，缺失时退化扫日志） | **是**，没有 CQ 无法按队列消费 | 否，按 key 查询的旁路 |
-| 构建时机 | 写路径内联 | 写后异步派发 | 写后异步派发（有 key 才建） |
-| 是否复制 | 否，各副本各自建 | 否，从库自己从 CommitLog 重建 | 否，各 broker 自己建 |
+| 维度         | Kafka OffsetIndex                | RocketMQ ConsumeQueue          | RocketMQ IndexFile          |
+|--------------|----------------------------------|--------------------------------|-----------------------------|
+| 数据结构     | 稀疏 (offset, position) 对       | 每条消息一个 20B 定长单元      | 哈希表 + 链式索引项         |
+| 查找复杂度   | 二分 + 最多扫 4 KiB              | 数组下标 O(1)                  | 哈希 O(1) 后链式遍历        |
+| 是否消费必经 | 是（但可重建，缺失时退化扫日志） | **是**，没有 CQ 无法按队列消费 | 否，按 key 查询的旁路       |
+| 构建时机     | 写路径内联                       | 写后异步派发                   | 写后异步派发（有 key 才建） |
+| 是否复制     | 否，各副本各自建                 | 否，从库自己从 CommitLog 重建  | 否，各 broker 自己建        |
 
 根因是 offset 的语义不同：**Kafka 的 offset 是日志内逻辑序号，batch 头自带 baseOffset，物理位置可由稀疏索引加扫描推出；RocketMQ 的 queueOffset 与物理位置彻底解耦（混写），必须有一份完整的 queueOffset → physicalOffset 映射，于是 CQ 只能是定长的、每消息一条的强制索引。** Kafka 省下这份映射，换来多 topic 时每个 partition 独立文件；RocketMQ 付出这份映射，换来一条全局顺序写。
 
@@ -133,14 +133,14 @@ RocketMQ 的消费读路径是两跳：`queueOffset × 20` 读 CQ 拿到 `physic
 
 ### 4.3 读放大对照
 
-| 维度 | Kafka | RocketMQ |
-|---|---|---|
-| 每条消息寻址次数 | 1 次（索引提示 + 段内扫描） | 2 次（CQ 单元 + CommitLog 记录） |
-| 额外读放大 | 最坏多扫 `index.interval.bytes`（4 KiB） | 每条多读 20B CQ；CQ 页缓存命中时成本极低 |
-| 网络传输 | sendfile（page cache → socket） | mmap 切片直写（默认先 heap 拷贝） |
-| 读并行单位 | partition（一个 consumer 一个分区） | queue（一个队列一个拉取泵） |
-| broker 是否解码 | 不解码，直送原始 RecordBatch 字节 | 逐条解码成 `MessageExt` |
-| 能否一次取多条 | 能，物理连续，一次 `slice` | 不能，同队列相邻消息物理不相邻，只能逐条寻址 |
+| 维度             | Kafka                                    | RocketMQ                                     |
+|------------------|------------------------------------------|----------------------------------------------|
+| 每条消息寻址次数 | 1 次（索引提示 + 段内扫描）              | 2 次（CQ 单元 + CommitLog 记录）             |
+| 额外读放大       | 最坏多扫 `index.interval.bytes`（4 KiB） | 每条多读 20B CQ；CQ 页缓存命中时成本极低     |
+| 网络传输         | sendfile（page cache → socket）          | mmap 切片直写（默认先 heap 拷贝）            |
+| 读并行单位       | partition（一个 consumer 一个分区）      | queue（一个队列一个拉取泵）                  |
+| broker 是否解码  | 不解码，直送原始 RecordBatch 字节        | 逐条解码成 `MessageExt`                      |
+| 能否一次取多条   | 能，物理连续，一次 `slice`               | 不能，同队列相邻消息物理不相邻，只能逐条寻址 |
 
 ## 5. 保留与 compaction：删段 vs 键级压缩
 
@@ -153,17 +153,17 @@ RocketMQ 只有按时间与磁盘水位的删除阶梯（`fileReservedTime=72h`�
 
 ## 6. 对照总表
 
-| 维度 | Kafka | RocketMQ | 机制出处 |
-|---|---|---|---|
-| 物理日志 | 每 partition 独立 segment 序列 | 全 broker 一条 CommitLog，混写所有 topic | 本文 §1、成因篇 §1.1 |
-| 索引角色 | 稀疏加速结构（可重建） | ConsumeQueue 为消费必经的定长索引 | 本文 §3.4 |
-| 索引构建 | 写路径内联 | 写后 reput 异步派发 | 本文 §2、发送篇 §4.3 |
-| 消费寻址 | 索引二分 + 段内扫描，一次寻址 | CQ 数组寻址 + 回 CommitLog，两次寻址 | 本文 §3/§4 |
-| 传输零拷贝 | sendfile（transferFrom） | mmap 切片直写，默认堆拷贝 | 成因篇 §2.2 |
-| 多 topic 写行为 | 多分区多文件并发写，可能退化为随机写 | 始终一条顺序写 | 成因篇 §1.1 |
-| 清理 | 按时间/容量删段 + key compaction | 按时间/磁盘水位删文件，无 compaction | 刷盘篇 §6 |
-| 位点存储 | compacted topic `__consumer_offsets` | broker 内存 map + JSON 快照 | 消费篇 §3 |
-| broker 读侧解码 | 不解码，sendfile 直送原始 batch 字节 | 逐条解码成 `MessageExt` 后组装响应 | 本文 §4.2 |
+| 维度            | Kafka                                | RocketMQ                                 | 机制出处             |
+|-----------------|--------------------------------------|------------------------------------------|----------------------|
+| 物理日志        | 每 partition 独立 segment 序列       | 全 broker 一条 CommitLog，混写所有 topic | 本文 §1、成因篇 §1.1 |
+| 索引角色        | 稀疏加速结构（可重建）               | ConsumeQueue 为消费必经的定长索引        | 本文 §3.4            |
+| 索引构建        | 写路径内联                           | 写后 reput 异步派发                      | 本文 §2、发送篇 §4.3 |
+| 消费寻址        | 索引二分 + 段内扫描，一次寻址        | CQ 数组寻址 + 回 CommitLog，两次寻址     | 本文 §3/§4           |
+| 传输零拷贝      | sendfile（transferFrom）             | mmap 切片直写，默认堆拷贝                | 成因篇 §2.2          |
+| 多 topic 写行为 | 多分区多文件并发写，可能退化为随机写 | 始终一条顺序写                           | 成因篇 §1.1          |
+| 清理            | 按时间/容量删段 + key compaction     | 按时间/磁盘水位删文件，无 compaction     | 刷盘篇 §6            |
+| 位点存储        | compacted topic `__consumer_offsets` | broker 内存 map + JSON 快照              | 消费篇 §3            |
+| broker 读侧解码 | 不解码，sendfile 直送原始 batch 字节 | 逐条解码成 `MessageExt` 后组装响应       | 本文 §4.2            |
 
 ## 7. 验收问题（读完必须能答）
 

@@ -100,13 +100,13 @@ JDK 8 敢用 `synchronized` 的原因：锁的是单条桶的头节点，冲突�
 
 ### Jaws 对应
 
-| 代码 | 机制 |
-|---|---|
-| `AbstractClient.callbackMap` / `timeoutMap`（全链路异步的 requestId→Future 关联中枢） | 收响应的 IO 线程、超时任务的定时器线程、`close()` 清理线程三方竞争同一个 key，`removeCallback` 里的 `remove(requestId)` **返回旧值的原子性**就是"胜者独占完成权"的仲裁（NettyClient 源码注释原话：atomically claim）。get 后再 remove 的复合写法会让响应和超时双方都以为自己是胜者、双重完成 future |
-| `AbstractClient.registerCallback` 的 `callbackMap.size() >= MAX_INFLIGHT_REQUESTS` 拒绝 | size() 是 baseCount + CounterCell[] 条带求和（LongAdder 同款）的弱一致快照——当防 OOM 背压的软阈值没问题，当精确计数用就会错 |
-| `AbstractRequestHandler.providers`（服务端请求路径正中的服务分发表） | 每次 RPC 分发都无锁读一次，写入只发生在生命周期线程——写一次读多次，CHM 四种使用形态里最极端的只读形态，代码注释直接写明 "requests read providers lock-free on every RPC" |
-| `ExtensionLoader.singletonInstances.computeIfAbsent`（SPI 单例缓存） | 当前 mappingFunction 只做反射 `newInstance`，不碰同一个 map，所以安全；跨 type 取扩展走的是不同 loader 的不同 map。风险点：一旦把逻辑写成"在同 type 的 mappingFunction 里再取同 type 扩展"，JDK 9+ 会以 `IllegalStateException("Recursive update")` 检出（检测不到的情形仍可能死锁）——读 transfer 源码理解 bin 锁语义后自明 |
-| `FailbackRegistry.failedSubscribed.computeIfAbsent(url, k -> newKeySet()).add(listener)` | 只有"建内层 Set"是原子的，`.add` 发生在锁外；正确性靠 add 自身原子 + 重试线程弱一致迭代收敛。注意 computeIfAbsent 保护的是缺失值创建，不是整段读-改-写 |
+| 代码                                                                                     | 机制                                                                                                                                                                                                                                                                                                                        |
+|------------------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `AbstractClient.callbackMap` / `timeoutMap`（全链路异步的 requestId→Future 关联中枢）    | 收响应的 IO 线程、超时任务的定时器线程、`close()` 清理线程三方竞争同一个 key，`removeCallback` 里的 `remove(requestId)` **返回旧值的原子性**就是"胜者独占完成权"的仲裁（NettyClient 源码注释原话：atomically claim）。get 后再 remove 的复合写法会让响应和超时双方都以为自己是胜者、双重完成 future                         |
+| `AbstractClient.registerCallback` 的 `callbackMap.size() >= MAX_INFLIGHT_REQUESTS` 拒绝  | size() 是 baseCount + CounterCell[] 条带求和（LongAdder 同款）的弱一致快照——当防 OOM 背压的软阈值没问题，当精确计数用就会错                                                                                                                                                                                                 |
+| `AbstractRequestHandler.providers`（服务端请求路径正中的服务分发表）                     | 每次 RPC 分发都无锁读一次，写入只发生在生命周期线程——写一次读多次，CHM 四种使用形态里最极端的只读形态，代码注释直接写明 "requests read providers lock-free on every RPC"                                                                                                                                                    |
+| `ExtensionLoader.singletonInstances.computeIfAbsent`（SPI 单例缓存）                     | 当前 mappingFunction 只做反射 `newInstance`，不碰同一个 map，所以安全；跨 type 取扩展走的是不同 loader 的不同 map。风险点：一旦把逻辑写成"在同 type 的 mappingFunction 里再取同 type 扩展"，JDK 9+ 会以 `IllegalStateException("Recursive update")` 检出（检测不到的情形仍可能死锁）——读 transfer 源码理解 bin 锁语义后自明 |
+| `FailbackRegistry.failedSubscribed.computeIfAbsent(url, k -> newKeySet()).add(listener)` | 只有"建内层 Set"是原子的，`.add` 发生在锁外；正确性靠 add 自身原子 + 重试线程弱一致迭代收敛。注意 computeIfAbsent 保护的是缺失值创建，不是整段读-改-写                                                                                                                                                                      |
 
 ### 验收问题
 

@@ -8,21 +8,21 @@
 
 多服务共享一个业务线程池时，任接口的慢调用或突发都会占满整池、饿死其他接口——这是租户/QoS 隔离层面的诉求，与吞吐无关。jaws 当前不具备接口级隔离的能力，根因不是"建不了多个池"，而是**选池时机早于身份解析**：
 
-| 事实 | 代码位置 | 后果 |
-|---|---|---|
+| 事实                                | 代码位置                                                                                                                           | 后果                               |
+|-------------------------------------|------------------------------------------------------------------------------------------------------------------------------------|------------------------------------|
 | 请求在 `channelRead` 就被投进共享池 | [NettyChannelHandler.channelRead L95-L105](../../jaws-core/src/main/java/org/hongxi/jaws/transport/netty/NettyChannelHandler.java) | 投池时还不知道这条请求属于哪个接口 |
-| 接口名要在全 decode 后才拿到 | [JawsCodec.decodeRequest L320-L336](../../jaws-core/src/main/java/org/hongxi/jaws/transport/netty/JawsCodec.java) | 身份出现在业务线程上，晚于选池点 |
-| 16 字节固定头无 service 标识 | [JawsCodec.writeHeader L302-L318](../../jaws-core/src/main/java/org/hongxi/jaws/transport/netty/JawsCodec.java) | 事件循环上读头也拿不到接口 |
+| 接口名要在全 decode 后才拿到        | [JawsCodec.decodeRequest L320-L336](../../jaws-core/src/main/java/org/hongxi/jaws/transport/netty/JawsCodec.java)                  | 身份出现在业务线程上，晚于选池点   |
+| 16 字节固定头无 service 标识        | [JawsCodec.writeHeader L302-L318](../../jaws-core/src/main/java/org/hongxi/jaws/transport/netty/JawsCodec.java)                    | 事件循环上读头也拿不到接口         |
 
 `encodeRequest` 把 `interfaceName` 写成 **body 的第一个字段**（[JawsCodec L213-L216](../../jaws-core/src/main/java/org/hongxi/jaws/transport/netty/JawsCodec.java)）——身份已在 payload 里，只是当前在业务线程才解出来。这是本设计能落地的关键前提。
 
 ## 2. 三条路线与选型
 
-| 方案 | 选池时机 | 事件循环代价 | jaws 协议改动 | 跳数 |
-|---|---|---|---|---|
-| A. 扩固定头加 `serviceId` | decode 前读头即知 | 0 | **改帧格式，需 VERSION 演进、编解码两端对齐** | 单跳 |
-| B. 全 decode 后再选（照抄 Dubbo） | decode 后 | 反序列化搬上 event loop，**违背 jaws "事件循环只做帧解码 + 投池" 的纪律** | 不改帧格式 | 单跳但 I/O 变重 |
-| C. **只窥探身份 + ExecutorManager 选池** | 读头 + body 首字段 | 仅一次定长 `readUTF` 窥探 | **不改帧格式、无需版本演进** | 单跳 |
+| 方案                                     | 选池时机           | 事件循环代价                                                              | jaws 协议改动                                 | 跳数            |
+|------------------------------------------|--------------------|---------------------------------------------------------------------------|-----------------------------------------------|-----------------|
+| A. 扩固定头加 `serviceId`                | decode 前读头即知  | 0                                                                         | **改帧格式，需 VERSION 演进、编解码两端对齐** | 单跳            |
+| B. 全 decode 后再选（照抄 Dubbo）        | decode 后          | 反序列化搬上 event loop，**违背 jaws "事件循环只做帧解码 + 投池" 的纪律** | 不改帧格式                                    | 单跳但 I/O 变重 |
+| C. **只窥探身份 + ExecutorManager 选池** | 读头 + body 首字段 | 仅一次定长 `readUTF` 窥探                                                 | **不改帧格式、无需版本演进**                  | 单跳            |
 
 Dubbo 3.3 的服务级隔离恰好印证这个卡点，并给出与本文不同的一条解法。它 body 反序列化的落点由 `decode.in.io.thread` 参数控制（`DEFAULT_DECODE_IN_IO_THREAD=false`）：
 
@@ -61,12 +61,12 @@ export 阶段:  JawsExporter → server.executorManager().register(interfaceName
 
 分池后必须一并处理，否则引入回归：
 
-| 关注点 | 现状 | 分池后要求 |
-|---|---|---|
-| **拒绝语义** | 池满回 `40002 SERVICE_REJECT`（[L106-L116](../../jaws-core/src/main/java/org/hongxi/jaws/transport/netty/NettyChannelHandler.java)） | 每池各自 reject，错误文案带上是哪个 `interfaceName` 池满，否则失去定位 |
-| **优雅停机** | 四阶段 unregister → stopAccept → drainInflight → destroy；`inflightRequests` / `accepting` 见 [AbstractNettyServer L39-L50](../../jaws-core/src/main/java/org/hongxi/jaws/transport/AbstractNettyServer.java) | drain 与 shutdown 要覆盖所有接口池；`inflightRequests` 建议保持全局一份汇总，不拆成每池一个（易漏边界） |
-| **ByteBuf 引用计数** | `retain/release` 见 [L97-L123](../../jaws-core/src/main/java/org/hongxi/jaws/transport/netty/NettyChannelHandler.java) | 逻辑不变，仅执行线程换池，配对照旧 |
-| **RpcContext** | 业务线程上 `init/destroy` 配对（[processRequest L151-L189](../../jaws-core/src/main/java/org/hongxi/jaws/transport/netty/NettyChannelHandler.java)） | 仍是同一执行线程内配对，池切换不影响 ThreadLocal 生命周期 |
+| 关注点               | 现状                                                                                                                                                                                                          | 分池后要求                                                                                              |
+|----------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------|
+| **拒绝语义**         | 池满回 `40002 SERVICE_REJECT`（[L106-L116](../../jaws-core/src/main/java/org/hongxi/jaws/transport/netty/NettyChannelHandler.java)）                                                                          | 每池各自 reject，错误文案带上是哪个 `interfaceName` 池满，否则失去定位                                  |
+| **优雅停机**         | 四阶段 unregister → stopAccept → drainInflight → destroy；`inflightRequests` / `accepting` 见 [AbstractNettyServer L39-L50](../../jaws-core/src/main/java/org/hongxi/jaws/transport/AbstractNettyServer.java) | drain 与 shutdown 要覆盖所有接口池；`inflightRequests` 建议保持全局一份汇总，不拆成每池一个（易漏边界） |
+| **ByteBuf 引用计数** | `retain/release` 见 [L97-L123](../../jaws-core/src/main/java/org/hongxi/jaws/transport/netty/NettyChannelHandler.java)                                                                                        | 逻辑不变，仅执行线程换池，配对照旧                                                                      |
+| **RpcContext**       | 业务线程上 `init/destroy` 配对（[processRequest L151-L189](../../jaws-core/src/main/java/org/hongxi/jaws/transport/netty/NettyChannelHandler.java)）                                                          | 仍是同一执行线程内配对，池切换不影响 ThreadLocal 生命周期                                               |
 
 ## 5. 可选热更层
 

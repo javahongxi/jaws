@@ -11,19 +11,19 @@
 
 ## 0. 一页速览
 
-| 维度 | 8 / 11 基线 | 17 / 21 现状 | 变化发生的版本 |
-|---|---|---|---|
-| 方法区 | Metaspace（已脱离 PermGen） | Metaspace + **弹性分配**（可归还） | 8（JEP 122）/ 16（JEP 387） |
-| String 布局 | `char[]`，UTF-16 每字符 2 字节 | `byte[] + coder`，LATIN1 单字节 | 9（JEP 254） |
-| 对象头 Mark Word | 偏向锁**默认开** | 偏向锁**已移除**（21 实测 flag 直接 Unrecognized） | 15 默认关（JEP 374）→ 21 前移除 |
-| 默认 GC | 8：Parallel Scavenge + Parallel Old；11：G1 | G1；ZGC 分代可用（21 需显式开关，见 2.3） | 9（JEP 248） |
-| GC 候选 | Parallel / CMS / G1 | Serial / Parallel / G1 / **ZGC / Shenandoah**（Epsilon 需解锁实验项，实测） | 11 实验 / 15 转正 |
-| CMS | 存在 | **已移除** | 9 废弃（JEP 291）→ 14 移除（JEP 364） |
-| GC 日志 | `-XX:+PrintGCDetails` 全家桶 | 统一 `-Xlog:gc`（**升级踩坑第一处**） | 9（JEP 158） |
-| 线程栈 | 每平台线程预留 ~1MB 虚拟地址 | **虚拟线程**：栈以堆上段存续、可增长 | 21（JEP 444） |
-| 堆外内存入口 | `sun.misc.Unsafe` 事实标准 | 官方替代 FFM API；Unsafe 内存方法 23 起废弃 | 21 三次预览（JEP 442）→ 22 转正 |
-| 内存语义（JMM） | JSR-133 模型（5 定型） | **未变**，只有补充：VarHandle 分级内存序、虚拟线程完全复用 | 9（JEP 193）/ 21（JEP 444） |
-| 语言基线 | lambda / try-with-resources | + var、switch 表达式、文本块、record、instanceof/switch 模式匹配、sealed | 10~21 逐版本 |
+| 维度             | 8 / 11 基线                                 | 17 / 21 现状                                                                | 变化发生的版本                        |
+|------------------|---------------------------------------------|-----------------------------------------------------------------------------|---------------------------------------|
+| 方法区           | Metaspace（已脱离 PermGen）                 | Metaspace + **弹性分配**（可归还）                                          | 8（JEP 122）/ 16（JEP 387）           |
+| String 布局      | `char[]`，UTF-16 每字符 2 字节              | `byte[] + coder`，LATIN1 单字节                                             | 9（JEP 254）                          |
+| 对象头 Mark Word | 偏向锁**默认开**                            | 偏向锁**已移除**（21 实测 flag 直接 Unrecognized）                          | 15 默认关（JEP 374）→ 21 前移除       |
+| 默认 GC          | 8：Parallel Scavenge + Parallel Old；11：G1 | G1；ZGC 分代可用（21 需显式开关，见 2.3）                                   | 9（JEP 248）                          |
+| GC 候选          | Parallel / CMS / G1                         | Serial / Parallel / G1 / **ZGC / Shenandoah**（Epsilon 需解锁实验项，实测） | 11 实验 / 15 转正                     |
+| CMS              | 存在                                        | **已移除**                                                                  | 9 废弃（JEP 291）→ 14 移除（JEP 364） |
+| GC 日志          | `-XX:+PrintGCDetails` 全家桶                | 统一 `-Xlog:gc`（**升级踩坑第一处**）                                       | 9（JEP 158）                          |
+| 线程栈           | 每平台线程预留 ~1MB 虚拟地址                | **虚拟线程**：栈以堆上段存续、可增长                                        | 21（JEP 444）                         |
+| 堆外内存入口     | `sun.misc.Unsafe` 事实标准                  | 官方替代 FFM API；Unsafe 内存方法 23 起废弃                                 | 21 三次预览（JEP 442）→ 22 转正       |
+| 内存语义（JMM）  | JSR-133 模型（5 定型）                      | **未变**，只有补充：VarHandle 分级内存序、虚拟线程完全复用                  | 9（JEP 193）/ 21（JEP 444）           |
+| 语言基线         | lambda / try-with-resources                 | + var、switch 表达式、文本块、record、instanceof/switch 模式匹配、sealed    | 10~21 逐版本                          |
 
 三条主线的阅读顺序有依赖：**布局是地基（对象在哪个区、长什么样）→ GC 是对布局的消费
 （ barriers/RSet 都围着布局转）→ 特性里只有 Loom 反过来动了布局**（栈从线程私有搬到堆）。
@@ -98,11 +98,11 @@ happens-before 规则，5 到 21/25 主体内容基本没变。
 
 新版 JDK 做的是**补充而非推翻**：
 
-| 变化 | 与 JMM 的关系 |
-|---|---|
-| VarHandle（9，JEP 193） | 把内存序显式分级：plain / opaque / acquire-release / volatile，是对 happens-before 的细粒度扩展，语义仍定义在模型框架内 |
-| Unsafe 内存方法废弃（23，JEP 471）→ FFM API（22 转正） | 堆外访问同样有明确的内存语义约定，不脱离模型（与 1.1 呼应） |
-| 虚拟线程（21，JEP 444） | **完全复用现有 JMM**：变的只是调度（挂载到载体线程），synchronized / volatile / happens-before 语义一模一样；pinning（3.3）是调度问题，不是内存语义问题 |
+| 变化                                                   | 与 JMM 的关系                                                                                                                                           |
+|--------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------|
+| VarHandle（9，JEP 193）                                | 把内存序显式分级：plain / opaque / acquire-release / volatile，是对 happens-before 的细粒度扩展，语义仍定义在模型框架内                                 |
+| Unsafe 内存方法废弃（23，JEP 471）→ FFM API（22 转正） | 堆外访问同样有明确的内存语义约定，不脱离模型（与 1.1 呼应）                                                                                             |
+| 虚拟线程（21，JEP 444）                                | **完全复用现有 JMM**：变的只是调度（挂载到载体线程），synchronized / volatile / happens-before 语义一模一样；pinning（3.3）是调度问题，不是内存语义问题 |
 
 为什么不可能消失：JMM 解决的是**编译器/CPU 重排序 + 多级缓存下的可见性**这一根本问题。
 只要硬件还是多核、还有 store buffer 与缓存一致性协议，语言就必须给程序员一个可推理的
@@ -122,20 +122,20 @@ happens-before（Jaws 全链路异步依赖的正是这条）；构造器中正�
 
 ### 2.1 时间线（8 → 21，只记"发生即永久"的节点）
 
-| 版本 | 事件 | 备注 |
-|---|---|---|
-| 8 | Parallel Scavenge + Parallel Old 默认；Metaspace 取代 PermGen | G1 可用但默认关 |
-| 9 | **G1 成为默认**（JEP 248）；统一 JVM 日志 `-Xlog`（JEP 158）；CMS 废弃（JEP 291） | 日志参数从此换代 |
-| 10 | G1 并行 Full GC（JEP 307）；容器感知（JEP 313） | 容器里 `-Xmx` 开始跟着 cgroup 走 |
-| 11 | **ZGC 实验**（JEP 333）、Epsilon 实验（JEP 318）；JFR 开源（JEP 328）；Thread-Local Handshakes（JEP 312） | 11 上 ZGC 无分代、单视图 |
-| 13 | ZGC 去实验 + **动态 uncommit**（JEP 351） | 空闲内存还给 OS |
-| 14 | **CMS 移除**（JEP 364）；NUMA 感知 G1（JEP 345） | 8 时代"CMS 调优手册"整体作废 |
-| 15 | ZGC（JEP 373）/ Shenandoah（JEP 379）**转正**；偏向锁默认关（JEP 374） | 低停顿三选一（G1/ZGC/Shenandoah）成型 |
-| 16 | ZGC 并发处理线程栈（JEP 376）；弹性 Metaspace（JEP 387）；内部封装默认强约束（JEP 396） | 栈扫描不再 STW，停顿进入 <1ms 叙事 |
-| 19 | **分代 ZGC 预览**（JEP 428） | 补齐分代假设 |
-| 21 | **分代 ZGC 转正**（JEP 439）——但默认仍是单代，见 2.3 实测；虚拟线程（JEP 444） | LTS 基线 |
-| 23 | 分代 ZGC 转默认（JEP 474）；Unsafe 内存方法废弃待移除（JEP 471） | （超出本机，官方页核对） |
-| 24 | 非分代 ZGC 移除（JEP 490）；紧凑对象头实验（JEP 450）；分代 Shenandoah 实验（JEP 404）；Unsafe 调用告警（JEP 498） | 同上 |
+| 版本 | 事件                                                                                                               | 备注                                  |
+|------|--------------------------------------------------------------------------------------------------------------------|---------------------------------------|
+| 8    | Parallel Scavenge + Parallel Old 默认；Metaspace 取代 PermGen                                                      | G1 可用但默认关                       |
+| 9    | **G1 成为默认**（JEP 248）；统一 JVM 日志 `-Xlog`（JEP 158）；CMS 废弃（JEP 291）                                  | 日志参数从此换代                      |
+| 10   | G1 并行 Full GC（JEP 307）；容器感知（JEP 313）                                                                    | 容器里 `-Xmx` 开始跟着 cgroup 走      |
+| 11   | **ZGC 实验**（JEP 333）、Epsilon 实验（JEP 318）；JFR 开源（JEP 328）；Thread-Local Handshakes（JEP 312）          | 11 上 ZGC 无分代、单视图              |
+| 13   | ZGC 去实验 + **动态 uncommit**（JEP 351）                                                                          | 空闲内存还给 OS                       |
+| 14   | **CMS 移除**（JEP 364）；NUMA 感知 G1（JEP 345）                                                                   | 8 时代"CMS 调优手册"整体作废          |
+| 15   | ZGC（JEP 373）/ Shenandoah（JEP 379）**转正**；偏向锁默认关（JEP 374）                                             | 低停顿三选一（G1/ZGC/Shenandoah）成型 |
+| 16   | ZGC 并发处理线程栈（JEP 376）；弹性 Metaspace（JEP 387）；内部封装默认强约束（JEP 396）                            | 栈扫描不再 STW，停顿进入 <1ms 叙事    |
+| 19   | **分代 ZGC 预览**（JEP 428）                                                                                       | 补齐分代假设                          |
+| 21   | **分代 ZGC 转正**（JEP 439）——但默认仍是单代，见 2.3 实测；虚拟线程（JEP 444）                                     | LTS 基线                              |
+| 23   | 分代 ZGC 转默认（JEP 474）；Unsafe 内存方法废弃待移除（JEP 471）                                                   | （超出本机，官方页核对）              |
+| 24   | 非分代 ZGC 移除（JEP 490）；紧凑对象头实验（JEP 450）；分代 Shenandoah 实验（JEP 404）；Unsafe 调用告警（JEP 498） | 同上                                  |
 
 停顿模型本身 8→21 只换了范式：**标记-整理**（Parallel old）、**标记-清除**（CMS，碎片
 致命、remark 失败退串行）、**Region 增量的标记-复制**（G1）、**全并发标记-复制**（ZGC /
@@ -146,12 +146,12 @@ Shenandoah）。CMS 被删不是因为不好，而是它的两个接班人（G1/
 GC 增量/并发回收的核心难题是**"老年代指针指向新生代/被移动对象"怎么被记账**，
 三种方案决定了三种 GC 的形态，也决定了 8→21 升级时行为差异的根因：
 
-| | 屏障类型 | 记账结构 | 代价形态 |
-|---|---|---|---|
-| Parallel / CMS | **写屏障**（增量更新） | 卡表 Card Table | 扫描卡表时的 STW 阶段（CMS 的 remark） |
-| G1 | **写屏障**（SATB 快照 + RSet 维护） | 每 Region 的 RSet（卡表派生） | 屏障两次改写 + RSet 内存/维护开销 |
-| ZGC | **读屏障**（着色指针，M0/M1 位） | **无 RSet**——引用移动时按访问点修正 | 每次 load 引用过一道屏障；指针元数据占 2 bit |
-| Shenandoah | 读写都有（Brooks 指针 → 14 后改读屏障路线） | Region 级 | 屏障 + 转发指针开销 |
+|                | 屏障类型                                    | 记账结构                            | 代价形态                                     |
+|----------------|---------------------------------------------|-------------------------------------|----------------------------------------------|
+| Parallel / CMS | **写屏障**（增量更新）                      | 卡表 Card Table                     | 扫描卡表时的 STW 阶段（CMS 的 remark）       |
+| G1             | **写屏障**（SATB 快照 + RSet 维护）         | 每 Region 的 RSet（卡表派生）       | 屏障两次改写 + RSet 内存/维护开销            |
+| ZGC            | **读屏障**（着色指针，M0/M1 位）            | **无 RSet**——引用移动时按访问点修正 | 每次 load 引用过一道屏障；指针元数据占 2 bit |
+| Shenandoah     | 读写都有（Brooks 指针 → 14 后改读屏障路线） | Region 级                           | 屏障 + 转发指针开销                          |
 
 G1 的日志实测里有 `CardTable entry size: 512` 一行（21 默认 G1，文末清单 ⑦）——卡表
 仍然是 G1 的地基，8 到 21 没换范式，换的是 Region 策略、并行化、NUMA、预测模型这些

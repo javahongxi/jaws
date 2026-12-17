@@ -76,10 +76,10 @@ commitRealTimeService = new CommitRealTimeService();   // 座位B·构造无条�
 
 ### 3.5 座位组合 2×2
 
-| | 无池（默认） | transientStorePool |
-|---|---|---|
-| **ASYNC_FLUSH（默认）** | FlushRealTime 独舞（500ms/10s） | Commit(200ms·可唤醒) + Flush(500ms) |
-| **SYNC_FLUSH** | GroupCommitService 独舞（请求驱动，Watcher 兜超时） | Commit + GroupCommit（doCommit 的 `sleep(1)` 就是等接力） |
+|                         | 无池（默认）                                        | transientStorePool                                        |
+|-------------------------|-----------------------------------------------------|-----------------------------------------------------------|
+| **ASYNC_FLUSH（默认）** | FlushRealTime 独舞（500ms/10s）                     | Commit(200ms·可唤醒) + Flush(500ms)                       |
+| **SYNC_FLUSH**          | GroupCommitService 独舞（请求驱动，Watcher 兜超时） | Commit + GroupCommit（doCommit 的 `sleep(1)` 就是等接力） |
 
 ## 4. 复制座位：数据面往返全链路 + GroupTransferService 的三种 ack 口径
 
@@ -87,14 +87,14 @@ commitRealTimeService = new CommitRealTimeService();   // 座位B·构造无条�
 
 ### 4.1 分工地基：一根连接上的六个角色
 
-| 端 | 角色 | 干什么 |
-|---|---|---|
-| master | `DefaultAcceptSocketService`（DefaultHAService L70/298-313） | 监听 `haListenPort`（显式配置，0=OS 随机挑），accept 从库 |
-| master | `WriteSocketService`（每连接一个，DefaultHAConnection L256） | 推数据 + 零体心跳帧 |
-| master | `ReadSocketService`（每连接一个，L137） | 收 8B 上报，记 `slaveAckOffset` |
-| master | `GroupTransferService`（全局一个，ha 包 L38） | 等票 + 通知（doWaitTransfer，L79-146） |
-| slave | `DefaultHAClient`（单线程状态机，L303-345） | 连接/上报/收数/追加，READY→TRANSFER 循环 |
-| 发送路径 | `handleHA`（CommitLog L1385-1399） | 提交 GroupCommitRequest 进 transfer 双缓冲 + `wakeupAll` |
+| 端       | 角色                                                         | 干什么                                                    |
+|----------|--------------------------------------------------------------|-----------------------------------------------------------|
+| master   | `DefaultAcceptSocketService`（DefaultHAService L70/298-313） | 监听 `haListenPort`（显式配置，0=OS 随机挑），accept 从库 |
+| master   | `WriteSocketService`（每连接一个，DefaultHAConnection L256） | 推数据 + 零体心跳帧                                       |
+| master   | `ReadSocketService`（每连接一个，L137）                      | 收 8B 上报，记 `slaveAckOffset`                           |
+| master   | `GroupTransferService`（全局一个，ha 包 L38）                | 等票 + 通知（doWaitTransfer，L79-146）                    |
+| slave    | `DefaultHAClient`（单线程状态机，L303-345）                  | 连接/上报/收数/追加，READY→TRANSFER 循环                  |
+| 发送路径 | `handleHA`（CommitLog L1385-1399）                           | 提交 GroupCommitRequest 进 transfer 双缓冲 + `wakeupAll`  |
 
 ### 4.2 握手与对齐：一张 8 字节的"成绩单"
 
@@ -123,11 +123,11 @@ commitRealTimeService = new CommitRealTimeService();   // 座位B·构造无条�
 
 复用 `CommitLog.GroupCommitRequest`（multi-ack 构造 L1676），塞进 GroupTransferService 自己的双缓冲——与刷盘座位共享同一个"等 offset 达成"原语。`doWaitTransfer` 在 deadline 内 1ms spin（L87-89）：
 
-| 口径 | 判据 | 语义 |
-|---|---|---|
-| `ackNums<=1` | `push2SlaveMaxOffset ≥ nextOffset` | master 推出去即算，不管从库落盘 |
-| `ackNums==-1`（controller） | master 1 票 + syncStateSet 内连接 ack≥next | 等 syncStateSet 全员 |
-| 常规 N | master 1 票 + 遍历 `slaveAckOffset≥nextOffset` 凑票 | in-sync 指定数 |
+| 口径                        | 判据                                                | 语义                            |
+|-----------------------------|-----------------------------------------------------|---------------------------------|
+| `ackNums<=1`                | `push2SlaveMaxOffset ≥ nextOffset`                  | master 推出去即算，不管从库落盘 |
+| `ackNums==-1`（controller） | master 1 票 + syncStateSet 内连接 ack≥next          | 等 syncStateSet 全员            |
+| 常规 N                      | master 1 票 + 遍历 `slaveAckOffset≥nextOffset` 凑票 | in-sync 指定数                  |
 
 - **传输与等待解耦**：连接上的读写线程只管搬字节、记位点（I/O 密集）；"够数了没 + 通知上层"全在 GroupTransferService（doWaitTransfer 只读连接上的 volatile `slaveAckOffset`，不碰 socket）——ack 状态由 I/O 线程生产、等待线程消费。
 - 超时 → `FLUSH_SLAVE_TIMEOUT`（L141）。**5.5 常规路径已不产生 `SLAVE_NOT_AVAILABLE`**（枚举只剩 timer store）：无从库时表现为凑不齐票的超时——**"从库不存在"被伪装成"从库很慢"**，这正是 §2 预检存在的理由。
@@ -168,14 +168,14 @@ Netty 的 accept→register 与上面同构——**也没有"跨 selector 转 ke
 2. **同一个 Selector API 两种流派**：Netty 的 eventLoop = `select → processSelectedKeys → runAllTasks(taskQueue)`，register/write 任务靠 `wakeup()` 打断 select 进来，selector 是**事件枢纽+唤醒原语**；RocketMQ HA 的 `select(1000)` 后不遍历 key，是**有上限的瞌睡**。
 3. 彩蛋——Netty 世界里**真有**"已注册 key 换 selector"：`NioEventLoop` 检测到 JDK epoll 空轮询 bug（select 立即返回但无事件）连续若干次后，会**重建 selector**：新建一个，把旧 selector 上全部 key 按其 attachment 里的 channel 逐一重新注册（interestOps 照抄、attachment 换绑到新 key），旧 selector 作废。这是 Netty 对 "SelectionKey 不可迁移" 这一 NIO 铁律的绕行工程——绕行的代价（全量重注册 + 竞态防护）恰好反证了正常路径为何没人做 key 迁移。
 
-| | RocketMQ HA（§4.6） | Netty boss/worker |
-|---|---|---|
-| accept 线程的 selector | 只挂 ServerSocketChannel/OP_ACCEPT | 同（boss 只见 listen fd） |
-| accepted channel 首注册 | 分属读/写两个 selector（OP_READ / OP_WRITE） | **一个** worker selector，先 ops=0 后补 OP_READ |
-| 读写线程模型 | 两线程两 selector，volatile 守共享位点 | 一 eventLoop 串行 IO+pipeline，线程亲和即无锁 |
-| select 的角色 | 节流睡眠+就绪提示（不消费 key） | 事件枢纽 + taskQueue 唤醒点（消费 key+跑任务） |
-| key 迁移 | 不存在，也不需要 | 平时也不存在；epoll 空轮询 bug 下**重建 selector 全量重注册**是唯一例外 |
-| 拆线 | 随对象 close 消亡 | `key.cancel()` 亦在 eventLoop 内执行 |
+|                         | RocketMQ HA（§4.6）                          | Netty boss/worker                                                       |
+|-------------------------|----------------------------------------------|-------------------------------------------------------------------------|
+| accept 线程的 selector  | 只挂 ServerSocketChannel/OP_ACCEPT           | 同（boss 只见 listen fd）                                               |
+| accepted channel 首注册 | 分属读/写两个 selector（OP_READ / OP_WRITE） | **一个** worker selector，先 ops=0 后补 OP_READ                         |
+| 读写线程模型            | 两线程两 selector，volatile 守共享位点       | 一 eventLoop 串行 IO+pipeline，线程亲和即无锁                           |
+| select 的角色           | 节流睡眠+就绪提示（不消费 key）              | 事件枢纽 + taskQueue 唤醒点（消费 key+跑任务）                          |
+| key 迁移                | 不存在，也不需要                             | 平时也不存在；epoll 空轮询 bug 下**重建 selector 全量重注册**是唯一例外 |
+| 拆线                    | 随对象 close 消亡                            | `key.cancel()` 亦在 eventLoop 内执行                                    |
 
 ## 5. 衍生物的持久化：CQ 不 sync、不复制、可重放
 
@@ -218,11 +218,11 @@ disk-full 位置起后写侧双闸门拒单：send hook 查 `isWriteable()`（Ho
 
 三个"共识各站在哪一层"的对照：
 
-| 组件 | 共识复制的对象 | 层次 |
-|---|---|---|
-| controller（JRaft/DLedger 后端） | 主从拓扑元数据 | 控制面：3/5 节点管全集群 |
-| DLedgerCommitLog | **消息本身**（每条过多数派） | 数据面：每组 broker 自组 Raft |
-| AutoSwitchHAService | 不用共识——confirmOffset+epoch 台账 | broker 间复制协议，配合 controller 执行 |
+| 组件                             | 共识复制的对象                     | 层次                                    |
+|----------------------------------|------------------------------------|-----------------------------------------|
+| controller（JRaft/DLedger 后端） | 主从拓扑元数据                     | 控制面：3/5 节点管全集群                |
+| DLedgerCommitLog                 | **消息本身**（每条过多数派）       | 数据面：每组 broker 自组 Raft           |
+| AutoSwitchHAService              | 不用共识——confirmOffset+epoch 台账 | broker 间复制协议，配合 controller 执行 |
 
 **站位理由**：消息进 Raft = 每条付多数派 RTT；把共识挪到控制面，切换是共识防脑裂的，数据复制仍走强度可调的管道——共识各归其位，这也是 DLedgerCommitLog（数据面共识）式微、controller（控制面共识）上位的核心逻辑。
 
@@ -232,15 +232,15 @@ disk-full 位置起后写侧双闸门拒单：send hook 查 `isWriteable()`（Ho
 
 **功能清单**（`ControllerRequestProcessor` 注册的 RequestCode 即职责边界，全实证）：
 
-| 请求码 | 功能 |
-|---|---|
-| `CONTROLLER_GET_METADATA_INFO`（BrokerOuterAPI L1355） | 问 controller 集群谁是 leader，一切交互先找对人 |
-| `CONTROLLER_GET_NEXT_BROKER_ID` / `APPLY_BROKER_ID`（L1377/1427，调用方 ReplicasManager L488/523） | **brokerId 动态申领**，加从库免预配 |
-| `CONTROLLER_REGISTER_BROKER` | 成员登记（配套 UpdateBrokerAddress/CleanBrokerData 事件） |
-| `BROKER_HEARTBEAT`（ControllerManager L259） | 存活台账，broker 单向上报 |
-| `CONTROLLER_ELECT_MASTER` | 切主 |
-| `CONTROLLER_ALTER_SYNC_STATE_SET` | in-sync 集合变更申报 |
-| `GET_REPLICA_INFO` / `GET_SYNC_STATE_DATA`、`CLEAN_BROKER_DATA`、`GET/UPDATE_CONTROLLER_CONFIG` | 运维查询/摘除/配置 |
+| 请求码                                                                                             | 功能                                                      |
+|----------------------------------------------------------------------------------------------------|-----------------------------------------------------------|
+| `CONTROLLER_GET_METADATA_INFO`（BrokerOuterAPI L1355）                                             | 问 controller 集群谁是 leader，一切交互先找对人           |
+| `CONTROLLER_GET_NEXT_BROKER_ID` / `APPLY_BROKER_ID`（L1377/1427，调用方 ReplicasManager L488/523） | **brokerId 动态申领**，加从库免预配                       |
+| `CONTROLLER_REGISTER_BROKER`                                                                       | 成员登记（配套 UpdateBrokerAddress/CleanBrokerData 事件） |
+| `BROKER_HEARTBEAT`（ControllerManager L259）                                                       | 存活台账，broker 单向上报                                 |
+| `CONTROLLER_ELECT_MASTER`                                                                          | 切主                                                      |
+| `CONTROLLER_ALTER_SYNC_STATE_SET`                                                                  | in-sync 集合变更申报                                      |
+| `GET_REPLICA_INFO` / `GET_SYNC_STATE_DATA`、`CLEAN_BROKER_DATA`、`GET/UPDATE_CONTROLLER_CONFIG`    | 运维查询/摘除/配置                                        |
 
 **机制四流水线**：
 
@@ -264,10 +264,10 @@ disk-full 位置起后写侧双闸门拒单：send hook 查 `isWriteable()`（Ho
 - **异步刷盘"会丢"要精确到故障类型**：进 pageCache 即 PUT_OK，后台线程按 `500ms / 脏页<4页跳过 / 10s 全量` 节拍才 fsync（§3.2），丢失窗口上界 = 一个节拍。但**只有断电/宕机/内核崩溃才兑现**——JVM 进程崩溃（OOM、kill -9）时脏页仍归内核管，OS 会继续把它刷下去，**不丢**。这正是 §3.2"断电损失由 OS 兜底"的含义。
 - **同步刷盘"不丢"说绝对了**：GroupCommitService fsync 完成后才回 PUT_OK（§3.1），消除的是"未落本机盘"这一段的丢失，且只到**本机维度**。两个缺口仍在：① **本机盘/机器物理坏**——数据只有一份在本机盘上，要防这个必须配**同步复制**（§2 那个坑：光配 `SYNC_MASTER`、`inSyncReplicas` 默认 1 其实一个从库都不等），真正不丢 = **同步刷盘 + 同步复制**；② 同步刷盘本身盘慢/卡会回 `FLUSH_DISK_TIMEOUT`——这是**显式失败**、交生产者重试，不是静默丢，反而异步路径永不出现此码（§3.2）。
 
-| | 进程/JVM 崩溃 | 断电/宕机 | 本机盘物理坏 |
-|---|---|---|---|
-| 异步刷盘 | 不丢（OS 兜底） | **丢 ≤1 个节拍** | 丢 |
-| 同步刷盘 | 不丢 | 不丢（本机） | **仍丢，需配同步复制** |
+|          | 进程/JVM 崩溃   | 断电/宕机        | 本机盘物理坏           |
+|----------|-----------------|------------------|------------------------|
+| 异步刷盘 | 不丢（OS 兜底） | **丢 ≤1 个节拍** | 丢                     |
+| 同步刷盘 | 不丢            | 不丢（本机）     | **仍丢，需配同步复制** |
 
 一句话：同步刷盘消除的是"未落本机盘"这段，不等于整条链路零丢失；要做到不丢得同步刷盘 + 同步复制一起上，代价是每次 ack 付一次 fsync，同步复制再加一个多数派 RTT。
 
@@ -280,12 +280,12 @@ disk-full 位置起后写侧双闸门拒单：send hook 查 `isWriteable()`（Ho
 
 从库始终是 `DefaultHAClient` 被动四步（§4.1/§4.3）：主动拨号连主（§4.2）→ 收帧连续性断言 → `appendToCommitLog` 落字节级镜像 → 每落完一帧立刻回写 8B（事件驱动，非定时）。**关键**：从库上报的是"已 append 到本地 store（pageCache）"，**不是"已 fsync 落盘"**——从库自己刷不刷、何时刷由**从库自身的 flushConfig** 决定（默认也异步，§3.2）。所以哪怕 master 是 SYNC_MASTER，"同步复制"保证的也只是**多副本进了从库 pageCache**，而非多副本都落了两块盘。
 
-| 维度 | 属于谁决定 | SYNC / ASYNC 复制下是否变化 |
-|---|---|---|
-| master 回生产者前等不等从库票 | master（brokerRole + inSyncReplicas） | **变**（唯一区别） |
-| 从库连接/收数/append/上报路径 | slave | 不变 |
-| 从库自身刷盘时机 | slave 自己的 flushConfig | 不变 |
-| 从库 CQ 派发 | slave 自己的 Reput（§5） | 不变 |
+| 维度                          | 属于谁决定                            | SYNC / ASYNC 复制下是否变化 |
+|-------------------------------|---------------------------------------|-----------------------------|
+| master 回生产者前等不等从库票 | master（brokerRole + inSyncReplicas） | **变**（唯一区别）          |
+| 从库连接/收数/append/上报路径 | slave                                 | 不变                        |
+| 从库自身刷盘时机              | slave 自己的 flushConfig              | 不变                        |
+| 从库 CQ 派发                  | slave 自己的 Reput（§5）              | 不变                        |
 
 结论：从库始终是同一个被动镜像执行者，逻辑无任何分叉；真正的差别只在 master 等不等票，以及由此带来的生产者侧延迟账（同步复制每条多付一个"推-收-回报"往返 RTT）。
 

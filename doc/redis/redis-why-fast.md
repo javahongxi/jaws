@@ -46,13 +46,13 @@
 
 Redis 为每种类型设计了"小数据紧凑、大数据高效"的双层编码：
 
-| 类型 | 小数据编码 | 大数据编码 | 关键操作复杂度 |
-|---|---|---|---|
-| String | SDS（简单动态字符串） | 同左 | GET/SET O(1)，APPEND 均摊 O(1) |
-| Hash | listpack（7.0 前为 ziplist） | hashtable | HGET/HSET O(1) |
-| List | quicklist（listpack 节点 doubly-linked） | 同左 | 两端 LPUSH/RPUSH O(1) |
-| Set | intset（全整数）/ listpack | hashtable | SADD/SISMEMBER O(1) |
-| ZSet | listpack | skiplist + hashtable | ZADD/ZSCORE O(logN)，按成员查分值 O(1) |
+| 类型   | 小数据编码                               | 大数据编码           | 关键操作复杂度                         |
+|--------|------------------------------------------|----------------------|----------------------------------------|
+| String | SDS（简单动态字符串）                    | 同左                 | GET/SET O(1)，APPEND 均摊 O(1)         |
+| Hash   | listpack（7.0 前为 ziplist）             | hashtable            | HGET/HSET O(1)                         |
+| List   | quicklist（listpack 节点 doubly-linked） | 同左                 | 两端 LPUSH/RPUSH O(1)                  |
+| Set    | intset（全整数）/ listpack               | hashtable            | SADD/SISMEMBER O(1)                    |
+| ZSet   | listpack                                 | skiplist + hashtable | ZADD/ZSCORE O(logN)，按成员查分值 O(1) |
 
 - **全局键空间是一张 hashtable**（dict）：Key 定位 O(1)，扩容采用**渐进式 rehash**——把搬迁成本摊到后续每次读写，避免一次性 rehash 卡住单线程。
 - **listpack/ziplist**：连续内存紧凑布局，无指针开销、缓存友好，小数据量下比指针结构更快更省；超过阈值自动升级为哈希表/跳表，避免 O(N) 扫描退化。
@@ -70,18 +70,18 @@ Redis 为每种类型设计了"小数据紧凑、大数据高效"的双层编码
 
 ## 6. 收口：一张成本账
 
-| 固定成本 | 省掉/摊还机制 | 所在章节 |
-|---|---|---|
-| 磁盘 IO | 纯内存操作 | §1 |
-| 锁竞争 / 上下文切换 / 竞态 | 命令执行单线程 | §2.1 |
-| 慢操作阻塞主线程 | bio 后台线程 + lazyfree | §2.1 |
-| 网络读写与协议解析 CPU | 6.0 IO 线程（可选） | §2.2 |
-| 每连接线程开销 | epoll IO 多路复用 | §3 |
-| RPC 往返 | Pipeline 攒批 | §3 |
-| Key 寻址 | 全局 hashtable O(1) + 渐进式 rehash | §4 |
-| 小对象指针开销 | listpack/intset 紧凑编码 | §4 |
-| 协议编解码 | RESP 文本行协议 | §5 |
-| fsync / 快照落盘 | AOF everysec 后台刷 + RDB fork COW | §5 |
+| 固定成本                   | 省掉/摊还机制                       | 所在章节 |
+|----------------------------|-------------------------------------|----------|
+| 磁盘 IO                    | 纯内存操作                          | §1       |
+| 锁竞争 / 上下文切换 / 竞态 | 命令执行单线程                      | §2.1     |
+| 慢操作阻塞主线程           | bio 后台线程 + lazyfree             | §2.1     |
+| 网络读写与协议解析 CPU     | 6.0 IO 线程（可选）                 | §2.2     |
+| 每连接线程开销             | epoll IO 多路复用                   | §3       |
+| RPC 往返                   | Pipeline 攒批                       | §3       |
+| Key 寻址                   | 全局 hashtable O(1) + 渐进式 rehash | §4       |
+| 小对象指针开销             | listpack/intset 紧凑编码            | §4       |
+| 协议编解码                 | RESP 文本行协议                     | §5       |
+| fsync / 快照落盘           | AOF everysec 后台刷 + RDB fork COW  | §5       |
 
 **一句话收口**：Redis 的快 = 内存介质 × 单线程无锁模型 × epoll 高并发接入 × O(1) 寻址与紧凑编码 × 慢操作全部异步外包；五个因子相乘，任何一层退化（见 §7）都会把乘法变成短板。
 

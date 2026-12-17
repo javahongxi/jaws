@@ -30,12 +30,12 @@ Jaws 以最小切片实现了应用级服务发现，对齐 Dubbo 3 默认的 `m
         └──────────────────────────┘      └──────────────────────────┘
 ```
 
-| 数据 | 存储位置 | 形态 | 生命周期 |
-|---|---|---|---|
-| 应用实例（ip/port + revision 指针） | registry naming 面 | 一条 path=应用名 的 URL | 随注册中心自身机制（临时实例掉线即删） |
-| 应用元数据 MetadataInfo（serviceKey → 全量服务 URL） | provider 进程内存 | `ApplicationMetadataManager`，current + LRU 100 历史 | 进程死亡即消失，无持久化 |
-| 接口→应用映射 | registry config 面（DynamicConfiguration） | key=`mapping:{接口名}`，value=应用名 | 显式删除才消失（`removeMapping`，unexport 不自动清理） |
-| 元数据缓存（revision → MetadataInfo） | consumer 进程内存 | `MetadataCache`，静态 LRU 100 + 内容自校验 | 进程重启即冷启动，首次通知重新拉取 |
+| 数据                                                 | 存储位置                                   | 形态                                                 | 生命周期                                               |
+|------------------------------------------------------|--------------------------------------------|------------------------------------------------------|--------------------------------------------------------|
+| 应用实例（ip/port + revision 指针）                  | registry naming 面                         | 一条 path=应用名 的 URL                              | 随注册中心自身机制（临时实例掉线即删）                 |
+| 应用元数据 MetadataInfo（serviceKey → 全量服务 URL） | provider 进程内存                          | `ApplicationMetadataManager`，current + LRU 100 历史 | 进程死亡即消失，无持久化                               |
+| 接口→应用映射                                        | registry config 面（DynamicConfiguration） | key=`mapping:{接口名}`，value=应用名                 | 显式删除才消失（`removeMapping`，unexport 不自动清理） |
+| 元数据缓存（revision → MetadataInfo）                | consumer 进程内存                          | `MetadataCache`，静态 LRU 100 + 内容自校验           | 进程重启即冷启动，首次通知重新拉取                     |
 
 config 面不是另一个组件，而是**同一个注册中心的配置通道**，三腿落点各异：**nacos 腿**经独立 `ConfigService` 写入，key→dataId（`mapping:{接口名}`）、group=`JAWS_CONFIG`，落 Nacos `config_info` 表（DB 持久化）；**harbor 腿**走 Raft CP 路径，数据存内存 `ConfigStorage` + 本地日志/快照，无外部 DB；**zk 腿**是 `/jaws/dynamic-config/{key}` 下的持久 znode。三者都是写入即长期存在，不与 naming 临时实例的生命周期联动——这正是映射残留的来源（见边界清单）。
 
@@ -49,12 +49,12 @@ registry 三腿（zookeeper/nacos/harbor）**零改动**：它们本来就是 UR
 
 应用级发现的收益不止于对齐 k8s「一个应用一个 Service」的模型，核心在数据模型本身：
 
-| 维度 | 接口级 | 应用级 |
-|---|---|---|
-| 注册中心条目数 | O(接口数 × 实例数)：100 接口 × 1000 实例 = 10 万条 | O(实例数)：同规模仅 1000 条 |
-| 单条体积 | 全量 URL（methods/参数/group/version 等），KB 级 | ip:port + revision 指针 |
-| consumer 订阅数 | 每引用一个接口一条订阅/监听 | 每应用一条订阅 |
-| 元数据同步 | 随每条 URL 注册/推送 | revision 去重，同 revision 的 N 个实例只拉一次 |
+| 维度            | 接口级                                             | 应用级                                         |
+|-----------------|----------------------------------------------------|------------------------------------------------|
+| 注册中心条目数  | O(接口数 × 实例数)：100 接口 × 1000 实例 = 10 万条 | O(实例数)：同规模仅 1000 条                    |
+| 单条体积        | 全量 URL（methods/参数/group/version 等），KB 级   | ip:port + revision 指针                        |
+| consumer 订阅数 | 每引用一个接口一条订阅/监听                        | 每应用一条订阅                                 |
+| 元数据同步      | 随每条 URL 注册/推送                               | revision 去重，同 revision 的 N 个实例只拉一次 |
 
 条目数与单条体积的双降，直接缩小注册中心内存、快照体积与集群同步流量（Raft/Distro），注册、重连 redo、变更推送的 payload 也随之缩小。revision 内容寻址是瘦身的核心：同服务列表的 N 个实例共享同一 revision，consumer 侧 `MetadataCache` 进程级共享，第二个接口引用同应用直接命中、零 RPC；且拉取发生在地址刷新路径而非调用路径——稳态下（服务列表不变）除实例心跳外没有任何额外流量。
 
@@ -130,21 +130,21 @@ ShutdownHook.registerShutdownHook(() -> {
 
 ## 与 Dubbo local 模式逐项对照
 
-| 维度 | Dubbo 3.3 local 模式 | Jaws 最小切片 |
-|---|---|---|
-| revision 计算 | 服务列表内容哈希 | 同（排序后内容 MD5，顺序无关） |
-| 实例存储 | naming 临时实例 + revision 等少量 metadata | 同（一条 path=应用名 的 URL） |
-| 元数据存储 | provider 内存 `MetadataServiceDelegation` | 同（`ApplicationMetadataManager`，含 LRU 100 历史） |
-| 拉取触发 | 地址刷新路径（实例变更通知），非调用路径 | 同（notify 时分组解析） |
-| 短路层级 | 三级：① 组内实例已挂 MetadataInfo → ② MetaCacheManager → ③ RPC | 两级：① MetadataCache → ② RPC（省略实例挂元数据一级，实例 URL 保持纯指针） |
-| RPC 形态 | 组内随机实例、一次性代理、复用业务端口、调后即 destroy | 同（现有 jaws 协议直连 Reference；无 V2 protobuf stub） |
-| 拉取重试 | 外层最多 3 次、间隔 1s | 组内实例逐个尝试（无外层定时重试，失败进 10s 地址重试） |
-| 缓存 | LRU 100 + 本地文件（启动加载、60 分钟落盘）+ 内容自校验 | LRU 100 + 内容自校验（**无文件缓存**） |
-| 失败兜底 | 全失败通知作废 + 10s 重试；部分失败先通知成功部分 | 全失败通知作废 + 10s 重试；**任一 revision 失败整体作废**（更保守） |
-| 接口→应用映射 | config 面 group=mapping，CAS 写入，监听热更新 | config 面 key=`mapping:{接口}`，**后写覆盖无 CAS，refer 时读一次不监听** |
-| 映射清理 | 不自动删（残留无害） | 同；另提供 `removeMapping` 显式删除，示例停机钩子清理 |
-| 双注册迁移 | register-mode=all 双注册过渡 | **不支持**（按 registry 混配两种模式替代） |
-| remote 元数据中心 | MetadataReport 抽象（Nacos config/ZK 等） | **不支持**（上报时机对照见下节） |
+| 维度              | Dubbo 3.3 local 模式                                           | Jaws 最小切片                                                              |
+|-------------------|----------------------------------------------------------------|----------------------------------------------------------------------------|
+| revision 计算     | 服务列表内容哈希                                               | 同（排序后内容 MD5，顺序无关）                                             |
+| 实例存储          | naming 临时实例 + revision 等少量 metadata                     | 同（一条 path=应用名 的 URL）                                              |
+| 元数据存储        | provider 内存 `MetadataServiceDelegation`                      | 同（`ApplicationMetadataManager`，含 LRU 100 历史）                        |
+| 拉取触发          | 地址刷新路径（实例变更通知），非调用路径                       | 同（notify 时分组解析）                                                    |
+| 短路层级          | 三级：① 组内实例已挂 MetadataInfo → ② MetaCacheManager → ③ RPC | 两级：① MetadataCache → ② RPC（省略实例挂元数据一级，实例 URL 保持纯指针） |
+| RPC 形态          | 组内随机实例、一次性代理、复用业务端口、调后即 destroy         | 同（现有 jaws 协议直连 Reference；无 V2 protobuf stub）                    |
+| 拉取重试          | 外层最多 3 次、间隔 1s                                         | 组内实例逐个尝试（无外层定时重试，失败进 10s 地址重试）                    |
+| 缓存              | LRU 100 + 本地文件（启动加载、60 分钟落盘）+ 内容自校验        | LRU 100 + 内容自校验（**无文件缓存**）                                     |
+| 失败兜底          | 全失败通知作废 + 10s 重试；部分失败先通知成功部分              | 全失败通知作废 + 10s 重试；**任一 revision 失败整体作废**（更保守）        |
+| 接口→应用映射     | config 面 group=mapping，CAS 写入，监听热更新                  | config 面 key=`mapping:{接口}`，**后写覆盖无 CAS，refer 时读一次不监听**   |
+| 映射清理          | 不自动删（残留无害）                                           | 同；另提供 `removeMapping` 显式删除，示例停机钩子清理                      |
+| 双注册迁移        | register-mode=all 双注册过渡                                   | **不支持**（按 registry 混配两种模式替代）                                 |
+| remote 元数据中心 | MetadataReport 抽象（Nacos config/ZK 等）                      | **不支持**（上报时机对照见下节）                                           |
 
 ## remote 模式元数据上报时机（Dubbo 对照，Jaws 未实现）
 
@@ -152,12 +152,12 @@ Jaws v1 只有 local 模式：元数据在 provider 内存，不存在「上报�
 
 上报触发点（事件驱动为主）：
 
-| 触发 | 说明 |
-|---|---|
+| 触发                   | 说明                                                                                                                                                                         |
+|------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | 服务 export / unexport | 与实例注册在**同一条导出链路**上：重算 revision → 注册实例 → `publishAppMetadata` 写 config；revision 未变则跳过，进程内 `allMetadataReports` 缓存去重，同 revision 不重复写 |
-| consumer refer | `storeConsumerMetadata` 上报订阅侧配置（运维用途） |
-| 失败重试 | 写失败进 `failedReports`，按 `retry-period`（默认 3000ms）重试，最多 `retry-times`（默认 100）次 |
-| 每日全量刷新 | `cycle-report` 默认 **true**：首次执行在凌晨 2~6 点间随机，之后每 24h `publishAll()` 重刷内存缓存的全部元数据；这是唯一的周期性上报，可配 `cycle-report=false` 关闭 |
+| consumer refer         | `storeConsumerMetadata` 上报订阅侧配置（运维用途）                                                                                                                           |
+| 失败重试               | 写失败进 `failedReports`，按 `retry-period`（默认 3000ms）重试，最多 `retry-times`（默认 100）次                                                                             |
+| 每日全量刷新           | `cycle-report` 默认 **true**：首次执行在凌晨 2~6 点间随机，之后每 24h `publishAll()` 重刷内存缓存的全部元数据；这是唯一的周期性上报，可配 `cycle-report=false` 关闭          |
 
 默认异步写（`sync-report=false`），不阻塞导出主链路；另有一份接口粒度的 `ServiceDefinition`（methods/types，供网关/服务测试用，`report-definition` 控制）走同一通道。
 
@@ -182,15 +182,15 @@ Jaws v1 只有 local 模式：元数据在 provider 内存，不存在「上报�
 
 ## 代码地图
 
-| 类 | 位置 | 职责 |
-|---|---|---|
-| `MetadataInfo` | `jaws-core` `metadata` | 元数据 POJO + 内容寻址 revision |
-| `MetadataService` | 同上 | 内部拉取接口 `getMetadataInfo(revision)` |
-| `ApplicationMetadataManager` | 同上 | provider 内存存储，current + LRU 历史 |
-| `MetadataCache` | 同上 | consumer 静态 LRU 缓存 + 自校验 |
-| `ServiceNameMapping` | 同上 | 接口→应用映射读/写/删（DynamicConfiguration） |
-| `RegistryConfig.registerMode` | `config` | provider 侧唯一开关 |
-| `ServiceConfig` | `config` | instance 模式导出/卸载接线 + 内部 MetadataService 导出 |
-| `AppLevelRegistryDirectory` | `cluster/directory` | 订阅应用实例、分组展开、拉取与重试 |
-| `ConsumerCoordinator.forRegistry` | `cluster` | mapping 驱动的路由分发 |
-| `jaws-sample-app-provider/consumer` | `jaws-samples` | 一键示例（`./run-sample.sh app`） |
+| 类                                  | 位置                   | 职责                                                   |
+|-------------------------------------|------------------------|--------------------------------------------------------|
+| `MetadataInfo`                      | `jaws-core` `metadata` | 元数据 POJO + 内容寻址 revision                        |
+| `MetadataService`                   | 同上                   | 内部拉取接口 `getMetadataInfo(revision)`               |
+| `ApplicationMetadataManager`        | 同上                   | provider 内存存储，current + LRU 历史                  |
+| `MetadataCache`                     | 同上                   | consumer 静态 LRU 缓存 + 自校验                        |
+| `ServiceNameMapping`                | 同上                   | 接口→应用映射读/写/删（DynamicConfiguration）          |
+| `RegistryConfig.registerMode`       | `config`               | provider 侧唯一开关                                    |
+| `ServiceConfig`                     | `config`               | instance 模式导出/卸载接线 + 内部 MetadataService 导出 |
+| `AppLevelRegistryDirectory`         | `cluster/directory`    | 订阅应用实例、分组展开、拉取与重试                     |
+| `ConsumerCoordinator.forRegistry`   | `cluster`              | mapping 驱动的路由分发                                 |
+| `jaws-sample-app-provider/consumer` | `jaws-samples`         | 一键示例（`./run-sample.sh app`）                      |

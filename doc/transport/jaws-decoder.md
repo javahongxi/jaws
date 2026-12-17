@@ -19,22 +19,22 @@ TCP 是无边界的字节流协议，发送端一次 `write` 的完整帧（16 �
 
 jaws 协议帧 = 定长 16 字节 header + 变长 body（`JawsCodec.HEADER_LENGTH`）：
 
-| 字节偏移 | 字段 | 说明 |
-|---|---|---|
-| 0-1 | magic | `0x4A57`（ASCII 'JW'），协议标识 |
-| 2 | version | 协议版本，当前为 1 |
-| 3 | flag | 低 3 位数据类型（`MASK=0x07`：0x00=request、0x01=response、0x02=exception、0x03=void）；bit 2 为 `FLAG_EVENT=0x04`（心跳）；高 5 位序列化 id（`SERIALIZATION_MASK=0xF8`） |
-| 4-11 | requestId | 请求 ID（long，心跳帧为 0） |
-| 12-15 | bodyLength | body 字节数（int） |
+| 字节偏移 | 字段       | 说明                                                                                                                                                                      |
+|----------|------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| 0-1      | magic      | `0x4A57`（ASCII 'JW'），协议标识                                                                                                                                          |
+| 2        | version    | 协议版本，当前为 1                                                                                                                                                        |
+| 3        | flag       | 低 3 位数据类型（`MASK=0x07`：0x00=request、0x01=response、0x02=exception、0x03=void）；bit 2 为 `FLAG_EVENT=0x04`（心跳）；高 5 位序列化 id（`SERIALIZATION_MASK=0xF8`） |
+| 4-11     | requestId  | 请求 ID（long，心跳帧为 0）                                                                                                                                               |
+| 12-15    | bodyLength | body 字节数（int）                                                                                                                                                        |
 
 **帧总长 = 16 + bodyLength**，其中 bodyLength 由编码端"预留 + 回填"产生：`encodeRequest`/`encodeResponse` 先把 writerIndex 前移 16 字节预留 header 空间，再用序列化实现的流式 `ObjectOutput` 写 body（接口名、方法名、参数、attachments），写完按 `writerIndex - headerStart - HEADER_LENGTH` 算出实际长度，最后 `writeHeader` 回到预留位置回填整个 header。body 长度只能在序列化完成后确定，回填模式避免了先序列化到临时 byte[] 再拷贝的额外分配。
 
 TCP 字节流定帧无非三种办法，jaws 用的是第三种：
 
-| 方式 | 帧边界依据 | Netty 现成实现 |
-|---|---|---|
-| 固定长度 | 写死 N 字节 | `FixedLengthFrameDecoder` |
-| 分隔符 | 特殊字节序列 | `DelimiterBasedFrameDecoder` |
+| 方式         | 帧边界依据                | Netty 现成实现                 |
+|--------------|---------------------------|--------------------------------|
+| 固定长度     | 写死 N 字节               | `FixedLengthFrameDecoder`      |
+| 分隔符       | 特殊字节序列              | `DelimiterBasedFrameDecoder`   |
 | **长度字段** | **header 携带 body 长度** | `LengthFieldBasedFrameDecoder` |
 
 ## 三、职责划分：Netty 不知道一帧多长
@@ -64,10 +64,10 @@ while (in.isReadable()) {
 
 `NettyDecoder` 中有两处半包检查，对应两种不完整形态：
 
-| 检查 | 场景 | 处理方式 |
-|---|---|---|
-| `readableBytes() < HEADER_LENGTH` | header 本身被拆包（连 16 字节都没到齐） | 直接 return；此时尚未动读指针，无需 reset |
-| `readableBytes() < bodyLength` | header 完整但 body 被拆包 | 已消费 16 字节，必须 `resetReaderIndex()` 回退后 return |
+| 检查                              | 场景                                    | 处理方式                                                |
+|-----------------------------------|-----------------------------------------|---------------------------------------------------------|
+| `readableBytes() < HEADER_LENGTH` | header 本身被拆包（连 16 字节都没到齐） | 直接 return；此时尚未动读指针，无需 reset               |
+| `readableBytes() < bodyLength`    | header 完整但 body 被拆包               | 已消费 16 字节，必须 `resetReaderIndex()` 回退后 return |
 
 第二处的关键配套是指针管理：读 header 前先 `markReaderIndex()` 把帧起点存为书签，发现 body 不齐时 `resetReaderIndex()` 精确回退，保证这一帧的字节原封不动留在缓冲区。
 
@@ -133,11 +133,11 @@ jaws 的 HTTP/2 传输（http2/wire）不走 NettyDecoder，pipeline 是（[Abst
 
 ### 8.3 收束
 
-| 层 | 边界依据 | 谁处理 |
-|---|---|---|
-| TCP 字节流 → HTTP/2 帧 | 9B 帧头 length | Netty `Http2FrameCodec` |
-| 帧 → 流（多路复用分离） | streamId | Netty `Http2MultiplexHandler` |
-| 帧 → unary 消息 | END_STREAM + 累积 | jaws `Http2StreamServerHandler` |
-| 帧 → streaming item | 一帧一 item 约定 | jaws `Http2StreamCodec`（无重组） |
+| 层                      | 边界依据          | 谁处理                            |
+|-------------------------|-------------------|-----------------------------------|
+| TCP 字节流 → HTTP/2 帧  | 9B 帧头 length    | Netty `Http2FrameCodec`           |
+| 帧 → 流（多路复用分离） | streamId          | Netty `Http2MultiplexHandler`     |
+| 帧 → unary 消息         | END_STREAM + 累积 | jaws `Http2StreamServerHandler`   |
+| 帧 → streaming item     | 一帧一 item 约定  | jaws `Http2StreamCodec`（无重组） |
 
 一个隐含边界：逐帧 decodeItem 的约定要求 item 不超过 maxFrameSize（默认 16KB）——超大 item 会被 Netty 远端流控拆成多帧，逐帧解码就会失败；若要支持超大 item，需像 gRPC 那样加长度前缀做跨帧重组。

@@ -12,64 +12,64 @@ harbor 的定位有两面：**对内自证 wire 协议**（拿一个真实的注
 
 harbor 刻意采用 Nacos 的概念名，使得「读完 harbor 再去读 Nacos」应该是零障碍的。
 
-| harbor | Nacos 对应（类 / 概念） | 为什么是这个名字 |
-|---|---|---|
-| `ClientSession` | `naming` v2 的 `ConnectionBasedClient` | 一条连接即一个客户端实体，不是「实例列表的容器」 |
-| `ClientSession.nativeClient`（`final`） | `ConnectionBasedClient.isNative`（`final`） | 原生/副本身份出生定死，永不在生命周期中翻转 |
-| `lastRenewTime` | `ConnectionBasedClient.lastRenewTime`（**同名**，仅 `isNative=false` 有意义） | 曾名 `lastOwnerConfirmedTime`，为消除与 Nacos 的读差改用对方名字；推进它的动作现叫 `onRenew()`——`renew` 是否成立只看「重建这份备份是否合理」，与信号源自 owner 还是本节点无关，故方法名不再背 owner/confirmed 主语，不变式改由调用点与回归测试守 |
-| `isReplicaOrphaned(now, tol)` | `Client.isExpire(now)` | 过期判据挂在 Client 上，且只判副本 |
-| `ClientSession.connectionId`、两张反向索引的 `Set<String> connectionIds`、`ClientSyncData`/`ClientVerifyInfo` 的 `connectionId` 字段 | `Client.getClientId()` 返回 `connectionId`；载荷里叫 `clientId` | 值就是一个 TCP 连接的 id，"client" 正是让 harbor 早期退回按 IP 匹配的那个词；载荷只在 harbor 节点之间流转，故一并改名，见 §3.10 |
-| `recalculateRevision()` | `AbstractClient.recalculateRevision()` | 同名；语义有偏离，见 §3.1 |
-| `PushDelayTaskEngine` | `push/v2` 的 `PushDelayTaskExecuteEngine` | 服务级合并的推送延迟引擎 |
-| `ConnectionCleanup.cleanup()` | `ConnectionBasedClientManager.clientDisconnected(clientId)` | 关闭动作的唯一事务入口 |
-| `HealthCheckScheduler` 的巡检 | `ExpiredClientCleaner.run()` | 巡检只是「复用同一个事务入口」，不另写一套清理 |
-| `ConnectionManager`（连接记录 + 活性戳 + client session + 推送出口，四合一） | `core/remote/ConnectionManager`（**只有连接注册表与活性**：`connections`/`register`/`unregister`/`refreshActiveTime`，每 3s 的巡检只 `doEject` 连接） | 名字撞了，**层级与数据域都不同**：见 §2.5 与 §3.9 |
-| —（同上，语义那一半） | `ConnectionBasedClientManager.clients`，走 `ClientManager` 接口，且该类 `extends ClientConnectionEventListener` | 「连接」与「客户端」在 Nacos 分属两个模块，靠事件解耦 |
-| —（同上，推送那一半） | `Connection implements Requester` + `RpcPushService`（`pushWithCallback`/`pushWithoutAck`） | 写出能力长在连接对象上，下推另有统一入口 |
-| `ClientSyncData` | `core/v2/client` 的 `ClientSyncData`（**同名同职责**） | 复制单元是 client 级；Nacos 字段为 `clientId + attributes + namespaces/groupNames/serviceNames + instancePublishInfos + batchInstanceData`，harbor 把三段式服务名并成一个 `serviceKey`；订阅关系两侧都**不出网**（见 §3.8） |
-| `ClientVerifyInfo` | `DistroClientVerifyInfo` | 对账只带 `(clientId, revision)` 两个字段 |
-| `onSnapshot()` 返回 `List<ClientSyncData>` | `DistroClientDataProcessor.getDatumSnapshot()` → `ClientSyncDatumSnapshot` | 启动加载 = 一次性全量快照，逐 client 构造 |
-| `WireHarborNodeTransport` | `DistroClientTransportAgent` | 节点间传输是一个可替换的 agent 薄层 |
-| wire 的 `Request.request` 一元 + bidi 推送 | `nacos_grpc_service.proto`：`service Request{rpc request(Payload) returns(Payload)}`、`service BiRequestStream{rpc requestBiStream(stream…) returns(stream…)}` | 注册中心 RPC 面只有这两种形态，见 §5 |
-| `conn_cleanup` 写入父通道属性 → 调用上下文 | `Connection.getMetaInfo().getConnectionId()` | 连接 ID 要能在每一次调用中被业务侧拿到 |
-| `RaftNode` / `RaftLog` / `RaftStorage` | JRaft `NodeImpl` / `LogManager` / `RaftMetaStorage`+`LogStorage`+`SnapshotStorage` | 自研最小 Raft，不引 SOFA JRaft；精读见 `doc/registry/harbor-raft.md` |
-| `NamingStateMachine` / `NamingCommand` | Nacos `NacosStateMachine` / `WriteRequest`（ADD/DELETE/CHANGE） | CP 命令回放到内存索引；四种操作 REGISTER/DEREGISTER/HEALTH/NOOP |
-| `ClientSession.persistent(clientId)` | `IpPortBasedClient`（`isEphemeral()=false`） | 持久身份出生定死，与连接无关；clientId = `ip:port#persistent`（Nacos 为 `#false`，刻意偏离见 harbor-raft.md §7） |
-| `PersistentHealthProbe` + HEALTH 命令 | `HealthCheckTaskV2`+`TcpHealthCheckProcessor` + `PersistentHealthStatusSynchronizer` | 服务端主动 TCP 探活，翻转经 Raft 复制——healthy 是 CP 数据；harbor 收紧为 leader-only |
+| harbor                                                                                                                               | Nacos 对应（类 / 概念）                                                                                                                                        | 为什么是这个名字                                                                                                                                                                                                                                 |
+|--------------------------------------------------------------------------------------------------------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `ClientSession`                                                                                                                      | `naming` v2 的 `ConnectionBasedClient`                                                                                                                         | 一条连接即一个客户端实体，不是「实例列表的容器」                                                                                                                                                                                                 |
+| `ClientSession.nativeClient`（`final`）                                                                                              | `ConnectionBasedClient.isNative`（`final`）                                                                                                                    | 原生/副本身份出生定死，永不在生命周期中翻转                                                                                                                                                                                                      |
+| `lastRenewTime`                                                                                                                      | `ConnectionBasedClient.lastRenewTime`（**同名**，仅 `isNative=false` 有意义）                                                                                  | 曾名 `lastOwnerConfirmedTime`，为消除与 Nacos 的读差改用对方名字；推进它的动作现叫 `onRenew()`——`renew` 是否成立只看「重建这份备份是否合理」，与信号源自 owner 还是本节点无关，故方法名不再背 owner/confirmed 主语，不变式改由调用点与回归测试守 |
+| `isReplicaOrphaned(now, tol)`                                                                                                        | `Client.isExpire(now)`                                                                                                                                         | 过期判据挂在 Client 上，且只判副本                                                                                                                                                                                                               |
+| `ClientSession.connectionId`、两张反向索引的 `Set<String> connectionIds`、`ClientSyncData`/`ClientVerifyInfo` 的 `connectionId` 字段 | `Client.getClientId()` 返回 `connectionId`；载荷里叫 `clientId`                                                                                                | 值就是一个 TCP 连接的 id，"client" 正是让 harbor 早期退回按 IP 匹配的那个词；载荷只在 harbor 节点之间流转，故一并改名，见 §3.10                                                                                                                  |
+| `recalculateRevision()`                                                                                                              | `AbstractClient.recalculateRevision()`                                                                                                                         | 同名；语义有偏离，见 §3.1                                                                                                                                                                                                                        |
+| `PushDelayTaskEngine`                                                                                                                | `push/v2` 的 `PushDelayTaskExecuteEngine`                                                                                                                      | 服务级合并的推送延迟引擎                                                                                                                                                                                                                         |
+| `ConnectionCleanup.cleanup()`                                                                                                        | `ConnectionBasedClientManager.clientDisconnected(clientId)`                                                                                                    | 关闭动作的唯一事务入口                                                                                                                                                                                                                           |
+| `HealthCheckScheduler` 的巡检                                                                                                        | `ExpiredClientCleaner.run()`                                                                                                                                   | 巡检只是「复用同一个事务入口」，不另写一套清理                                                                                                                                                                                                   |
+| `ConnectionManager`（连接记录 + 活性戳 + client session + 推送出口，四合一）                                                         | `core/remote/ConnectionManager`（**只有连接注册表与活性**：`connections`/`register`/`unregister`/`refreshActiveTime`，每 3s 的巡检只 `doEject` 连接）          | 名字撞了，**层级与数据域都不同**：见 §2.5 与 §3.9                                                                                                                                                                                                |
+| —（同上，语义那一半）                                                                                                                | `ConnectionBasedClientManager.clients`，走 `ClientManager` 接口，且该类 `extends ClientConnectionEventListener`                                                | 「连接」与「客户端」在 Nacos 分属两个模块，靠事件解耦                                                                                                                                                                                            |
+| —（同上，推送那一半）                                                                                                                | `Connection implements Requester` + `RpcPushService`（`pushWithCallback`/`pushWithoutAck`）                                                                    | 写出能力长在连接对象上，下推另有统一入口                                                                                                                                                                                                         |
+| `ClientSyncData`                                                                                                                     | `core/v2/client` 的 `ClientSyncData`（**同名同职责**）                                                                                                         | 复制单元是 client 级；Nacos 字段为 `clientId + attributes + namespaces/groupNames/serviceNames + instancePublishInfos + batchInstanceData`，harbor 把三段式服务名并成一个 `serviceKey`；订阅关系两侧都**不出网**（见 §3.8）                      |
+| `ClientVerifyInfo`                                                                                                                   | `DistroClientVerifyInfo`                                                                                                                                       | 对账只带 `(clientId, revision)` 两个字段                                                                                                                                                                                                         |
+| `onSnapshot()` 返回 `List<ClientSyncData>`                                                                                           | `DistroClientDataProcessor.getDatumSnapshot()` → `ClientSyncDatumSnapshot`                                                                                     | 启动加载 = 一次性全量快照，逐 client 构造                                                                                                                                                                                                        |
+| `WireHarborNodeTransport`                                                                                                            | `DistroClientTransportAgent`                                                                                                                                   | 节点间传输是一个可替换的 agent 薄层                                                                                                                                                                                                              |
+| wire 的 `Request.request` 一元 + bidi 推送                                                                                           | `nacos_grpc_service.proto`：`service Request{rpc request(Payload) returns(Payload)}`、`service BiRequestStream{rpc requestBiStream(stream…) returns(stream…)}` | 注册中心 RPC 面只有这两种形态，见 §5                                                                                                                                                                                                             |
+| `conn_cleanup` 写入父通道属性 → 调用上下文                                                                                           | `Connection.getMetaInfo().getConnectionId()`                                                                                                                   | 连接 ID 要能在每一次调用中被业务侧拿到                                                                                                                                                                                                           |
+| `RaftNode` / `RaftLog` / `RaftStorage`                                                                                               | JRaft `NodeImpl` / `LogManager` / `RaftMetaStorage`+`LogStorage`+`SnapshotStorage`                                                                             | 自研最小 Raft，不引 SOFA JRaft；精读见 `doc/registry/harbor-raft.md`                                                                                                                                                                             |
+| `NamingStateMachine` / `NamingCommand`                                                                                               | Nacos `NacosStateMachine` / `WriteRequest`（ADD/DELETE/CHANGE）                                                                                                | CP 命令回放到内存索引；四种操作 REGISTER/DEREGISTER/HEALTH/NOOP                                                                                                                                                                                  |
+| `ClientSession.persistent(clientId)`                                                                                                 | `IpPortBasedClient`（`isEphemeral()=false`）                                                                                                                   | 持久身份出生定死，与连接无关；clientId = `ip:port#persistent`（Nacos 为 `#false`，刻意偏离见 harbor-raft.md §7）                                                                                                                                 |
+| `PersistentHealthProbe` + HEALTH 命令                                                                                                | `HealthCheckTaskV2`+`TcpHealthCheckProcessor` + `PersistentHealthStatusSynchronizer`                                                                           | 服务端主动 TCP 探活，翻转经 Raft 复制——healthy 是 CP 数据；harbor 收紧为 leader-only                                                                                                                                                             |
 
 ## 2. 同源决策：照做的机制与默认值出处
 
-| 机制 | Nacos 默认值 | harbor 值（类） |
-|---|---|---|
-| 巡检节拍 | `DEFAULT_HEART_BEAT_INTERVAL = 5s`（`Constants`、`SwitchDomain`） | `CHECK_INTERVAL_MS = 5_000`（`HealthCheckScheduler`） |
-| 不健康阈值（保留但标记） | `DEFAULT_HEART_BEAT_TIMEOUT = 15s`（`Constants`、`UnhealthyInstanceChecker`） | `INSTANCE_UNHEALTHY_TIMEOUT_MS = 15_000`（`HealthCheckScheduler`） |
-| 副本回收阈值（owner 静默） | `DEFAULT_CLIENT_EXPIRED_TIME = 3min`（`ClientConstants`） | `SYNCED_SESSION_TIMEOUT_MS = 180_000`（`HealthCheckScheduler`；A1 已移除 per-instance 180s 过期档，死连接由 90s 看门狗注销） |
-| verify 周期 | `DEFAULT_DATA_VERIFY_INTERVAL_MILLISECONDS = 5000`（`DistroConstants`） | `VERIFY_INTERVAL_MS = 5000`（`DistroProtocol`） |
-| 启动加载重试 | `DEFAULT_DATA_LOAD_RETRY_DELAY_MILLISECONDS = 30000`（`DistroConstants`） | `LOAD_RETRY_DELAY_MS = 30_000`（`DistroProtocol`） |
-| 推送失败重试固定延迟（非指数） | `DEFAULT_PUSH_TASK_RETRY_DELAY = 1000`（`PushConstants`） | `RETRY_DELAY_MS = 1000`（`PushDelayTaskEngine`） |
-| 延迟合并的「同键合一任务 + 到点重读」 | `NacosDelayTaskExecuteEngine.addTask` → `newTask.merge(existTask)`；`DistroDelayTask.merge` 保旧动作 | `pending.computeIfAbsent` + 到点 `buildClientSyncData` 重读当前全量幂等推（`DistroProtocol`） |
-| verify 不一致 → **owner 定向重推**（不是去 peer 拉） | `DistroClientDataProcessor.syncToTarget(distroKey, ADD, targetServer, 0L)` | `resyncToPeer(peer, clientIds)`（`DistroProtocol`） |
-| 健康判定权只属于持有连接的节点，副本只显示不判定 | `ConnectionBasedClientManager.isResponsibleClient(client)` 随两个事件外发 | `reconcileHealth` 只遍历本节点持有的 `ConnectionRecord`（副本无记录 → 天然不判定），翻转经 `healthFlipHandler` 外发（`ServiceStorage`） |
-| 广播「当前全量 + 幂等收敛」，无应用层 ack | `NotifySubscriberResponse extends Response`，**无任何字段** | 每次重读当前全量，不缓存旧 payload（`PushDelayTaskEngine` 类注释） |
-| 空闲保活 = `HealthCheckRequest`，触发条件是「闲置够久」而非固定定时器 | 默认 `connectionKeepAlive = 5000`（`DefaultGrpcClientConfig`）；`reconnectionSignal.poll(keepAlive)` 超时后比对 `lastActiveTimeStamp` 才发（`RpcClient`） | 5s 巡检 + 90s 连接静默判死（`HealthCheckScheduler`） |
-| HTTP/2 PING 只是「无应用层心跳时」的兜底 | `channelKeepAlive = 6*60*1000`（`DefaultGrpcClientConfig`，用于 `GrpcClient`） | 不依赖 PING 做活性判定，PING strike 语义归 core |
-| 只有 owner 才对外 advertise 对账数据 | `getVerifyData()` 内 `if (clientManager.isResponsibleClient(client))` 才入列（`DistroClientDataProcessor`） | `runVerifyTask` 只遍历 `allNativeClientSessions()`（`DistroProtocol`） |
-| 持久实例走 CP，Distro 不碰它 | 持久实例走 Raft CP（`consistency` 模块），naming v2 的 `ConnectionBasedClient.isEphemeral()` 恒 true；快照与对账构造时 `!client.isEphemeral()` 直接跳过（`DistroClientDataProcessor`） | 已实现：自研 Raft（`RaftNode` + `NamingStateMachine`），Distro 同步/快照同样跳过持久 session；精读见 `doc/registry/harbor-raft.md` |
+| 机制                                                                  | Nacos 默认值                                                                                                                                                                           | harbor 值（类）                                                                                                                         |
+|-----------------------------------------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------|
+| 巡检节拍                                                              | `DEFAULT_HEART_BEAT_INTERVAL = 5s`（`Constants`、`SwitchDomain`）                                                                                                                      | `CHECK_INTERVAL_MS = 5_000`（`HealthCheckScheduler`）                                                                                   |
+| 不健康阈值（保留但标记）                                              | `DEFAULT_HEART_BEAT_TIMEOUT = 15s`（`Constants`、`UnhealthyInstanceChecker`）                                                                                                          | `INSTANCE_UNHEALTHY_TIMEOUT_MS = 15_000`（`HealthCheckScheduler`）                                                                      |
+| 副本回收阈值（owner 静默）                                            | `DEFAULT_CLIENT_EXPIRED_TIME = 3min`（`ClientConstants`）                                                                                                                              | `SYNCED_SESSION_TIMEOUT_MS = 180_000`（`HealthCheckScheduler`；A1 已移除 per-instance 180s 过期档，死连接由 90s 看门狗注销）            |
+| verify 周期                                                           | `DEFAULT_DATA_VERIFY_INTERVAL_MILLISECONDS = 5000`（`DistroConstants`）                                                                                                                | `VERIFY_INTERVAL_MS = 5000`（`DistroProtocol`）                                                                                         |
+| 启动加载重试                                                          | `DEFAULT_DATA_LOAD_RETRY_DELAY_MILLISECONDS = 30000`（`DistroConstants`）                                                                                                              | `LOAD_RETRY_DELAY_MS = 30_000`（`DistroProtocol`）                                                                                      |
+| 推送失败重试固定延迟（非指数）                                        | `DEFAULT_PUSH_TASK_RETRY_DELAY = 1000`（`PushConstants`）                                                                                                                              | `RETRY_DELAY_MS = 1000`（`PushDelayTaskEngine`）                                                                                        |
+| 延迟合并的「同键合一任务 + 到点重读」                                 | `NacosDelayTaskExecuteEngine.addTask` → `newTask.merge(existTask)`；`DistroDelayTask.merge` 保旧动作                                                                                   | `pending.computeIfAbsent` + 到点 `buildClientSyncData` 重读当前全量幂等推（`DistroProtocol`）                                           |
+| verify 不一致 → **owner 定向重推**（不是去 peer 拉）                  | `DistroClientDataProcessor.syncToTarget(distroKey, ADD, targetServer, 0L)`                                                                                                             | `resyncToPeer(peer, clientIds)`（`DistroProtocol`）                                                                                     |
+| 健康判定权只属于持有连接的节点，副本只显示不判定                      | `ConnectionBasedClientManager.isResponsibleClient(client)` 随两个事件外发                                                                                                              | `reconcileHealth` 只遍历本节点持有的 `ConnectionRecord`（副本无记录 → 天然不判定），翻转经 `healthFlipHandler` 外发（`ServiceStorage`） |
+| 广播「当前全量 + 幂等收敛」，无应用层 ack                             | `NotifySubscriberResponse extends Response`，**无任何字段**                                                                                                                            | 每次重读当前全量，不缓存旧 payload（`PushDelayTaskEngine` 类注释）                                                                      |
+| 空闲保活 = `HealthCheckRequest`，触发条件是「闲置够久」而非固定定时器 | 默认 `connectionKeepAlive = 5000`（`DefaultGrpcClientConfig`）；`reconnectionSignal.poll(keepAlive)` 超时后比对 `lastActiveTimeStamp` 才发（`RpcClient`）                              | 5s 巡检 + 90s 连接静默判死（`HealthCheckScheduler`）                                                                                    |
+| HTTP/2 PING 只是「无应用层心跳时」的兜底                              | `channelKeepAlive = 6*60*1000`（`DefaultGrpcClientConfig`，用于 `GrpcClient`）                                                                                                         | 不依赖 PING 做活性判定，PING strike 语义归 core                                                                                         |
+| 只有 owner 才对外 advertise 对账数据                                  | `getVerifyData()` 内 `if (clientManager.isResponsibleClient(client))` 才入列（`DistroClientDataProcessor`）                                                                            | `runVerifyTask` 只遍历 `allNativeClientSessions()`（`DistroProtocol`）                                                                  |
+| 持久实例走 CP，Distro 不碰它                                          | 持久实例走 Raft CP（`consistency` 模块），naming v2 的 `ConnectionBasedClient.isEphemeral()` 恒 true；快照与对账构造时 `!client.isEphemeral()` 直接跳过（`DistroClientDataProcessor`） | 已实现：自研 Raft（`RaftNode` + `NamingStateMachine`），Distro 同步/快照同样跳过持久 session；精读见 `doc/registry/harbor-raft.md`      |
 
 ## 2.5 节点内的两种拓扑角色：分片层与全集群层
 
 判据只有一条：**这个事实除了本节点，别的节点能不能答。** 能答的必然全集群复制，不能答的就是分片。
 
-| 容器 | 角色 | 写入口 | 为什么归这一类 |
-|---|---|---|---|
-| `ConnectionManager.connections` | 分片 | `register`（仅 `ConnectionSetupRequest` 之后） | 它不是「跟着分片走」，它就是分片归属这件事的定义 |
-| `ConnectionRecord.lastActiveTime`（`AtomicLong`） | 分片 | `refreshActiveTime`（门面转发到记录自身） | 活性只有持有 TCP 的节点观测得到；看门狗 `removeStaleConnections` 只摘这一层，判据长在记录上（`isStale`） |
-| `ServiceStorage.subscriberIndexes` | 分片 | `addSubscriber` | 订阅只在本地；副本永不进这里（§3.8 收回的就是这一条） |
-| `clientSessions` 的 **native** 部分 | **本体** | `register` | 既非备份也非分片：我这个 shard 的权威写侧就在这里发生 |
-| `clientSessions` 的 **synced** 部分 | 备份 | `putClientSession` | 别人 shard 的只读副本，供本地答路由查询 |
-| `clientSessions` 的 **persistent** 部分 | 全集群（CP 复制） | 仅 raft apply 线程（`registerPersistentInstance` 等） | 担保来自 Raft 多数派而非 owner 外推；无 `ConnectionRecord`，活性层结构性看不见它，健康由 leader 探测经 HEALTH 命令翻转 |
-| `ServiceStorage.publisherIndexes` | 全集群 | 本地注册 + 副本落地两处 | 任何节点都要能回答任意服务的查询 |
-| `ServiceStorage.serviceDataIndexes` | 全集群（派生缓存） | 随写路径失效重建 | 由全集群数据算出，自然也是全量域 |
+| 容器                                              | 角色               | 写入口                                                | 为什么归这一类                                                                                                         |
+|---------------------------------------------------|--------------------|-------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------|
+| `ConnectionManager.connections`                   | 分片               | `register`（仅 `ConnectionSetupRequest` 之后）        | 它不是「跟着分片走」，它就是分片归属这件事的定义                                                                       |
+| `ConnectionRecord.lastActiveTime`（`AtomicLong`） | 分片               | `refreshActiveTime`（门面转发到记录自身）             | 活性只有持有 TCP 的节点观测得到；看门狗 `removeStaleConnections` 只摘这一层，判据长在记录上（`isStale`）               |
+| `ServiceStorage.subscriberIndexes`                | 分片               | `addSubscriber`                                       | 订阅只在本地；副本永不进这里（§3.8 收回的就是这一条）                                                                  |
+| `clientSessions` 的 **native** 部分               | **本体**           | `register`                                            | 既非备份也非分片：我这个 shard 的权威写侧就在这里发生                                                                  |
+| `clientSessions` 的 **synced** 部分               | 备份               | `putClientSession`                                    | 别人 shard 的只读副本，供本地答路由查询                                                                                |
+| `clientSessions` 的 **persistent** 部分           | 全集群（CP 复制）  | 仅 raft apply 线程（`registerPersistentInstance` 等） | 担保来自 Raft 多数派而非 owner 外推；无 `ConnectionRecord`，活性层结构性看不见它，健康由 leader 探测经 HEALTH 命令翻转 |
+| `ServiceStorage.publisherIndexes`                 | 全集群             | 本地注册 + 副本落地两处                               | 任何节点都要能回答任意服务的查询                                                                                       |
+| `ServiceStorage.serviceDataIndexes`               | 全集群（派生缓存） | 随写路径失效重建                                      | 由全集群数据算出，自然也是全量域                                                                                       |
 
 于是基数关系是确定的：`|connections| = 我的 shard 大小`，而 `|clientSessions| = 全集群连接数 ≥ 前者`——两张表共用 `connectionId` 键空间，**域却不同**。
 
@@ -210,31 +210,31 @@ Nacos 的推送是「变更驱动」的：`PushDelayTaskExecuteEngine` 只在服
 
 `jaws-harbor` 的主干测试类各自钉住一条 Nacos 语义，类名就是命题：
 
-| 测试 | 钉住的语义 |
-|---|---|
-| `EphemeralHealthTierTest` | 连接静默 15s 标不健康且保留、连接恢复活动则 reconcile 回健康（活性驱动，双向） |
-| `SyncedHealthAuthorityTest` | 健康只由持有连接的节点判定，副本只显示（§2/§3.2） |
-| `SyncedSessionReclamationTest` | 孤儿副本回收判据是 owner 沉默、不被本地改动赦免；零变更副本仅靠 5s verify 匹配续期即跨窗存活（§3.3 删 owner 重推后唯一周期信号）；副本侧 CHANGE 只在 revision 变时通知本地订阅者、幂等 resync 不推；副本被收时若仍有存活订阅者则播报（§3.13） |
-| `SubscriptionStaysLocalTest` | 订阅不出网：载荷不含订阅、副本永不进推送索引（§3.8） |
-| `WatchdogClosureTest` | 快照必须在摘除 session 之前取，否则漏发 DELETE |
-| `NotifyOnChangeOnlyTest` | 只为真实数据变化播报：巡检与退订不触发全量重推；空服务退役静默（发向零订阅者的空推已删），存活者的空列表由 `announceChange` 推（§3.13） |
-| `PushDelayTaskEngineTest` | 服务级合并 + 到点重读当前全量 + 连接已断则 skip |
-| `HarborDistroProtocolTest` / `HarborDistroClusterTest` | verify 不一致 → owner 定向重推的修复方向 |
-| `ClusterFilterSemanticsTest` | `cluster` 白名单与 `healthyOnly` 是**读投影**而非装饰：query 与订阅响应丢 disabled、推送保留 disabled（让订阅者知道自己那台退了服务）；`clusterName` 要能穿过注册与投影往返 |
-| `ServiceListPagingSemanticsTest` | `pageNo/pageSize` 真分页（1-based、越界回空、尾页截断），而 `count` 是整个匹配集大小——页不满不等于还有下一页 |
-| `CapabilityBoundaryTest` | 范围外的请求要读成「能力边界」而不是「handler 丢了」：fuzzy watch（含 config fuzzy watch）走显式不支持，未知 token 仍报 unknown；持久实例的边界已迁移——`PersistentInstanceRequest` 走 CP 提交成功、持久注册活过发送它的连接，而 `InstanceRequest` 带 `ephemeral=false` 仍先拒后写（那会静默降级成连接所有物） |
-| `raft/RaftLogTest` / `raft/RaftStorageTest` | Log Matching（冲突截断/幂等重发/快照边界）与持久化时序（term/vote 重开存活、撕裂尾行丢弃、快照往返） |
-| `raft/RaftNodeTest` | 算法本体（内存 transport）：单节点立即自选、三节点单 leader 全复制、leader 死亡重选、分区 leader 不能独自 commit 且愈合后 stepDown、落后 follower 经 InstallSnapshot 追上 |
-| `HarborPersistentInstanceTest` / `HarborPersistentClusterTest` | CP 端到端：注册/注销走日志、混用双向拒、同 dataDir 重启恢复、探测翻转健康；3 节点真 wire 的 follower 转发复制与 leader failover（精读见 `doc/registry/harbor-raft.md`） |
-| `ClusterGuardSemanticsTest` | 单端口下集群面只认成员地址（§5）：三个 Distro 入口对非成员来源一律拒，且**断言拒因文本而非只断言失败**（无守卫时畸形 body 也会回 `success=false`，只看标志会为错误的理由变绿）；同一来源在命名面必须照旧放行——只挡集群面才叫守卫，全挡就成了防火墙 |
-| `HandshakeSemanticsTest` | 原生 client 建连必须先做 `ServerCheckRequest` 一元握手：黑盒测不出它被跳过（bidi 的 setup 用同一个 per-TCP id 顺带就把连接注册了），所以钉在 `HarborServer.answeredServerChecks()` 这个计数上——新鲜节点从 0 到 1 |
-| `ConfigCenterTest` / `ConfigRaftClusterTest` | config 与持久实例同走一个 Raft group：真 nacos-client 发布/查询/删除、删除-as-null（钉 errorCode=300 与 namespace-transfer）、同 port+dataDir 重启后已提交配置仍在；3 节点 follower 收 HTTP 写 → 全节点收敛，监听者挂非写入节点也收得到推送（精读见 `doc/registry/harbor-raft.md`） |
-| `client/HarborClientConfigTest` | 原生 SDK config 面：晚订阅拿当前值、unlisten 后 redo 收集、重连以持有 md5 回放 listen——变更仍到达且无变更不重复回调 |
-| `StaleStreamClosureTest` | 关闭事务按**流身份**守卫：连接标识是 TCP 连接，同通道重连会复用同一个 id，迟到的旧流 END 不许拆掉刚建立的新会话（否则客户端重放回来的实例被莫名抹掉） |
-| `client/NodeSelectionTest` | 起点在节点列表里**随机**（对齐 `NamingServerListManager.start()` 的 `currentIndex.set(random)`）：上百个 provider 进程不该全压列表第一项、等它挂了才散开；候选顺序从游标走而非从顶部重数 |
-| `ClientFailoverSemanticsTest` | 恢复先探活当前节点（`HealthCheckRequest`，同 `RpcClient.reconnect` 请求失败前的 `healthCheck()` 短路）：节点还活着就只在那条通道上重开通知流、**不换 TCP 连接**，身份因此不变；探不到才按游标轮转换节点。挂掉的节点被接替后**重放自己的状态**：两个节点故意不 join 集群，所以第二台之所以有数据只可能是客户端自己搬过去的；只有一个地址且不可达时当场报错并点出那个地址（此处与 Nacos 有意不同：它 `while(!switchSuccess)` 无上限退避重试，harbor 选择响亮失败，长驻恢复交给 keepalive 下一轮） |
-| `ConnectResetSemanticsTest` | 服务端 `ConnectResetRequest` 双向契约：客户端先回 `ConnectResetResponse` 再重连重放；超时不回则由服务端自己跑关闭事务（对齐 Nacos `loadSingle` 的 3s 等 ack）；带 redirect 时整份状态搬到另一节点 |
-| `client/HarborClientTest` / `client/RedoDataTest` | 原生 client 的跨实现互证（自家 client 写、真 nacos-client 读，反之亦然）与 `RedoData` 三 bool 决策表 |
+| 测试                                                           | 钉住的语义                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+|----------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `EphemeralHealthTierTest`                                      | 连接静默 15s 标不健康且保留、连接恢复活动则 reconcile 回健康（活性驱动，双向）                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `SyncedHealthAuthorityTest`                                    | 健康只由持有连接的节点判定，副本只显示（§2/§3.2）                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `SyncedSessionReclamationTest`                                 | 孤儿副本回收判据是 owner 沉默、不被本地改动赦免；零变更副本仅靠 5s verify 匹配续期即跨窗存活（§3.3 删 owner 重推后唯一周期信号）；副本侧 CHANGE 只在 revision 变时通知本地订阅者、幂等 resync 不推；副本被收时若仍有存活订阅者则播报（§3.13）                                                                                                                                                                                                                                                   |
+| `SubscriptionStaysLocalTest`                                   | 订阅不出网：载荷不含订阅、副本永不进推送索引（§3.8）                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `WatchdogClosureTest`                                          | 快照必须在摘除 session 之前取，否则漏发 DELETE                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `NotifyOnChangeOnlyTest`                                       | 只为真实数据变化播报：巡检与退订不触发全量重推；空服务退役静默（发向零订阅者的空推已删），存活者的空列表由 `announceChange` 推（§3.13）                                                                                                                                                                                                                                                                                                                                                         |
+| `PushDelayTaskEngineTest`                                      | 服务级合并 + 到点重读当前全量 + 连接已断则 skip                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `HarborDistroProtocolTest` / `HarborDistroClusterTest`         | verify 不一致 → owner 定向重推的修复方向                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `ClusterFilterSemanticsTest`                                   | `cluster` 白名单与 `healthyOnly` 是**读投影**而非装饰：query 与订阅响应丢 disabled、推送保留 disabled（让订阅者知道自己那台退了服务）；`clusterName` 要能穿过注册与投影往返                                                                                                                                                                                                                                                                                                                     |
+| `ServiceListPagingSemanticsTest`                               | `pageNo/pageSize` 真分页（1-based、越界回空、尾页截断），而 `count` 是整个匹配集大小——页不满不等于还有下一页                                                                                                                                                                                                                                                                                                                                                                                    |
+| `CapabilityBoundaryTest`                                       | 范围外的请求要读成「能力边界」而不是「handler 丢了」：fuzzy watch（含 config fuzzy watch）走显式不支持，未知 token 仍报 unknown；持久实例的边界已迁移——`PersistentInstanceRequest` 走 CP 提交成功、持久注册活过发送它的连接，而 `InstanceRequest` 带 `ephemeral=false` 仍先拒后写（那会静默降级成连接所有物）                                                                                                                                                                                   |
+| `raft/RaftLogTest` / `raft/RaftStorageTest`                    | Log Matching（冲突截断/幂等重发/快照边界）与持久化时序（term/vote 重开存活、撕裂尾行丢弃、快照往返）                                                                                                                                                                                                                                                                                                                                                                                            |
+| `raft/RaftNodeTest`                                            | 算法本体（内存 transport）：单节点立即自选、三节点单 leader 全复制、leader 死亡重选、分区 leader 不能独自 commit 且愈合后 stepDown、落后 follower 经 InstallSnapshot 追上                                                                                                                                                                                                                                                                                                                       |
+| `HarborPersistentInstanceTest` / `HarborPersistentClusterTest` | CP 端到端：注册/注销走日志、混用双向拒、同 dataDir 重启恢复、探测翻转健康；3 节点真 wire 的 follower 转发复制与 leader failover（精读见 `doc/registry/harbor-raft.md`）                                                                                                                                                                                                                                                                                                                         |
+| `ClusterGuardSemanticsTest`                                    | 单端口下集群面只认成员地址（§5）：三个 Distro 入口对非成员来源一律拒，且**断言拒因文本而非只断言失败**（无守卫时畸形 body 也会回 `success=false`，只看标志会为错误的理由变绿）；同一来源在命名面必须照旧放行——只挡集群面才叫守卫，全挡就成了防火墙                                                                                                                                                                                                                                              |
+| `HandshakeSemanticsTest`                                       | 原生 client 建连必须先做 `ServerCheckRequest` 一元握手：黑盒测不出它被跳过（bidi 的 setup 用同一个 per-TCP id 顺带就把连接注册了），所以钉在 `HarborServer.answeredServerChecks()` 这个计数上——新鲜节点从 0 到 1                                                                                                                                                                                                                                                                                |
+| `ConfigCenterTest` / `ConfigRaftClusterTest`                   | config 与持久实例同走一个 Raft group：真 nacos-client 发布/查询/删除、删除-as-null（钉 errorCode=300 与 namespace-transfer）、同 port+dataDir 重启后已提交配置仍在；3 节点 follower 收 HTTP 写 → 全节点收敛，监听者挂非写入节点也收得到推送（精读见 `doc/registry/harbor-raft.md`）                                                                                                                                                                                                             |
+| `client/HarborClientConfigTest`                                | 原生 SDK config 面：晚订阅拿当前值、unlisten 后 redo 收集、重连以持有 md5 回放 listen——变更仍到达且无变更不重复回调                                                                                                                                                                                                                                                                                                                                                                             |
+| `StaleStreamClosureTest`                                       | 关闭事务按**流身份**守卫：连接标识是 TCP 连接，同通道重连会复用同一个 id，迟到的旧流 END 不许拆掉刚建立的新会话（否则客户端重放回来的实例被莫名抹掉）                                                                                                                                                                                                                                                                                                                                           |
+| `client/NodeSelectionTest`                                     | 起点在节点列表里**随机**（对齐 `NamingServerListManager.start()` 的 `currentIndex.set(random)`）：上百个 provider 进程不该全压列表第一项、等它挂了才散开；候选顺序从游标走而非从顶部重数                                                                                                                                                                                                                                                                                                        |
+| `ClientFailoverSemanticsTest`                                  | 恢复先探活当前节点（`HealthCheckRequest`，同 `RpcClient.reconnect` 请求失败前的 `healthCheck()` 短路）：节点还活着就只在那条通道上重开通知流、**不换 TCP 连接**，身份因此不变；探不到才按游标轮转换节点。挂掉的节点被接替后**重放自己的状态**：两个节点故意不 join 集群，所以第二台之所以有数据只可能是客户端自己搬过去的；只有一个地址且不可达时当场报错并点出那个地址（此处与 Nacos 有意不同：它 `while(!switchSuccess)` 无上限退避重试，harbor 选择响亮失败，长驻恢复交给 keepalive 下一轮） |
+| `ConnectResetSemanticsTest`                                    | 服务端 `ConnectResetRequest` 双向契约：客户端先回 `ConnectResetResponse` 再重连重放；超时不回则由服务端自己跑关闭事务（对齐 Nacos `loadSingle` 的 3s 等 ack）；带 redirect 时整份状态搬到另一节点                                                                                                                                                                                                                                                                                               |
+| `client/HarborClientTest` / `client/RedoDataTest`              | 原生 client 的跨实现互证（自家 client 写、真 nacos-client 读，反之亦然）与 `RedoData` 三 bool 决策表                                                                                                                                                                                                                                                                                                                                                                                            |
 
 ## 5. 已知边界（不是偏离，是尚未做）
 
@@ -262,13 +262,13 @@ harbor 的定位决定了它不能只靠自证。**自测全绿 ≠ 协议互通
 
 两条腿等价性的实测记录（一台 `harbor-standalone`，先后跑 `harbor` 与 `harborx`，服务端日志按事件签名归一化后分段比对；裸 diff 会被时间戳、connectionId、ip:port 淹没）：
 
-| 事件 | 原生腿 | nacos 腿 |
-|---|---|---|
-| `connection registered` | 2 | 2 |
-| `instance registered` / `instance deregistered`（两服务） | 2 / 2 | 2 / 2 |
-| `empty service cleaned`（退役） | 2 | 2 |
-| `bi-stream completed` / `connection removed` | 2 | 2 |
-| `ERROR` / `WARN` | 0 / 0 | 0 / 0 |
+| 事件                                                      | 原生腿 | nacos 腿 |
+|-----------------------------------------------------------|--------|----------|
+| `connection registered`                                   | 2      | 2        |
+| `instance registered` / `instance deregistered`（两服务） | 2 / 2  | 2 / 2    |
+| `empty service cleaned`（退役）                           | 2      | 2        |
+| `bi-stream completed` / `connection removed`              | 2      | 2        |
+| `ERROR` / `WARN`                                          | 0 / 0  | 0 / 0    |
 
 **命名链路无差异**，两边业务调用同样跑通。三处差异都不构成缺功能：
 
@@ -284,12 +284,12 @@ harbor 的定位决定了它不能只靠自证。**自测全绿 ≠ 协议互通
 - **撞边界的方式很有代表性**：Dubbo 3.x 默认把 registry 地址同时当 config-center 与 metadata-center 派生（yml 里查不到，行为上存在），于是一分钟内 `ConfigQueryRequest` 被拒 298 次、`ConfigPublishRequest` 269 次，provider 侧 115 行 `publish nacos metadata failed`（error code 1-37）。**不是配置写错，是我们声明不做的那一面被默认路径踩到了**。
 - **接入覆写清单**（逐项实测过）：
 
-  | 覆写 | 为什么 |
-  |---|---|
-  | `NACOS_SERVER_ADDR=127.0.0.1:19848` ＋ `-Dnacos.server.grpc.port.offset=0` | Harbor 只有一个端口，没有 Nacos 的「HTTP 口 ＋1000 = gRPC 口」约定 |
-  | `-Ddubbo.registry.use-as-config-center=false` `-Ddubbo.registry.use-as-metadata-center=false` | **只有这组有效**：实测把拒绝从 246 次/40s 打到 **0**、provider 错误 115→2 行 |
-  | `-Ddubbo.application.metadata-type=local` ＋ `-Ddubbo.metadata-report.report-*=false` | **不够**：实测 40s 内仍 246 次拒绝——洪峰来自 registry 派生的 config-center，不是 metadata-report |
-  | `-Dspring.cloud.sentinel.enabled=false`、`-Dspring.cloud.nacos.username=`/`password=` | Sentinel 会以 `data-id` 去拉配置规则；带 username/password 会让 nacos-client 周期性请求 HTTP 登录接口，而 Harbor 没有 HTTP 面 |
+  | 覆写                                                                                          | 为什么                                                                                                                        |
+  |-----------------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------|
+  | `NACOS_SERVER_ADDR=127.0.0.1:19848` ＋ `-Dnacos.server.grpc.port.offset=0`                    | Harbor 只有一个端口，没有 Nacos 的「HTTP 口 ＋1000 = gRPC 口」约定                                                            |
+  | `-Ddubbo.registry.use-as-config-center=false` `-Ddubbo.registry.use-as-metadata-center=false` | **只有这组有效**：实测把拒绝从 246 次/40s 打到 **0**、provider 错误 115→2 行                                                  |
+  | `-Ddubbo.application.metadata-type=local` ＋ `-Ddubbo.metadata-report.report-*=false`         | **不够**：实测 40s 内仍 246 次拒绝——洪峰来自 registry 派生的 config-center，不是 metadata-report                              |
+  | `-Dspring.cloud.sentinel.enabled=false`、`-Dspring.cloud.nacos.username=`/`password=`         | Sentinel 会以 `data-id` 去拉配置规则；带 username/password 会让 nacos-client 周期性请求 HTTP 登录接口，而 Harbor 没有 HTTP 面 |
 
 - Harbor 侧因此补了一条**日志聚合**（`RefusalMeter`）：同一被拒类型首条 WARN、窗口（60s）内只计数，下一条带上被吞的次数。实测同样不加 use-as 覆写的洪峰下，55s 内服务端日志从 ~570 行降到 **2 行**。这是"响亮拒绝"与"可运维"的取舍：边界说一次并给出量，而不是每秒重复一遍。
 
@@ -332,13 +332,13 @@ NamingGrpcClientProxy.doRegisterService
 
 ### 8.3 连接生命周期（客户端发 ↔ 期望服务端回）
 
-| 阶段 | nacos-client 发 | 期望服务端回 | 备注 |
-|---|---|---|---|
-| 建连握手 | `ServerCheckRequest`（一元 future stub，超时 `serverCheckTimeOut` 默认 3s） | `ServerCheckResponse`，含 **connectionId**（必需）+ `supportAbilityNegotiation` | 拿到 connectionId 才算连上 |
-| 打开 bidi | `ConnectionSetupRequest`（**在 bidi 流上**，带 clientVersion / labels / abilityTable / tenant） | 若协商：服务端推 `SetupAckRequest`，客户端回 `SetupAckResponse`；不协商则客户端 sleep 100ms 即过 | 服务端可省 SetupAck |
-| 空闲保活 | 无活动超过 `connectionKeepAlive`（默认 **5s**）时发 `HealthCheckRequest`（超时 3s） | `HealthCheckResponse`（success） | 失败→UNHEALTHY→重连 |
-| 服务端重定向 | — | `ConnectResetRequest`（带可选 serverIp/port） | 客户端回 `ConnectResetResponse` 并切服务器 |
-| 服务端探活 | — | `ClientDetectionRequest` | 客户端回 `ClientDetectionResponse` |
+| 阶段         | nacos-client 发                                                                                 | 期望服务端回                                                                                     | 备注                                       |
+|--------------|-------------------------------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------|--------------------------------------------|
+| 建连握手     | `ServerCheckRequest`（一元 future stub，超时 `serverCheckTimeOut` 默认 3s）                     | `ServerCheckResponse`，含 **connectionId**（必需）+ `supportAbilityNegotiation`                  | 拿到 connectionId 才算连上                 |
+| 打开 bidi    | `ConnectionSetupRequest`（**在 bidi 流上**，带 clientVersion / labels / abilityTable / tenant） | 若协商：服务端推 `SetupAckRequest`，客户端回 `SetupAckResponse`；不协商则客户端 sleep 100ms 即过 | 服务端可省 SetupAck                        |
+| 空闲保活     | 无活动超过 `connectionKeepAlive`（默认 **5s**）时发 `HealthCheckRequest`（超时 3s）             | `HealthCheckResponse`（success）                                                                 | 失败→UNHEALTHY→重连                        |
+| 服务端重定向 | —                                                                                               | `ConnectResetRequest`（带可选 serverIp/port）                                                    | 客户端回 `ConnectResetResponse` 并切服务器 |
+| 服务端探活   | —                                                                                               | `ClientDetectionRequest`                                                                         | 客户端回 `ClientDetectionResponse`         |
 
 - `lastActiveTimeStamp` 被**每次成功请求**和**每次服务端推送**刷新，不只是定时器。
 - 别混淆两层保活：上面这条 5s 是**应用层 `HealthCheckRequest`**；channel 级 HTTP/2 keepalive（`GrpcClient` `keepAliveTime` 默认 6min）是另一回事。
@@ -348,17 +348,17 @@ NamingGrpcClientProxy.doRegisterService
 
 `NamingGrpcClientProxy`（`client/.../naming/remote/gprc/`）所有调用走 `requestToServer(request, responseClass)`，成功判据 `ResponseCode.SUCCESS`（200）。
 
-| 客户端方法 | 发（metadata.type） | JSON body 里的 type | 期望响应 |
-|---|---|---|---|
-| `doRegisterService` | `InstanceRequest` | `registerInstance` | `InstanceResponse` / `Response` |
-| `doRegisterService`（`ephemeral=false` 且服务端声明能力） | `PersistentInstanceRequest` | `registerInstance` | `InstanceResponse`；能力开关见 §8.7，harbor 经 Raft CP 提交（`doc/registry/harbor-raft.md`） |
-| `doDeregisterService` | `InstanceRequest` | `deregisterInstance` | `Response` |
-| `doBatchRegisterService` | `BatchInstanceRequest` | `batchRegisterInstance` | `BatchInstanceResponse` |
-| `doSubscribe` | `SubscribeServiceRequest`（subscribe=true） | — | `SubscribeServiceResponse`（带 ServiceInfo） |
-| `doUnsubscribe` | `SubscribeServiceRequest`（subscribe=false） | — | `SubscribeServiceResponse` |
-| `queryService` | `ServiceQueryRequest` | — | `QueryServiceResponse` |
-| `getServiceList` | `ServiceListRequest` | — | `ServiceListResponse` |
-| 服务端推送 | `NotifySubscriberRequest`（server→client） | — | 客户端回 `NotifySubscriberResponse` |
+| 客户端方法                                                | 发（metadata.type）                          | JSON body 里的 type     | 期望响应                                                                                     |
+|-----------------------------------------------------------|----------------------------------------------|-------------------------|----------------------------------------------------------------------------------------------|
+| `doRegisterService`                                       | `InstanceRequest`                            | `registerInstance`      | `InstanceResponse` / `Response`                                                              |
+| `doRegisterService`（`ephemeral=false` 且服务端声明能力） | `PersistentInstanceRequest`                  | `registerInstance`      | `InstanceResponse`；能力开关见 §8.7，harbor 经 Raft CP 提交（`doc/registry/harbor-raft.md`） |
+| `doDeregisterService`                                     | `InstanceRequest`                            | `deregisterInstance`    | `Response`                                                                                   |
+| `doBatchRegisterService`                                  | `BatchInstanceRequest`                       | `batchRegisterInstance` | `BatchInstanceResponse`                                                                      |
+| `doSubscribe`                                             | `SubscribeServiceRequest`（subscribe=true）  | —                       | `SubscribeServiceResponse`（带 ServiceInfo）                                                 |
+| `doUnsubscribe`                                           | `SubscribeServiceRequest`（subscribe=false） | —                       | `SubscribeServiceResponse`                                                                   |
+| `queryService`                                            | `ServiceQueryRequest`                        | —                       | `QueryServiceResponse`                                                                       |
+| `getServiceList`                                          | `ServiceListRequest`                         | —                       | `ServiceListResponse`                                                                        |
+| 服务端推送                                                | `NotifySubscriberRequest`（server→client）   | —                       | 客户端回 `NotifySubscriberResponse`                                                          |
 
 **两级分派**：`metadata.type` 只定位到「哪个类」（`GrpcUtils` 取 `getClass().getSimpleName()`），动作在 JSON body 的 `type` 字段（`NamingRemoteConstants`）。注意 batch 走的是独立类 `BatchInstanceRequest`，在 `metadata.type` 一级就分开了；**只有 register/deregister 共用 `InstanceRequest`，才靠 payload.type 区分。**
 
@@ -390,12 +390,12 @@ v2 的 gRPC 路径**没有 `BeatReactor` / 心跳包**：临时实例的存活**
 
 同一批协议事实的两面：
 
-| 本附录（客户端） | 主体（服务端） |
-|---|---|
-| 8.2 两个 service + Payload/Any | §1 概念映射（`Request.request` / `BiRequestStream`） |
+| 本附录（客户端）                         | 主体（服务端）                                           |
+|------------------------------------------|----------------------------------------------------------|
+| 8.2 两个 service + Payload/Any           | §1 概念映射（`Request.request` / `BiRequestStream`）     |
 | 8.3 ServerCheck→connectionId、bidi Setup | §3.10 connectionId 命名、`HarborServer` 的 `TYPE_*` 分派 |
-| 8.4 两级分派（类简名 + payload.type） | §3.13 订阅推送出口、`ServiceStorage` 增删 |
-| 8.5 活性即连接 | §2 / §3.2 健康派生自连接活性 |
-| 8.6 redo 注销优先 | §3.3 副本续期靠 verify、`reapStaleSyncedClients` |
+| 8.4 两级分派（类简名 + payload.type）    | §3.13 订阅推送出口、`ServiceStorage` 增删                |
+| 8.5 活性即连接                           | §2 / §3.2 健康派生自连接活性                             |
+| 8.6 redo 注销优先                        | §3.3 副本续期靠 verify、`reapStaleSyncedClients`         |
 
 > 一句话：主体 + 本附录一起读，才同时握住「客户端期望什么」和「harbor 怎么满足」这两端——这正是判断兼容性、以及写原生 `jaws-registry-harbor` 时该镜像的请求清单。

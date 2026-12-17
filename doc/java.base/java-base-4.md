@@ -55,13 +55,13 @@ public boolean isTerminating() {                                                
 
 ## 三、5 种状态各自的语义（类注释 L353-360 逐字）
 
-| 状态 | 源码注释语义 | 通俗解释 |
-|---|---|---|
-| **RUNNING** | Accept new tasks and process queued tasks | 初始态。接受新任务 + 处理队列里任务 |
-| **SHUTDOWN** | Don't accept new tasks, but process queued tasks | **不再接新任务，但队列里已存的要跑完**（`shutdown()` 触发）|
-| **STOP** | Don't accept new tasks, don't process queued tasks, and interrupt in-progress tasks | 不接新任务、**丢弃队列任务、并中断正在执行的任务**（`shutdownNow()` 触发）|
-| **TIDYING** | All tasks have terminated, workerCount is zero, the thread transitioning to TIDYING will run the `terminated()` hook | worker 全走完、`workerCount==0`，抢到迁移动作的那个线程去跑 `terminated()` 钩子 |
-| **TERMINATED** | `terminated()` has completed | `terminated()` 跑完，池彻底结束 |
+| 状态           | 源码注释语义                                                                                                         | 通俗解释                                                                        |
+|----------------|----------------------------------------------------------------------------------------------------------------------|---------------------------------------------------------------------------------|
+| **RUNNING**    | Accept new tasks and process queued tasks                                                                            | 初始态。接受新任务 + 处理队列里任务                                             |
+| **SHUTDOWN**   | Don't accept new tasks, but process queued tasks                                                                     | **不再接新任务，但队列里已存的要跑完**（`shutdown()` 触发）                     |
+| **STOP**       | Don't accept new tasks, don't process queued tasks, and interrupt in-progress tasks                                  | 不接新任务、**丢弃队列任务、并中断正在执行的任务**（`shutdownNow()` 触发）      |
+| **TIDYING**    | All tasks have terminated, workerCount is zero, the thread transitioning to TIDYING will run the `terminated()` hook | worker 全走完、`workerCount==0`，抢到迁移动作的那个线程去跑 `terminated()` 钩子 |
+| **TERMINATED** | `terminated()` has completed                                                                                         | `terminated()` 跑完，池彻底结束                                                 |
 
 关键区分 **SHUTDOWN vs STOP**：SHUTDOWN 是「温和收尾」——已入队任务照常执行完；STOP 是「强制熄火」——队列清空、在跑的任务收中断。
 
@@ -184,10 +184,10 @@ final void tryTerminate() {
 
 ### 1. 先分清两种 interrupt
 
-| 方法 | 谁能被中断 | 谁用 |
-|---|---|---|
-| `interruptIdleWorkers`（L799）| 只有 `w.tryLock()` 成功的，即**正空闲、阻塞在 `getTask` 等任务**的 worker | `shutdown()`、`tryTerminate` 的 ONLY_ONE |
-| `interruptWorkers`→`interruptIfStarted`（L774/L673）| **全部** worker，包括正在跑任务的 | `shutdownNow()` |
+| 方法                                                 | 谁能被中断                                                                | 谁用                                     |
+|------------------------------------------------------|---------------------------------------------------------------------------|------------------------------------------|
+| `interruptIdleWorkers`（L799）                       | 只有 `w.tryLock()` 成功的，即**正空闲、阻塞在 `getTask` 等任务**的 worker | `shutdown()`、`tryTerminate` 的 ONLY_ONE |
+| `interruptWorkers`→`interruptIfStarted`（L774/L673） | **全部** worker，包括正在跑任务的                                         | `shutdownNow()`                          |
 
 关键：`tryLock()` = `tryAcquire` 的 CAS 0→1（L654/L669）。Worker 在**跑任务前会 `w.lock()`**（runWorker L1131），
 所以「抢不到锁」= 它正在执行任务 = 不是 idle。这就是 shutdown 能精确只叫醒空闲线程、不打扰在跑任务的原理。
@@ -370,11 +370,11 @@ if (runStateLessThan(c, STOP)) {   // L1013：此时 c=TERMINATED，>= STOP → 
 
 一把 `AtomicInteger ctl`、一把 `mainLock`、每个 `Worker` 一把 AQS 锁——各管一摊：
 
-| 机制 | 管什么 | 为什么这么分 |
-|---|---|---|
-| `ctl`（无锁 CAS）| 状态迁移 + workerCount | 热路径（execute/getTask/建线），不能上锁 |
-| `mainLock`（ReentrantLock）| `workers` set 增删、`largestPoolSize`/`completedTaskCount` 统计、**串行化 interrupt** | 注释 L456-467：串行化 `interruptIdleWorkers` 防「中断风暴」，退出线程不会互相打断 |
-| `Worker` 的 AQS 锁 | 区分 idle（未锁）vs 正在跑任务（已锁）| `shutdown` 靠 `tryLock` 只挑空闲者；`getActiveCount` 靠 `isLocked()` |
+| 机制                        | 管什么                                                                                | 为什么这么分                                                                      |
+|-----------------------------|---------------------------------------------------------------------------------------|-----------------------------------------------------------------------------------|
+| `ctl`（无锁 CAS）           | 状态迁移 + workerCount                                                                | 热路径（execute/getTask/建线），不能上锁                                          |
+| `mainLock`（ReentrantLock） | `workers` set 增删、`largestPoolSize`/`completedTaskCount` 统计、**串行化 interrupt** | 注释 L456-467：串行化 `interruptIdleWorkers` 防「中断风暴」，退出线程不会互相打断 |
+| `Worker` 的 AQS 锁          | 区分 idle（未锁）vs 正在跑任务（已锁）                                                | `shutdown` 靠 `tryLock` 只挑空闲者；`getActiveCount` 靠 `isLocked()`              |
 
 另两个配套细节：
 

@@ -42,10 +42,10 @@ WROTE_POSITION_UPDATER.addAndGet(this, result.getWroteBytes());  // CAS 推进�
 
 `CommitLog.asyncPutMessage`（L999）的锁结构是两层的（发送篇 §4.1 只展开了全局锁，这里补全）：
 
-| 锁 | 粒度 | 锁内工作 | 行号 |
-|---|---|---|---|
-| `topicQueueLock` | 每 topic-queue 一把 | `assignOffset`（分配队列逻辑位点）+ `encode`（序列化） | L1068 / L1077 / L1080 |
-| `putMessageLock` | 全局一把 | 设 storeTimestamp + `appendMessage`（memcpy 进 mmap）+ 必要的文件滚动 | L1087-1143 |
+| 锁               | 粒度                | 锁内工作                                                              | 行号                  |
+|------------------|---------------------|-----------------------------------------------------------------------|-----------------------|
+| `topicQueueLock` | 每 topic-queue 一把 | `assignOffset`（分配队列逻辑位点）+ `encode`（序列化）                | L1068 / L1077 / L1080 |
+| `putMessageLock` | 全局一把            | 设 storeTimestamp + `appendMessage`（memcpy 进 mmap）+ 必要的文件滚动 | L1087-1143            |
 
 - **序列化被挡在全局锁外**：encode 是 CPU 密集操作，不同 queue 的消息在各自 topicQueueLock 下并行编码；全局锁内只剩"改全局写位置 + memcpy"。临界区长度 ≈ 消息字节数 ÷ 内存带宽，微秒级。
 - **默认锁口径修正**：`useReentrantLockWhenPutMessage=true`（MessageStoreConfig L166）——**5.5.1 默认是 ReentrantLock，不是自旋锁**。大量旧文"默认 spin lock"是 4.x 早期口径。选择逻辑（CommitLog L150-153）：`useABSLock`（L587，默认 false）→ 自适应退避自旋锁 `AdaptiveBackOffSpinLockImpl`；否则按前者二选一。临界区已压到微秒级后，竞争不激烈时自旋省上下文切换、竞争激烈时 ReentrantLock 省 CPU 空转——5.x 把默认拨向后者，并留了 ABS 锁这个"自适应"第三选项。
@@ -108,12 +108,12 @@ append 之后的两个慢 IO 这样处理：
 
 ### 3.2 线程池配额的哲学：写少读多
 
-| 池 | 默认值 | 源码 | why |
-|---|---|---|---|
-| sendMessageThreadPoolNums | `min(CPU, 4)` | BrokerConfig L69 | 写被全局 putMessageLock 串行化，多线程只增加锁竞争与上下文切换，4 个足够喂饱锁 |
-| pullMessageThreadPoolNums | `16 + CPU×2` | BrokerConfig L71 | 读是 IO 密集（CQ 寻址 + 切片 + 网络写），无全局锁，可充分并行 |
-| Netty serverSelectorThreads | 3 | NettyServerConfig L29 | IO 线程只做读写帧，解码都挪去独立 EventExecutorGroup（发送篇 §2.3） |
-| HA 数据面 | 独立裸 NIO 线程 | 刷盘篇 §4 | 主从复制流量不占业务 event loop 一个核 |
+| 池                          | 默认值          | 源码                  | why                                                                            |
+|-----------------------------|-----------------|-----------------------|--------------------------------------------------------------------------------|
+| sendMessageThreadPoolNums   | `min(CPU, 4)`   | BrokerConfig L69      | 写被全局 putMessageLock 串行化，多线程只增加锁竞争与上下文切换，4 个足够喂饱锁 |
+| pullMessageThreadPoolNums   | `16 + CPU×2`    | BrokerConfig L71      | 读是 IO 密集（CQ 寻址 + 切片 + 网络写），无全局锁，可充分并行                  |
+| Netty serverSelectorThreads | 3               | NettyServerConfig L29 | IO 线程只做读写帧，解码都挪去独立 EventExecutorGroup（发送篇 §2.3）            |
+| HA 数据面                   | 独立裸 NIO 线程 | 刷盘篇 §4             | 主从复制流量不占业务 event loop 一个核                                         |
 
 **分池本身就是读写隔离**：send 与 pull 不只是线程数不同，而是 `BrokerController` 里两个互不相通的 `ThreadPoolExecutor`——`sendMessageExecutor`（L276/566）与 `pullMessageExecutor`（L277/574）；`registerProcessor` 按 RequestCode 分流，`SEND_MESSAGE` 挂写池（L1175）、`PULL_MESSAGE` 挂读池（L1188）。于是写侧被 `putMessageLock` 拖慢、`sendThreadPoolQueue` 积压时，占满的是自己的池，**饿不到 pull 的线程**。配额（上表）管每侧并发上限，分池管饥饿不互相传染——两件事正交。这也是 §4 快速失败能只清 `sendThreadPoolQueue`（`[PCBUSY_CLEAN_QUEUE]`）而不牵连读的结构前提：若读写同池（如共享派发池），一侧打满即双向拖累，就没有这种隔离。
 
@@ -137,22 +137,22 @@ append 之后的两个慢 IO 这样处理：
 
 ## 5. 收口：一张成本账
 
-| 固定成本 | 摊还/规避机制 | 源码锚点 |
-|---|---|---|
-| 随机写磁盘 | 单 CommitLog 顺序 append，topic 数无关 | CommitLog L999 / Config L52 |
-| write syscall + 堆拷贝 | mmap 切片 memcpy 直达 page cache | DefaultMappedFile L217/L351 |
-| 锁竞争 | 两层锁：encode 锁外并行，锁内只 memcpy | CommitLog L1068/L1087 |
-| per-message 分配/GC | 线程本地 direct buffer 复用 | MessageExtEncoder L55 |
-| 文件创建/缺页抖动 | 预分配 next+nextNext + 逐页预热 + mlock | AllocateMappedFileService L63/L216 / DefaultMappedFile L797 |
-| fsync | 组提交：一次 fsync 服务一批请求 | 刷盘篇 §3.1 |
-| 刷盘 + 复制串行等待 | CompletableFuture 并行，耗时 = max | 刷盘篇 §1 |
-| 索引随机写 | ReputMessageService 异步派发；CQ 可重放不复制 | 发送篇 §4.3 / 刷盘篇 §5 |
-| 消费寻址 | CQ 20B 定长单元，offset×20 数组式定位 | Config L137 |
-| 消费堆拷贝 | mmap 切片直写（transferMsgByHeap=false 可选） | ManyMessageTransfer L66 |
-| RPC 往返/空转 | 攒批发送 + pullBatchSize=32 + 长轮询 | DefaultMQProducer L160 / PushConsumer L237 |
-| 线程等待慢 IO | 全链路异步，线程数与并发数解耦 | 发送篇 §2.4/§3.4 |
-| 写侧打满饿死读 | send/pull 两个独立池，按 RequestCode 分派，饥饿不跨侧传染 | BrokerController L276/566 · L277/574 · L1175/1188 |
-| 过载雪崩 | 页缓存探针 + 快速失败 + 三级水位 | SendMessageProcessor L135 / BrokerFastFailure L93 |
+| 固定成本               | 摊还/规避机制                                             | 源码锚点                                                    |
+|------------------------|-----------------------------------------------------------|-------------------------------------------------------------|
+| 随机写磁盘             | 单 CommitLog 顺序 append，topic 数无关                    | CommitLog L999 / Config L52                                 |
+| write syscall + 堆拷贝 | mmap 切片 memcpy 直达 page cache                          | DefaultMappedFile L217/L351                                 |
+| 锁竞争                 | 两层锁：encode 锁外并行，锁内只 memcpy                    | CommitLog L1068/L1087                                       |
+| per-message 分配/GC    | 线程本地 direct buffer 复用                               | MessageExtEncoder L55                                       |
+| 文件创建/缺页抖动      | 预分配 next+nextNext + 逐页预热 + mlock                   | AllocateMappedFileService L63/L216 / DefaultMappedFile L797 |
+| fsync                  | 组提交：一次 fsync 服务一批请求                           | 刷盘篇 §3.1                                                 |
+| 刷盘 + 复制串行等待    | CompletableFuture 并行，耗时 = max                        | 刷盘篇 §1                                                   |
+| 索引随机写             | ReputMessageService 异步派发；CQ 可重放不复制             | 发送篇 §4.3 / 刷盘篇 §5                                     |
+| 消费寻址               | CQ 20B 定长单元，offset×20 数组式定位                     | Config L137                                                 |
+| 消费堆拷贝             | mmap 切片直写（transferMsgByHeap=false 可选）             | ManyMessageTransfer L66                                     |
+| RPC 往返/空转          | 攒批发送 + pullBatchSize=32 + 长轮询                      | DefaultMQProducer L160 / PushConsumer L237                  |
+| 线程等待慢 IO          | 全链路异步，线程数与并发数解耦                            | 发送篇 §2.4/§3.4                                            |
+| 写侧打满饿死读         | send/pull 两个独立池，按 RequestCode 分派，饥饿不跨侧传染 | BrokerController L276/566 · L277/574 · L1175/1188           |
+| 过载雪崩               | 页缓存探针 + 快速失败 + 三级水位                          | SendMessageProcessor L135 / BrokerFastFailure L93           |
 
 **一句话收口**：RocketMQ 的高性能不是单点魔法，而是"顺序写 + page cache 外包内存管理 + 临界区极小化 + 一切慢操作异步化 + 一切固定成本批量化"五件事在每一层重复执行；高吞吐的可持续性则由"每层自带闸门、早拒早失败"兜底。
 

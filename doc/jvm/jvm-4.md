@@ -15,11 +15,11 @@ Native Memory 一并纳入监控范围。
 
 ## 一、线程私有区域（随线程生灭，无 GC 压力）
 
-| 区域 | 职责 | 异常 |
-|---|---|---|
-| 程序计数器（PC Register） | 当前线程执行字节码的行号指示器 | **唯一不会抛出 `OutOfMemoryError` 的区域** |
-| 虚拟机栈（JVM Stack） | 每个方法执行时创建栈帧，存储局部变量表、操作数栈、动态链接等 | 递归过深 → `StackOverflowError`；线程过多 → `OutOfMemoryError` |
-| 本地方法栈（Native Method Stack） | 为 Native 方法服务 | HotSpot 通常将其与虚拟机栈合二为一 |
+| 区域                              | 职责                                                         | 异常                                                           |
+|-----------------------------------|--------------------------------------------------------------|----------------------------------------------------------------|
+| 程序计数器（PC Register）         | 当前线程执行字节码的行号指示器                               | **唯一不会抛出 `OutOfMemoryError` 的区域**                     |
+| 虚拟机栈（JVM Stack）             | 每个方法执行时创建栈帧，存储局部变量表、操作数栈、动态链接等 | 递归过深 → `StackOverflowError`；线程过多 → `OutOfMemoryError` |
+| 本地方法栈（Native Method Stack） | 为 Native 方法服务                                           | HotSpot 通常将其与虚拟机栈合二为一                             |
 
 ## 二、线程共享区域（GC 主战场与元数据区）
 
@@ -49,11 +49,11 @@ Native Memory 一并纳入监控范围。
 
 在底层开发和运维中，JVM 占用的总内存远大于 `-Xmx` 设定的堆大小。除了上述的元空间，还包括：
 
-| 区域 | 说明 | 典型限制参数 |
-|---|---|---|
-| 代码缓存（Code Cache） | 存放 JIT 编译器（C1/C2）编译后的本地机器码 | `-XX:ReservedCodeCacheSize`（默认 240MB） |
+| 区域                      | 说明                                                                  | 典型限制参数                                   |
+|---------------------------|-----------------------------------------------------------------------|------------------------------------------------|
+| 代码缓存（Code Cache）    | 存放 JIT 编译器（C1/C2）编译后的本地机器码                            | `-XX:ReservedCodeCacheSize`（默认 240MB）      |
 | 直接内存（Direct Memory） | NIO 中的 `ByteBuffer.allocateDirect()` 分配的堆外内存，不受堆大小限制 | `-XX:MaxDirectMemorySize`（默认约等于 `-Xmx`） |
-| 线程栈 | 每个平台线程默认预留 ~1MB 虚拟地址空间 | `-Xss`（默认 1MB） |
+| 线程栈                    | 每个平台线程默认预留 ~1MB 虚拟地址空间                                | `-Xss`（默认 1MB）                             |
 
 容器化部署时，进程 RSS = Heap + Metaspace + Code Cache + Direct Memory + 线程栈×线程数
 + JNI/Native 库 + GC 自身开销（RSet、CardTable 等），仅靠 `-Xmx` 设限远不够——

@@ -57,19 +57,19 @@ jaws:
 
 ## 命令总览
 
-| 命令 | 读写 | 参数 | 作用 |
-| --- | --- | --- | --- |
-| `/help` | 只读 | — | 列出当前所有命令，也是根路径 `/` 的兜底响应 |
-| `/version` | 只读 | — | 框架、JVM 与进程身份信息 |
-| `/providers` | 只读 | `?service=片段` | 消费端目录里的引用服务及其 provider 地址 |
-| `/threadpool` | 只读 | — | 存活的业务线程池快照 |
-| `/governance` | 只读 | — | 已加载的治理规则与正在熔断的资源 |
-| `/config` | 只读 | `?key=...` | 读某个动态配置键，或列 filter 开关 |
-| `/exported` | 只读 | `?service=片段` | provider 侧已导出服务及其注册态（ONLINE/OFFLINE） |
-| `/online` | **写** | `?service=片段&confirm=true` | 把服务重新注册回注册中心（上线） |
-| `/offline` | **写** | `?service=片段&confirm=true` | 把服务从注册中心摘除（下线） |
-| `/loggers` | 只读 | `?name=片段` | 列出各 logger 当前生效级别 |
-| `/logger` | **写** | `?name=<logger>&level=<级别>&confirm=true` | 运行期改某个 logger 的级别 |
+| 命令          | 读写   | 参数                                       | 作用                                              |
+|---------------|--------|--------------------------------------------|---------------------------------------------------|
+| `/help`       | 只读   | —                                          | 列出当前所有命令，也是根路径 `/` 的兜底响应       |
+| `/version`    | 只读   | —                                          | 框架、JVM 与进程身份信息                          |
+| `/providers`  | 只读   | `?service=片段`                            | 消费端目录里的引用服务及其 provider 地址          |
+| `/threadpool` | 只读   | —                                          | 存活的业务线程池快照                              |
+| `/governance` | 只读   | —                                          | 已加载的治理规则与正在熔断的资源                  |
+| `/config`     | 只读   | `?key=...`                                 | 读某个动态配置键，或列 filter 开关                |
+| `/exported`   | 只读   | `?service=片段`                            | provider 侧已导出服务及其注册态（ONLINE/OFFLINE） |
+| `/online`     | **写** | `?service=片段&confirm=true`               | 把服务重新注册回注册中心（上线）                  |
+| `/offline`    | **写** | `?service=片段&confirm=true`               | 把服务从注册中心摘除（下线）                      |
+| `/loggers`    | 只读   | `?name=片段`                               | 列出各 logger 当前生效级别                        |
+| `/logger`     | **写** | `?name=<logger>&level=<级别>&confirm=true` | 运行期改某个 logger 的级别                        |
 
 只读命令是纯视图，随便 `curl`；写命令受**确认门**保护，见下节。
 

@@ -47,25 +47,25 @@ ConfigService.publishConfig / removeConfig（nacos-client、HarborClient 或 HTT
 
 ## 2. 概念映射：harbor ↔ Nacos/JRaft
 
-| harbor | Nacos / JRaft 对应 | 说明 |
-|---|---|---|
-| `RaftNode` | JRaft `NodeImpl` + `Replicator` | 算法核心，单线程事件循环（JRaft 用 disruptor 达成同一单写者纪律） |
-| `RaftLog` | JRaft `LogManager` 的内存视图 | Log Matching Property：冲突截断、幂等重发、快照边界 |
-| `RaftStorage` | JRaft `RaftMetaStorage` + `LogStorage` + `SnapshotStorage` | 三个文件合成一处：`meta.json` / `log.jsonl` / `snapshot.json` |
-| `RaftTransport` / `WireRaftTransport` | JRaft RPC 层（`RpcService`） | 异步接口；实现照 `WireHarborNodeTransport` 的模式走 wire 一元 |
-| `StateMachine` / `HarborStateMachine` | JRaft `StateMachine` / Nacos `NacosStateMachine` | `onApply` 按 operation 分流 naming/config 两种命令方言；快照 = 持久 client 全量 + config 全量 |
-| `NamingCommand` | Nacos `WriteRequest`（ADD/DELETE/CHANGE） | REGISTER / DEREGISTER / HEALTH / NOOP 四种操作 |
-| `ConfigCommand` | Nacos config 的 `ConfigPublishRequest`/`ConfigRemoveRequest` 落库动作 | CONFIG_PUBLISH / CONFIG_REMOVE；casMd5 在 apply 全序点判定 CAS，冲突拒绝；空 casMd5 才是 last-write-wins |
-| `ConfigStorage` / `ConfigItem` | `ConfigCacheService` + `CacheItem`（去掉数据库层） | 内存 groupKey 索引，content/md5/lastModified |
-| `ConfigListenContext` / `ConfigChangeNotifier` | `ConfigChangeListenContext` + apply 后的本地通知 | 监听按连接登记，md5 比对后只推变化键 |
-| `HarborRaftProtocol` | Nacos `CPProtocol`（JRaft 门面） | 写入口 + leader 转发；Nacos 由 JRaft 的 redirect 机制代劳 |
-| `PersistentInstanceRequest` | **同名**（nacos api 请求类） | 能力协商通过时 nacos-client 发的就是它 |
-| `ClientSession.persistent(clientId)` | `IpPortBasedClient`（`isEphemeral()=false`） | 出生定死身份，与连接无关；clientId = `ip:port#persistent` |
-| `ServiceStorage.registerPersistentInstance` 等 | `PersistentClientOperationServiceImpl` | 持久写操作只由 raft apply 线程驱动 |
-| `PersistentHealthProbe` | `HealthCheckTaskV2` + `TcpHealthCheckProcessor` | 服务端主动 TCP 探活 |
-| HEALTH 命令走 Raft | `PersistentHealthStatusSynchronizer` → `updateInstance` | healthy 标志本身是 CP 复制数据 |
-| `HarborStateMachine.saveSnapshot` | `PersistentInstanceSnapshotOperation` | 快照落本地文件，重启快照+日志恢复 |
-| `SetupAckRequest.abilityTable` 填 `supportPersistentInstanceByGrpc=true` | `ServerAbilities` + `AbilityKey.SERVER_PERSISTENT_INSTANCE_BY_GRPC` | 客户端据此选 gRPC 持久路径而非降级 HTTP v1 |
+| harbor                                                                   | Nacos / JRaft 对应                                                    | 说明                                                                                                     |
+|--------------------------------------------------------------------------|-----------------------------------------------------------------------|----------------------------------------------------------------------------------------------------------|
+| `RaftNode`                                                               | JRaft `NodeImpl` + `Replicator`                                       | 算法核心，单线程事件循环（JRaft 用 disruptor 达成同一单写者纪律）                                        |
+| `RaftLog`                                                                | JRaft `LogManager` 的内存视图                                         | Log Matching Property：冲突截断、幂等重发、快照边界                                                      |
+| `RaftStorage`                                                            | JRaft `RaftMetaStorage` + `LogStorage` + `SnapshotStorage`            | 三个文件合成一处：`meta.json` / `log.jsonl` / `snapshot.json`                                            |
+| `RaftTransport` / `WireRaftTransport`                                    | JRaft RPC 层（`RpcService`）                                          | 异步接口；实现照 `WireHarborNodeTransport` 的模式走 wire 一元                                            |
+| `StateMachine` / `HarborStateMachine`                                    | JRaft `StateMachine` / Nacos `NacosStateMachine`                      | `onApply` 按 operation 分流 naming/config 两种命令方言；快照 = 持久 client 全量 + config 全量            |
+| `NamingCommand`                                                          | Nacos `WriteRequest`（ADD/DELETE/CHANGE）                             | REGISTER / DEREGISTER / HEALTH / NOOP 四种操作                                                           |
+| `ConfigCommand`                                                          | Nacos config 的 `ConfigPublishRequest`/`ConfigRemoveRequest` 落库动作 | CONFIG_PUBLISH / CONFIG_REMOVE；casMd5 在 apply 全序点判定 CAS，冲突拒绝；空 casMd5 才是 last-write-wins |
+| `ConfigStorage` / `ConfigItem`                                           | `ConfigCacheService` + `CacheItem`（去掉数据库层）                    | 内存 groupKey 索引，content/md5/lastModified                                                             |
+| `ConfigListenContext` / `ConfigChangeNotifier`                           | `ConfigChangeListenContext` + apply 后的本地通知                      | 监听按连接登记，md5 比对后只推变化键                                                                     |
+| `HarborRaftProtocol`                                                     | Nacos `CPProtocol`（JRaft 门面）                                      | 写入口 + leader 转发；Nacos 由 JRaft 的 redirect 机制代劳                                                |
+| `PersistentInstanceRequest`                                              | **同名**（nacos api 请求类）                                          | 能力协商通过时 nacos-client 发的就是它                                                                   |
+| `ClientSession.persistent(clientId)`                                     | `IpPortBasedClient`（`isEphemeral()=false`）                          | 出生定死身份，与连接无关；clientId = `ip:port#persistent`                                                |
+| `ServiceStorage.registerPersistentInstance` 等                           | `PersistentClientOperationServiceImpl`                                | 持久写操作只由 raft apply 线程驱动                                                                       |
+| `PersistentHealthProbe`                                                  | `HealthCheckTaskV2` + `TcpHealthCheckProcessor`                       | 服务端主动 TCP 探活                                                                                      |
+| HEALTH 命令走 Raft                                                       | `PersistentHealthStatusSynchronizer` → `updateInstance`               | healthy 标志本身是 CP 复制数据                                                                           |
+| `HarborStateMachine.saveSnapshot`                                        | `PersistentInstanceSnapshotOperation`                                 | 快照落本地文件，重启快照+日志恢复                                                                        |
+| `SetupAckRequest.abilityTable` 填 `supportPersistentInstanceByGrpc=true` | `ServerAbilities` + `AbilityKey.SERVER_PERSISTENT_INSTANCE_BY_GRPC`   | 客户端据此选 gRPC 持久路径而非降级 HTTP v1                                                               |
 
 ## 3. Raft 核心精读
 
@@ -102,11 +102,11 @@ ConfigService.publishConfig / removeConfig（nacos-client、HarborClient 或 HTT
 
 三个文件，一个目录（`dataDir/raft-<port>/`）：
 
-| 文件 | 内容 | 写时机 |
-|---|---|---|
-| `meta.json` | currentTerm + votedFor | 任何投票/任期变化**应答之前**，原子替换 + fsync |
-| `log.jsonl` | 每行一条 LogEntry（JSON + Base64 data） | AppendEntries 成功**回包之前** fsync；leader propose 同样先落盘 |
-| `snapshot.json` | 状态机镜像 + lastIncludedIndex/Term | 压实/InstallSnapshot 时原子替换 |
+| 文件            | 内容                                    | 写时机                                                          |
+|-----------------|-----------------------------------------|-----------------------------------------------------------------|
+| `meta.json`     | currentTerm + votedFor                  | 任何投票/任期变化**应答之前**，原子替换 + fsync                 |
+| `log.jsonl`     | 每行一条 LogEntry（JSON + Base64 data） | AppendEntries 成功**回包之前** fsync；leader propose 同样先落盘 |
+| `snapshot.json` | 状态机镜像 + lastIncludedIndex/Term     | 压实/InstallSnapshot 时原子替换                                 |
 
 **恢复顺序**：读 meta → 读快照（状态机 `loadSnapshot`，commitIndex=lastApplied=快照边界）→ 读快照边界之后的日志后缀进 `RaftLog`。**关键语义：日志后缀只进结构、不进状态机**——那些条目可能从未提交，重启后必须等新 leader（单节点即自己）的当前 term NOOP 提交时再一并 apply。这正是 Figure 8 规则在恢复路径上的体现：崩溃前没拿到多数派担保的写，重启后不会擅自生效。
 
@@ -149,16 +149,16 @@ ConfigService.publishConfig / removeConfig（nacos-client、HarborClient 或 HTT
 
 ## 7. 刻意偏离清单（对 Nacos/JRaft）
 
-| 偏离 | Nacos/JRaft 怎么做 | harbor 怎么做 | 代价与理由 |
-|---|---|---|---|
-| **leader-only 探测** | 每个节点按一致性哈希分担探测任务，翻转经 CP 同步 | 只有 leader 探测 | 省掉任务分片与再平衡；探测量 = 持久实例数，注册中心规模下 leader 单点探测不构成瓶颈。实例数上万时再分片 |
-| **stale read** | JRaft 提供 ReadIndex/lease read 路线（Nacos naming 读实际也走内存索引） | 读直接查本地内存索引，可能落后 leader 一个复制窗口 | 与 Nacos naming 的实际读语义一致；线性一致读要 ReadIndex 心跳确认，收益对服务发现场景不成比例 |
-| **静态成员** | JRaft 支持 joint consensus 成员变更 | peers 在 `start()` 从 `ClusterManager` 捕获，终身不变 | 与 harbor AP 侧静态成员一致；改成员 = 改配置重启。论文 §6 成员变更是最易错的部分，最小实现不碰 |
-| **clientId 后缀 `#persistent`** | `ip:port#false` | `ip:port#persistent` | 语义自明；两侧 clientId 本就不互通（各自内部键），无兼容代价。**读 Nacos 源码时注意这个差异** |
-| **单文件 JSON 存储** | JRaft 分段日志文件 + 独立快照目录 + RocksDB 可选 | 三个文件、JSON 行、Base64 | 可读性优先（学习案例可以直接 `cat log.jsonl`）；万级条目后重写成本上升，届时分段是自然演进 |
-| **InstallSnapshot 整包** | JRaft 分块流式传输 | 单包 Base64 一元 | 与 harbor「节点间全一元」的既有边界一致；快照 = 持久 client 全量 + config 全量，规模大时再分块 |
-| **不做 PreVote** | JRaft 默认开启 | 无 | 分区恢复的旧 leader 靠 term 规则自然 stepDown（测试钉住）；PreVote 防的是「分区节点回来扰乱任期」，最小实现接受这个扰动 |
-| **探测仅 TCP** | tcp/http/mysql 三种 processor | 仅 TCP connect | http/mysql 探测是产品面；机制层 TCP 已覆盖「地址可达性」这一核心语义 |
+| 偏离                            | Nacos/JRaft 怎么做                                                      | harbor 怎么做                                         | 代价与理由                                                                                                              |
+|---------------------------------|-------------------------------------------------------------------------|-------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------|
+| **leader-only 探测**            | 每个节点按一致性哈希分担探测任务，翻转经 CP 同步                        | 只有 leader 探测                                      | 省掉任务分片与再平衡；探测量 = 持久实例数，注册中心规模下 leader 单点探测不构成瓶颈。实例数上万时再分片                 |
+| **stale read**                  | JRaft 提供 ReadIndex/lease read 路线（Nacos naming 读实际也走内存索引） | 读直接查本地内存索引，可能落后 leader 一个复制窗口    | 与 Nacos naming 的实际读语义一致；线性一致读要 ReadIndex 心跳确认，收益对服务发现场景不成比例                           |
+| **静态成员**                    | JRaft 支持 joint consensus 成员变更                                     | peers 在 `start()` 从 `ClusterManager` 捕获，终身不变 | 与 harbor AP 侧静态成员一致；改成员 = 改配置重启。论文 §6 成员变更是最易错的部分，最小实现不碰                          |
+| **clientId 后缀 `#persistent`** | `ip:port#false`                                                         | `ip:port#persistent`                                  | 语义自明；两侧 clientId 本就不互通（各自内部键），无兼容代价。**读 Nacos 源码时注意这个差异**                           |
+| **单文件 JSON 存储**            | JRaft 分段日志文件 + 独立快照目录 + RocksDB 可选                        | 三个文件、JSON 行、Base64                             | 可读性优先（学习案例可以直接 `cat log.jsonl`）；万级条目后重写成本上升，届时分段是自然演进                              |
+| **InstallSnapshot 整包**        | JRaft 分块流式传输                                                      | 单包 Base64 一元                                      | 与 harbor「节点间全一元」的既有边界一致；快照 = 持久 client 全量 + config 全量，规模大时再分块                          |
+| **不做 PreVote**                | JRaft 默认开启                                                          | 无                                                    | 分区恢复的旧 leader 靠 term 规则自然 stepDown（测试钉住）；PreVote 防的是「分区节点回来扰乱任期」，最小实现接受这个扰动 |
+| **探测仅 TCP**                  | tcp/http/mysql 三种 processor                                           | 仅 TCP connect                                        | http/mysql 探测是产品面；机制层 TCP 已覆盖「地址可达性」这一核心语义                                                    |
 
 ## 8. 配置与可观测性
 
@@ -170,18 +170,18 @@ ConfigService.publishConfig / removeConfig（nacos-client、HarborClient 或 HTT
 
 ## 9. 测试锚定
 
-| 测试 | 钉住的语义 |
-|---|---|
-| `raft/RaftLogTest` | Log Matching：冲突截断、幂等重发、快照边界代答 prevLog、reset、批量上限 |
-| `raft/RaftStorageTest` | term/vote 重开存活、日志有序持久、撕裂尾行丢弃、压实前缀跳过、重写后 append 句柄复用、快照往返 |
-| `raft/RaftNodeTest` | 内存 transport 上的算法本体：单节点立即自选、三节点单 leader 全复制、follower propose 带 leader hint、leader 死亡重选、**分区 leader 不能独自 commit 且愈合后 stepDown + 悬挂写失败**、落后 follower 经 InstallSnapshot 追上 |
-| `HarborPersistentInstanceTest` | 单节点端到端：注册/注销走 CP 日志、混用双向拒绝且不落状态、**同 dataDir 重启恢复**、探测打死端口翻 unhealthy / 复活翻回 healthy |
-| `HarborPersistentClusterTest` | 3 节点真 wire：follower 收写 → 转发 → 全节点可见；leader 宕机 → 重选 → 已提交数据仍在且接受新写 |
-| `CapabilityBoundaryTest` | 边界迁移：`PersistentInstanceRequest` 走 CP 成功、持久注册活过连接；`InstanceRequest` 带 `ephemeral=false` 仍先拒后写；config fuzzy watch 仍是边界 |
-| `ConfigCenterTest` | 真 nacos-client `ConfigService` 单节点端到端：发布/查询/删除、监听推送与删除-as-null（钉 namespace-transfer 与 errorCode=300 语义）、**同 port+dataDir 重启后已提交配置仍在** |
-| `ConfigRaftClusterTest` | 3 节点真 wire：follower 收 HTTP 写 → Raft 复制 → 全节点 ConfigStorage 按 key 收敛；监听者挂非写入节点，per-key 变更经 apply 后本地推送到 nacos-client，写一个 key 不碰另一个 |
-| `client/HarborClientConfigTest` | 原生 SDK config 面：晚订阅拿当前值、删除-as-null、unlisten 后 redo 收集、**重连回放 listen 后变更仍到达**、无变更重连不重复回调 |
-| `HarborDynamicConfigurationTest`（jaws-registry-harbor） | config SPI 对齐 nacos 腿：按 protocol 加载、config 独立连接（与 naming 各一条）、per-key 发布/远端变更/删除-as-null/unlisten 静默/晚读远端已提交值 |
+| 测试                                                     | 钉住的语义                                                                                                                                                                                                                   |
+|----------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `raft/RaftLogTest`                                       | Log Matching：冲突截断、幂等重发、快照边界代答 prevLog、reset、批量上限                                                                                                                                                      |
+| `raft/RaftStorageTest`                                   | term/vote 重开存活、日志有序持久、撕裂尾行丢弃、压实前缀跳过、重写后 append 句柄复用、快照往返                                                                                                                               |
+| `raft/RaftNodeTest`                                      | 内存 transport 上的算法本体：单节点立即自选、三节点单 leader 全复制、follower propose 带 leader hint、leader 死亡重选、**分区 leader 不能独自 commit 且愈合后 stepDown + 悬挂写失败**、落后 follower 经 InstallSnapshot 追上 |
+| `HarborPersistentInstanceTest`                           | 单节点端到端：注册/注销走 CP 日志、混用双向拒绝且不落状态、**同 dataDir 重启恢复**、探测打死端口翻 unhealthy / 复活翻回 healthy                                                                                              |
+| `HarborPersistentClusterTest`                            | 3 节点真 wire：follower 收写 → 转发 → 全节点可见；leader 宕机 → 重选 → 已提交数据仍在且接受新写                                                                                                                              |
+| `CapabilityBoundaryTest`                                 | 边界迁移：`PersistentInstanceRequest` 走 CP 成功、持久注册活过连接；`InstanceRequest` 带 `ephemeral=false` 仍先拒后写；config fuzzy watch 仍是边界                                                                           |
+| `ConfigCenterTest`                                       | 真 nacos-client `ConfigService` 单节点端到端：发布/查询/删除、监听推送与删除-as-null（钉 namespace-transfer 与 errorCode=300 语义）、**同 port+dataDir 重启后已提交配置仍在**                                                |
+| `ConfigRaftClusterTest`                                  | 3 节点真 wire：follower 收 HTTP 写 → Raft 复制 → 全节点 ConfigStorage 按 key 收敛；监听者挂非写入节点，per-key 变更经 apply 后本地推送到 nacos-client，写一个 key 不碰另一个                                                 |
+| `client/HarborClientConfigTest`                          | 原生 SDK config 面：晚订阅拿当前值、删除-as-null、unlisten 后 redo 收集、**重连回放 listen 后变更仍到达**、无变更重连不重复回调                                                                                              |
+| `HarborDynamicConfigurationTest`（jaws-registry-harbor） | config SPI 对齐 nacos 腿：按 protocol 加载、config 独立连接（与 naming 各一条）、per-key 发布/远端变更/删除-as-null/unlisten 静默/晚读远端已提交值                                                                           |
 
 ## 10. ZAB 对照：同代协议的另一种形状
 
@@ -189,15 +189,15 @@ ZAB（ZooKeeper Atomic Broadcast）是 ZooKeeper 自研的共识协议，随 Zoo
 
 ZAB 把运行分为两种模式。**崩溃恢复**：FastLeaderElection 按 `(epoch, zxid, myid)` 投票，优先选数据最新者；选出 leader 后进入**显式同步阶段**——leader 与 follower 双向对账，按差异程度补发事务（DIFF）、截断多余事务（TRUNC）或全量快照（SNAP），同步完成前不对外服务。**消息广播**：写全部转发 leader，每个写生成 **zxid**（64 位：高 32 位 epoch 任期号，低 32 位单调计数器），以类 2PC 的方式 PROPOSAL → 过半 ACK → COMMIT；与标准 2PC 不同，follower 不能否决提案、过半即可提交，不会被单节点阻塞。
 
-| 维度 | ZAB | Raft（harbor 实现） |
-|---|---|---|
-| 设计目标 | 原子广播：状态变更的全局有序投递，服务 watch 语义 | 复制状态机：日志即真相，强调可理解性与通用性 |
-| 任期与编号 | zxid 一个数编码 epoch + 计数器，epoch 在选举投票时递增 | term 与 log index 独立（`meta.json` 的 currentTerm + 日志索引） |
-| 选举限制 | 选 zxid 最大者，新 leader 数据天然最全 | 先比 lastLogTerm 再比 lastLogIndex（§3.2），保证等价 |
-| 选举后对齐 | 独立同步阶段，双向对账（DIFF 补 / TRUNC 截 / SNAP 全量），完成前不服务 | 无独立阶段：prevLog 检查 + 冲突截断（§3.3）在每次 AppendEntries 里隐式对齐；新 leader 提交 NOOP 确认 commitIndex |
-| 未提交数据处理 | 恢复阶段集中 TRUNC 回滚 | 分布式截断：follower 在 term 冲突处截断取 leader 版本；重启后缀只进结构不进状态机（§3.5） |
-| 读语义 | follower 本地读可能旧，需 `sync()` 才线性一致 | 经典 Raft 读走 leader（或 ReadIndex）；harbor 刻意 stale read（§7），反而更接近 ZK 的常态读 |
-| 成员变更 | 早期需重启集群，3.5+ 支持动态 reconfig | 论文原生 joint consensus；harbor 静态成员（§7） |
+| 维度           | ZAB                                                                    | Raft（harbor 实现）                                                                                              |
+|----------------|------------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------------|
+| 设计目标       | 原子广播：状态变更的全局有序投递，服务 watch 语义                      | 复制状态机：日志即真相，强调可理解性与通用性                                                                     |
+| 任期与编号     | zxid 一个数编码 epoch + 计数器，epoch 在选举投票时递增                 | term 与 log index 独立（`meta.json` 的 currentTerm + 日志索引）                                                  |
+| 选举限制       | 选 zxid 最大者，新 leader 数据天然最全                                 | 先比 lastLogTerm 再比 lastLogIndex（§3.2），保证等价                                                             |
+| 选举后对齐     | 独立同步阶段，双向对账（DIFF 补 / TRUNC 截 / SNAP 全量），完成前不服务 | 无独立阶段：prevLog 检查 + 冲突截断（§3.3）在每次 AppendEntries 里隐式对齐；新 leader 提交 NOOP 确认 commitIndex |
+| 未提交数据处理 | 恢复阶段集中 TRUNC 回滚                                                | 分布式截断：follower 在 term 冲突处截断取 leader 版本；重启后缀只进结构不进状态机（§3.5）                        |
+| 读语义         | follower 本地读可能旧，需 `sync()` 才线性一致                          | 经典 Raft 读走 leader（或 ReadIndex）；harbor 刻意 stale read（§7），反而更接近 ZK 的常态读                      |
+| 成员变更       | 早期需重启集群，3.5+ 支持动态 reconfig                                 | 论文原生 joint consensus；harbor 静态成员（§7）                                                                  |
 
 正确性上两者等价（线性一致写、顺序投递）；工程上 Raft 更模块化、易实现，后来者几乎一律选 Raft——etcd、TiKV、CockroachDB、JRaft（Nacos CP 用它）、Kafka KRaft 皆是。ZAB 则基本是 ZooKeeper 的专属协议，没有像 Raft 那样抽成通用库，存量活在 ZK 生态里：HBase、Hadoop HA、Dubbo 的 ZK 注册中心（本仓库 `jaws-registry-zookeeper` 走 Curator 即此路）都间接依赖它；Kafka 弃 ZK 转 KRaft 是这一趋势最标志性的事件。
 
@@ -209,15 +209,15 @@ Paxos 是 Lamport 1998 年《The Part-Time Parliament》提出的共识协议（
 
 Basic Paxos 分两阶段，角色为 Proposer/Acceptor/Learner，提案带全局递增编号 n。**Prepare（抢占提案权）**：Proposer 向多数派发 `Prepare(n)`；Acceptor 若 n 大于见过的所有编号，就承诺不再接受编号更小的提案，并回报自己已接受过的最大编号提案。**Accept（提交值）**：拿到多数派承诺后发 `Accept(n, v)`——v 不能随便选，回报里若有人接受过值，必须继承其中编号最大者，都没接受过才能用自己的值；多数派接受即选定。安全性靠两条交织：任何两个多数派必有交集，「先承诺后接受」+「必须继承已见过的最大值」保证两个不同的值不可能都凑齐多数派。但 Basic Paxos 只保证安全不保证终止——两个 Proposer 互相用更大的 n 抢来抢去会活锁；要连续定多个值，得靠 **Multi-Paxos**：选一个稳定 leader 当唯一 Proposer，跳过阶段一直接连续跑阶段二。走到这一步，形状已经非常接近 Raft。
 
-| 维度 | Paxos / Multi-Paxos | Raft（harbor 实现） |
-|---|---|---|
-| 共识对象 | 单个任意值；Multi-Paxos 逐个定值拼成序列 | 日志条目：值被约束为「某 index 某 term 的命令」，复制状态机 |
-| leader 地位 | 可选优化——无 leader 也能定值，只是易活锁 | 协议前提：无 leader 不能推进任何写（§3.2 选举是唯一入口） |
-| 日志形状 | Multi-Paxos 允许乱序定值、留空洞后补 | 禁止空洞：prevLog 检查保证连续（§3.3），空洞在结构上不可能出现 |
-| 安全性机制 | 提案编号 + 承诺 + 继承最大值，逐值论证 | 选举限制（§3.2）+ 当前 term 提交规则（§3.3 Figure 8），一次论证覆盖整条日志 |
+| 维度           | Paxos / Multi-Paxos                                  | Raft（harbor 实现）                                                           |
+|----------------|------------------------------------------------------|-------------------------------------------------------------------------------|
+| 共识对象       | 单个任意值；Multi-Paxos 逐个定值拼成序列             | 日志条目：值被约束为「某 index 某 term 的命令」，复制状态机                   |
+| leader 地位    | 可选优化——无 leader 也能定值，只是易活锁             | 协议前提：无 leader 不能推进任何写（§3.2 选举是唯一入口）                     |
+| 日志形状       | Multi-Paxos 允许乱序定值、留空洞后补                 | 禁止空洞：prevLog 检查保证连续（§3.3），空洞在结构上不可能出现                |
+| 安全性机制     | 提案编号 + 承诺 + 继承最大值，逐值论证               | 选举限制（§3.2）+ 当前 term 提交规则（§3.3 Figure 8），一次论证覆盖整条日志   |
 | 未提交数据处理 | 已接受未选定的值可被更大编号提案覆盖，无「截断」概念 | 分布式截断：term 冲突处截断取 leader 版本；重启后缀只进结构不进状态机（§3.5） |
-| 终止性 | Basic Paxos 有活锁；Multi-Paxos 靠稳定 leader 规避 | 随机选举超时 + 单 leader 天然规避活锁（§3.2） |
-| 成员变更 | 原始论文未覆盖，各变体自行扩展 | 论文原生 joint consensus；harbor 静态成员（§7） |
+| 终止性         | Basic Paxos 有活锁；Multi-Paxos 靠稳定 leader 规避   | 随机选举超时 + 单 leader 天然规避活锁（§3.2）                                 |
+| 成员变更       | 原始论文未覆盖，各变体自行扩展                       | 论文原生 joint consensus；harbor 静态成员（§7）                               |
 
 正确性上两者等价（都是多数派交集担保的共识）；差别在**约束的多少**：Raft 用「强 leader + 日志连续 + 选举限制」三条额外约束，把 Paxos 里逐值论证的安全性收敛成一次性论证，代价是失去无 leader 定值与乱序定值的自由——对复制状态机场景这些自由本来就用不上。这正是 Raft 论文标题「In Search of an Understandable Consensus Algorithm」的含义：不是更强的协议，而是更好懂的协议。工程后果也由此而来：Paxos 的正确性极难证、实现极易错，从未像 Raft 那样抽成通用库（etcd/TiKV/JRaft/Kafka KRaft 一律选 Raft，Nacos CP 用 JRaft 即此路）；直接用 Paxos 系的系统（Chubby/Spanner、PhxPaxos）都是大厂以专门团队维护的私有变体。
 
@@ -229,12 +229,12 @@ Basic Paxos 分两阶段，角色为 Proposer/Acceptor/Learner，提案带全局
 
 为什么不能「读 leader 内存」就完事？两个坑都与既有机制相关：其一，**leader 可能已被废黜而不自知**——网络分区后旧 leader 还在收读请求，新 leader 已在另一侧提交新写，旧 leader 的内存是过期的（与 §3.2 stepDown 规则同源：term 更高的回包才触发退位，分区期间收不到）；其二，**新 leader 的内存也不全**——当选只保证日志最全，不保证状态机最全，commitIndex 要等当前 term 的 NOOP 提交才推进（§3.3），当选瞬间 lastApplied 可能还停在旧位置（§3.5 恢复时序同理）。
 
-| 路线 | 原理 | 每次读代价 | 担保与前提 |
-|---|---|---|---|
-| 读走日志（Read as Log） | 把读本身当命令 propose，等 commit + apply 后读状态机 | 一轮完整复制（写日志 + fsync + 多数派） | 绝对正确，但读付写的代价，无人采用 |
-| **ReadIndex**（论文 §6.4） | leader 记当前 commitIndex 为 readIndex → 一轮心跳确认仍被多数派承认 → 等 `lastApplied >= readIndex` 后直读本地状态机 | 一轮心跳 RTT + 等 apply，不占日志 | 线性一致；心跳确认堵废黜坑，等 apply 堵新 leader 坑 |
-| Lease read | 连心跳都省：leader 靠时钟租约断言「选举超时内我必然还是 leader」，直接读 | 近乎零 | 线性一致，但前提是各节点时钟漂移有界——用硬件假设换性能 |
-| **harbor stale read（§7）** | 任何节点直查本地内存索引 | 零 | 不担保：可能落后一个复制窗口；与 Nacos naming 实际读语义一致 |
+| 路线                        | 原理                                                                                                                 | 每次读代价                              | 担保与前提                                                   |
+|-----------------------------|----------------------------------------------------------------------------------------------------------------------|-----------------------------------------|--------------------------------------------------------------|
+| 读走日志（Read as Log）     | 把读本身当命令 propose，等 commit + apply 后读状态机                                                                 | 一轮完整复制（写日志 + fsync + 多数派） | 绝对正确，但读付写的代价，无人采用                           |
+| **ReadIndex**（论文 §6.4）  | leader 记当前 commitIndex 为 readIndex → 一轮心跳确认仍被多数派承认 → 等 `lastApplied >= readIndex` 后直读本地状态机 | 一轮心跳 RTT + 等 apply，不占日志       | 线性一致；心跳确认堵废黜坑，等 apply 堵新 leader 坑          |
+| Lease read                  | 连心跳都省：leader 靠时钟租约断言「选举超时内我必然还是 leader」，直接读                                             | 近乎零                                  | 线性一致，但前提是各节点时钟漂移有界——用硬件假设换性能       |
+| **harbor stale read（§7）** | 任何节点直查本地内存索引                                                                                             | 零                                      | 不担保：可能落后一个复制窗口；与 Nacos naming 实际读语义一致 |
 
 采用面上，线性一致读是 KV 存储的标配而非注册中心的：etcd 默认 ReadIndex，TiKV 提供 lease read 与 follower read（follower 向 leader 要 readIndex 后本地等 apply，读流量不打 leader）；JRaft 同样提供 ReadIndex/lease 路线，但 Nacos naming 的读实际直查内存索引（§7 已钉）——与 harbor 同侧。ZK 的常态读也是 follower 本地旧读，要线性一致得显式 `sync()`（§10）：三家注册中心在「读默认不担保」上站同一侧，只有把读当产品的系统才把 ReadIndex 当标配。
 

@@ -16,17 +16,17 @@
 
 ## 1. 基因差异：一张表看懂两者为何长成这样
 
-| 维度 | Kafka | RocketMQ | 机制出处 |
-|---|---|---|---|
-| 物理日志 | 每分区独立 segment 日志 | 全 broker 一条 CommitLog，所有 topic 混写 | 集群篇 §2 |
-| topic/分区很多时 | 分区日志多路并发写，退化为随机写 | 仍是一条顺序写（**高 topic 数优势来源**） | 集群篇 §2、成因篇 §1.1 |
-| 复制粒度 | 分区级 ISR，自动选主、秒级切换 | broker 组级整条 CommitLog，传统主从**不自动选主** | 集群篇 §3 |
-| 持久性口径 | `acks` × `min.insync.replicas` **按 topic 滑动** | SYNC/ASYNC_FLUSH + SYNC/ASYNC_MASTER **按部署定死** | 集群篇 §3.1、副本篇 §2 |
-| 分片变更 | 分区只增不减，增分区破坏 key 路由 | 各 broker 独立改队列数，队列是轻量索引 | 集群篇 §2、§4.1 |
-| 扩容搬数据 | 要显式 partition reassignment 物理搬迁 | 不搬，新队列接新写入 | 集群篇 §5 |
-| 位点模型 | 位点即压缩 topic（`__consumer_offsets`），一切皆日志 | broker 端 `ConsumerOffsetStore`（内存 map + 快照） | 消费篇 §2 |
-| 消息级语义 | 分区内有序（天然属性，无显式 API） | 事务/延时/重试队列/死信/tag·SQL92 过滤（服务端契约） | 本文 §3 |
-| 元数据节点 | CP：Raft 复制日志 | AP：NameServer 无状态登记处，几千行 | 集群篇 §1 |
+| 维度             | Kafka                                                | RocketMQ                                             | 机制出处               |
+|------------------|------------------------------------------------------|------------------------------------------------------|------------------------|
+| 物理日志         | 每分区独立 segment 日志                              | 全 broker 一条 CommitLog，所有 topic 混写            | 集群篇 §2              |
+| topic/分区很多时 | 分区日志多路并发写，退化为随机写                     | 仍是一条顺序写（**高 topic 数优势来源**）            | 集群篇 §2、成因篇 §1.1 |
+| 复制粒度         | 分区级 ISR，自动选主、秒级切换                       | broker 组级整条 CommitLog，传统主从**不自动选主**    | 集群篇 §3              |
+| 持久性口径       | `acks` × `min.insync.replicas` **按 topic 滑动**     | SYNC/ASYNC_FLUSH + SYNC/ASYNC_MASTER **按部署定死**  | 集群篇 §3.1、副本篇 §2 |
+| 分片变更         | 分区只增不减，增分区破坏 key 路由                    | 各 broker 独立改队列数，队列是轻量索引               | 集群篇 §2、§4.1        |
+| 扩容搬数据       | 要显式 partition reassignment 物理搬迁               | 不搬，新队列接新写入                                 | 集群篇 §5              |
+| 位点模型         | 位点即压缩 topic（`__consumer_offsets`），一切皆日志 | broker 端 `ConsumerOffsetStore`（内存 map + 快照）   | 消费篇 §2              |
+| 消息级语义       | 分区内有序（天然属性，无显式 API）                   | 事务/延时/重试队列/死信/tag·SQL92 过滤（服务端契约） | 本文 §3                |
+| 元数据节点       | CP：Raft 复制日志                                    | AP：NameServer 无状态登记处，几千行                  | 集群篇 §1              |
 
 一句话：**Kafka 把复杂度押在"日志 + 分区副本自治"上，RocketMQ 把复杂度押在"消息语义 + 极简运维"上。** 两者的强项恰好是对方的弱项。
 
@@ -88,11 +88,11 @@ slave 可直接供消费端读——master 压力大时消费端自动降级拉 
 
 ### 5.1 三个丢失窗口
 
-| 阶段 | Kafka | RocketMQ | 机制出处 |
-|---|---|---|---|
-| ① 发送（producer→broker ack） | `acks` 决定 broker 何时回 ack；幂等 producer（3.0 默认开）防重防乱 | ack 契约由刷盘+复制模式共同决定；失败重试换队列 + MQFaultStrategy | 集群篇 §3.1、成因篇 §1.3 |
-| ② 存储（内存→盘 + 副本） | 押副本冗余，**热路径不 fsync**；`acks=all` 等 ISR 全员追平 offset（进 page cache） | 两个正交旋钮：刷盘（本机 fsync）+ 主从复制（跨节点冗余） | 集群篇 §3.1、刷盘篇 §8.1 |
-| ③ 消费（位点 vs 处理） | 位点是分区级批量 offset，`enable.auto.commit` 先提交后处理即丢 | 位点 broker 端；消息级 ack + 失败进重试队列 | 集群篇 §4.1、本文 §3.3 |
+| 阶段                          | Kafka                                                                              | RocketMQ                                                          | 机制出处                 |
+|-------------------------------|------------------------------------------------------------------------------------|-------------------------------------------------------------------|--------------------------|
+| ① 发送（producer→broker ack） | `acks` 决定 broker 何时回 ack；幂等 producer（3.0 默认开）防重防乱                 | ack 契约由刷盘+复制模式共同决定；失败重试换队列 + MQFaultStrategy | 集群篇 §3.1、成因篇 §1.3 |
+| ② 存储（内存→盘 + 副本）      | 押副本冗余，**热路径不 fsync**；`acks=all` 等 ISR 全员追平 offset（进 page cache） | 两个正交旋钮：刷盘（本机 fsync）+ 主从复制（跨节点冗余）          | 集群篇 §3.1、刷盘篇 §8.1 |
+| ③ 消费（位点 vs 处理）        | 位点是分区级批量 offset，`enable.auto.commit` 先提交后处理即丢                     | 位点 broker 端；消息级 ack + 失败进重试队列                       | 集群篇 §4.1、本文 §3.3   |
 
 ### 5.2 存储阶段的哲学分野：副本冗余 vs 本机落盘
 
@@ -116,11 +116,11 @@ slave 可直接供消费端读——master 压力大时消费端自动降级拉 
 
 抛开配置谈丢失没有意义，但**发行版默认值**决定了多数人的真实处境：
 
-| | Kafka（3.0+） | RocketMQ（发行版默认） |
-|---|---|---|
-| 发送/存储口径 | `acks=all`（默认） | `ASYNC_FLUSH` + `ASYNC_MASTER` |
-| 默认含义 | 已有多副本冗余，抗单节点丢 | 进 page cache 即返回，500ms 节拍后台刷；复制异步 |
-| 断电丢失窗口 | ISR 未 fsync，同机房全断电可能丢已提交 | 丢 ≤ 1 个刷盘节拍（500ms），且**仅断电/宕机兑现**；JVM 进程崩溃 OS 兜底不丢（刷盘篇 §8.1） |
+|               | Kafka（3.0+）                          | RocketMQ（发行版默认）                                                                     |
+|---------------|----------------------------------------|--------------------------------------------------------------------------------------------|
+| 发送/存储口径 | `acks=all`（默认）                     | `ASYNC_FLUSH` + `ASYNC_MASTER`                                                             |
+| 默认含义      | 已有多副本冗余，抗单节点丢             | 进 page cache 即返回，500ms 节拍后台刷；复制异步                                           |
+| 断电丢失窗口  | ISR 未 fsync，同机房全断电可能丢已提交 | 丢 ≤ 1 个刷盘节拍（500ms），且**仅断电/宕机兑现**；JVM 进程崩溃 OS 兜底不丢（刷盘篇 §8.1） |
 
 > Kafka 那一格的前提是副本同机房；配 `min.insync.replicas≥2` 且副本**跨机架/跨机房**放置时，单机架断电由其他机架的存活副本兜住，已提交消息不丢——**跨机架副本是缓解 correlated failure（机架/机房级断电）的标准手段**。RocketMQ 侧同理：跨机架部署从库 + `SYNC_MASTER`（`inSyncReplicas≥2`）可把冗余锚到不同故障域，对齐 Kafka 的抗断电能力。
 
@@ -137,11 +137,11 @@ slave 可直接供消费端读——master 压力大时消费端自动降级拉 
 
 ### 5.5 收束：怎么配才不丢
 
-| 目标 | Kafka | RocketMQ |
-|---|---|---|
+| 目标     | Kafka                                                                                  | RocketMQ                                                                   |
+|----------|----------------------------------------------------------------------------------------|----------------------------------------------------------------------------|
 | 存储不丢 | `acks=all` + `min.insync.replicas≥2` + `unclean.leader.election=false`（+ 副本跨机架） | `flushDiskType=SYNC_FLUSH` + `brokerRole=SYNC_MASTER` + `inSyncReplicas≥2` |
-| 消费不丢 | 关自动提交，处理成功后再手动提交位点 | 消费成功后再返回 CONSUME_SUCCESS（失败自动进重试队列） |
-| 代价 | 每写等 ISR 全员追平（管道化摊薄，同机房通常多零点几~几 ms） | 每 ack 一次 fsync + 一个复制 RTT |
+| 消费不丢 | 关自动提交，处理成功后再手动提交位点                                                   | 消费成功后再返回 CONSUME_SUCCESS（失败自动进重试队列）                     |
+| 代价     | 每写等 ISR 全员追平（管道化摊薄，同机房通常多零点几~几 ms）                            | 每 ack 一次 fsync + 一个复制 RTT                                           |
 
 一句话：**两者的"不丢"都是明码标价的——用吞吐/延迟换持久性。** 差别只在 RocketMQ 默认把旋钮拨向吞吐（需手动收紧）、Kafka 默认已拨向持久（acks=all）；以及 RocketMQ 多一个 Kafka 热路径不做的"本机 fsync"维度。
 
@@ -153,37 +153,37 @@ slave 可直接供消费端读——master 压力大时消费端自动降级拉 
 
 生产侧由 `acks` × `retries` × 幂等 × 事务四个旋钮决定：
 
-| 语义 | 生产侧配置 | 风险 |
-|---|---|---|
-| at-most-once | `acks=0` + `retries=0` | 不等 broker 确认就返回，broker 挂或网络丢包直接丢 |
-| at-least-once | `acks=1` 或 `all` + `retries>0` | 不丢，但重试可能写重复（`acks=1` 在 leader 切换时尤甚） |
-| exactly-once（单会话内） | `enable.idempotence=true`（3.0 起默认开） | PID + 每分区 sequence number，broker 侧去重；`max.in.flight.requests.per.connection<=5` 仍保序 |
-| exactly-once（跨会话/跨分区） | `transactional.id` + 事务 | epoch fencing 掉僵尸生产者 + commit/abort marker |
+| 语义                          | 生产侧配置                                | 风险                                                                                           |
+|-------------------------------|-------------------------------------------|------------------------------------------------------------------------------------------------|
+| at-most-once                  | `acks=0` + `retries=0`                    | 不等 broker 确认就返回，broker 挂或网络丢包直接丢                                              |
+| at-least-once                 | `acks=1` 或 `all` + `retries>0`           | 不丢，但重试可能写重复（`acks=1` 在 leader 切换时尤甚）                                        |
+| exactly-once（单会话内）      | `enable.idempotence=true`（3.0 起默认开） | PID + 每分区 sequence number，broker 侧去重；`max.in.flight.requests.per.connection<=5` 仍保序 |
+| exactly-once（跨会话/跨分区） | `transactional.id` + 事务                 | epoch fencing 掉僵尸生产者 + commit/abort marker                                               |
 
 消费侧由**位点提交时机**决定端到端语义：
 
-| 语义 | 消费侧做法 | 风险 |
-|---|---|---|
-| at-most-once | 先提交位点，再处理 | 崩溃即丢 |
-| at-least-once | 处理成功后再 `commitSync` / `commitAsync` | 崩溃或 rebalance 后重投 → 重复，业务需幂等 |
-| exactly-once | 事务内 `sendOffsetsToTransaction()` + 下游 `isolation.level=read_committed` | 只在 Kafka 内部闭环成立 |
+| 语义          | 消费侧做法                                                                  | 风险                                       |
+|---------------|-----------------------------------------------------------------------------|--------------------------------------------|
+| at-most-once  | 先提交位点，再处理                                                          | 崩溃即丢                                   |
+| at-least-once | 处理成功后再 `commitSync` / `commitAsync`                                   | 崩溃或 rebalance 后重投 → 重复，业务需幂等 |
+| exactly-once  | 事务内 `sendOffsetsToTransaction()` + 下游 `isolation.level=read_committed` | 只在 Kafka 内部闭环成立                    |
 
 ### 6.2 4.4 实测默认值
 
 下面不是查文档，是本地 4.4.0 客户端直接构造 `ProducerConfig` / `ConsumerConfig` 后打印 `values()` 得到的**生效默认值**：
 
-| 客户端 | 配置项 | 4.4 默认值 | 含义 |
-|---|---|---|---|
-| producer | `acks` | `-1`（all） | 默认已带多副本保护（呼应 §5.3） |
-| producer | `retries` | `2147483647` | 无限重试，由 `delivery.timeout.ms` 收口 |
-| producer | `enable.idempotence` | `true` | 重试不重复、不乱序 |
-| producer | `max.in.flight.requests.per.connection` | `5` | 幂等下仍保序的上限 |
-| producer | `request.timeout.ms` / `delivery.timeout.ms` | `30000` / `120000` | 单次请求 / 整体投递超时 |
-| producer | `transaction.timeout.ms` | `60000` | 超时未决由 broker 自动 abort |
-| consumer | `enable.auto.commit` | `true` | 见 §6.5 陷阱 |
-| consumer | `auto.commit.interval.ms` | `5000` | 周期提交 |
-| consumer | `isolation.level` | `read_uncommitted` | 不配就拿不到事务隔离 |
-| consumer | `auto.offset.reset` | `latest` | 新组从末尾开始 |
+| 客户端   | 配置项                                       | 4.4 默认值         | 含义                                    |
+|----------|----------------------------------------------|--------------------|-----------------------------------------|
+| producer | `acks`                                       | `-1`（all）        | 默认已带多副本保护（呼应 §5.3）         |
+| producer | `retries`                                    | `2147483647`       | 无限重试，由 `delivery.timeout.ms` 收口 |
+| producer | `enable.idempotence`                         | `true`             | 重试不重复、不乱序                      |
+| producer | `max.in.flight.requests.per.connection`      | `5`                | 幂等下仍保序的上限                      |
+| producer | `request.timeout.ms` / `delivery.timeout.ms` | `30000` / `120000` | 单次请求 / 整体投递超时                 |
+| producer | `transaction.timeout.ms`                     | `60000`            | 超时未决由 broker 自动 abort            |
+| consumer | `enable.auto.commit`                         | `true`             | 见 §6.5 陷阱                            |
+| consumer | `auto.commit.interval.ms`                    | `5000`             | 周期提交                                |
+| consumer | `isolation.level`                            | `read_uncommitted` | 不配就拿不到事务隔离                    |
+| consumer | `auto.offset.reset`                          | `latest`           | 新组从末尾开始                          |
 
 所以 4.4 的默认组合（`acks=all` + 无限重试 + 幂等）已经是"不丢 + 单会话内不重"，比传统 at-least-once 强一档；**跨进程重启**（PID 变了）重复仍会回来，这正是事务要补的那一环。
 
@@ -197,12 +197,12 @@ slave 可直接供消费端读——master 压力大时消费端自动降级拉 
 
 ### 6.4 与 RocketMQ 对照
 
-| | RocketMQ | Kafka |
-|---|---|---|
-| 官方语义 | 只有 at-least-once | at-most / at-least / exactly-once 三档可配 |
-| 重复来源 | 消费侧重投（重试队列 → 死信队列）；生产端 `retryTimesWhenSendFailed` 重试时，若 broker 已落盘但响应丢失也会重复（默认不做生产侧去重） | 生产侧重试（**默认已被幂等消掉**）+ 消费侧位点未提交后 rebalance 重投 |
-| 要 exactly-once | 业务侧自己幂等（msgId / 业务唯一键） | 事务 + `read_committed`（官方支持） |
-| 未决兜底 | broker 定时回查本地事务状态 | 无回查，`transaction.timeout.ms` 到点由 broker 自动 abort |
+|                 | RocketMQ                                                                                                                              | Kafka                                                                 |
+|-----------------|---------------------------------------------------------------------------------------------------------------------------------------|-----------------------------------------------------------------------|
+| 官方语义        | 只有 at-least-once                                                                                                                    | at-most / at-least / exactly-once 三档可配                            |
+| 重复来源        | 消费侧重投（重试队列 → 死信队列）；生产端 `retryTimesWhenSendFailed` 重试时，若 broker 已落盘但响应丢失也会重复（默认不做生产侧去重） | 生产侧重试（**默认已被幂等消掉**）+ 消费侧位点未提交后 rebalance 重投 |
+| 要 exactly-once | 业务侧自己幂等（msgId / 业务唯一键）                                                                                                  | 事务 + `read_committed`（官方支持）                                   |
+| 未决兜底        | broker 定时回查本地事务状态                                                                                                           | 无回查，`transaction.timeout.ms` 到点由 broker 自动 abort             |
 
 > 别把 RocketMQ 的事务消息当成 exactly-once：它解决的是"本地事务与消息投递的最终一致"（半消息 + 回查），不是投递去重。
 
@@ -216,19 +216,19 @@ slave 可直接供消费端读——master 压力大时消费端自动降级拉 
 
 ### 7.1 速查表
 
-| 判断维度 | 倾向 Kafka | 倾向 RocketMQ |
-|---|---|---|
-| 负载性质 | 流式数据管道、日志、事件源 | 在线业务消息、交易解耦 |
-| topic 规模 | 少 topic 大流量 | 海量 topic |
-| 功能需求 | 吞吐 + 生态 + compaction | 事务/延时/重试/过滤/轨迹 |
-| 持久性口径 | 按 topic 滑动（acks × ISR） | 按部署定死（刷盘 + 主备） |
-| 故障切换 | 分区级自动选主 | 传统主从人工/DLedger 才自动 |
-| 扩容 | 接受 reassignment 搬数据 | 加节点不搬数据 |
-| 运维取向 | 接受 KRaft/ZK 复杂度换分区自治 | 接受无自动选主换极简运维 |
-| 顺序性 | 分区内天然有序 | 服务端契约式顺序消息 |
-| 丢消息（默认配置） | 默认 acks=all，抗单节点丢 | 默认异步刷盘+异步复制，需手动调 SYNC |
-| 持久性锚点 | 副本冗余，热路径不 fsync | 本机落盘 + 主从复制，两维正交 |
-| 投递语义（重复） | 三档可配：at-most / at-least / exactly-once（事务），默认 at-least 且生产侧幂等 | 只有 at-least-once，exactly-once 靠业务幂等 |
+| 判断维度           | 倾向 Kafka                                                                      | 倾向 RocketMQ                               |
+|--------------------|---------------------------------------------------------------------------------|---------------------------------------------|
+| 负载性质           | 流式数据管道、日志、事件源                                                      | 在线业务消息、交易解耦                      |
+| topic 规模         | 少 topic 大流量                                                                 | 海量 topic                                  |
+| 功能需求           | 吞吐 + 生态 + compaction                                                        | 事务/延时/重试/过滤/轨迹                    |
+| 持久性口径         | 按 topic 滑动（acks × ISR）                                                     | 按部署定死（刷盘 + 主备）                   |
+| 故障切换           | 分区级自动选主                                                                  | 传统主从人工/DLedger 才自动                 |
+| 扩容               | 接受 reassignment 搬数据                                                        | 加节点不搬数据                              |
+| 运维取向           | 接受 KRaft/ZK 复杂度换分区自治                                                  | 接受无自动选主换极简运维                    |
+| 顺序性             | 分区内天然有序                                                                  | 服务端契约式顺序消息                        |
+| 丢消息（默认配置） | 默认 acks=all，抗单节点丢                                                       | 默认异步刷盘+异步复制，需手动调 SYNC        |
+| 持久性锚点         | 副本冗余，热路径不 fsync                                                        | 本机落盘 + 主从复制，两维正交               |
+| 投递语义（重复）   | 三档可配：at-most / at-least / exactly-once（事务），默认 at-least 且生产侧幂等 | 只有 at-least-once，exactly-once 靠业务幂等 |
 
 ### 7.2 决策树
 

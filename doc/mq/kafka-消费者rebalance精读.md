@@ -6,12 +6,12 @@
 
 消费组的本质是**分区到成员的独占映射**（同组内一个分区只能被一个成员消费）。任何让"成员集合"或"分区集合"发生变化的事件，都必须重算这张映射——这就是 rebalance。四类触发源：
 
-| 触发源 | 具体事件 | 判定点 |
-|---|---|---|
-| 成员进出 | 新 consumer `subscribe()`、正常 `close()`（主动 LeaveGroup）、进程崩溃 | coordinator 按成员心跳租约判死 |
-| 应用线程卡死 | 两次 `poll()` 间隔超过 `max.poll.interval.ms` | 客户端自己判定并发起退出 |
-| 订阅/元数据变化 | 订阅集变化、topic 分区扩容、正则订阅匹配到新 topic | 客户端检测到 subscription/metadata 版本变化，或服务端重算 target assignment |
-| 协调者迁移 | GroupCoordinator 所在 broker 下线（controller 重指派）| 新 coordinator 返回 `NOT_LEADER_OR_FOLLOWER`/空组，成员重新入组 |
+| 触发源          | 具体事件                                                               | 判定点                                                                      |
+|-----------------|------------------------------------------------------------------------|-----------------------------------------------------------------------------|
+| 成员进出        | 新 consumer `subscribe()`、正常 `close()`（主动 LeaveGroup）、进程崩溃 | coordinator 按成员心跳租约判死                                              |
+| 应用线程卡死    | 两次 `poll()` 间隔超过 `max.poll.interval.ms`                          | 客户端自己判定并发起退出                                                    |
+| 订阅/元数据变化 | 订阅集变化、topic 分区扩容、正则订阅匹配到新 topic                     | 客户端检测到 subscription/metadata 版本变化，或服务端重算 target assignment |
+| 协调者迁移      | GroupCoordinator 所在 broker 下线（controller 重指派）                 | 新 coordinator 返回 `NOT_LEADER_OR_FOLLOWER`/空组，成员重新入组             |
 
 **两个超时必须分开理解**（这是误配的最大来源）：`session.timeout.ms` 由**后台心跳线程**喂，兜"进程死了"；`max.poll.interval.ms` 由**应用线程**喂，兜"进程活着但卡在业务里"。KIP-62 之后心跳已独立成线程，所以死循环卡在 `poll()` 之外时走的是后者而不是前者。当前默认值：`session.timeout.ms=45000`、`heartbeat.interval.ms=3000`、`max.poll.interval.ms=300000`（ConsumerConfig 的 define 块）。另有一条不显眼但关键的换算：classic 协议下 `JoinGroup` 请求里的 `rebalance.timeout.ms` 字段，对 consumer 类型直接取 `max.poll.interval.ms`（GroupRebalanceConfig L53-57），而 `rebalance.timeout.ms` 这个配置只对 connect/streams 这类非 consumer 协议生效（同文件 L60）——所以 coordinator 等待全员到齐的预算 = 应用线程允许的最长停顿，不是另一个独立旋钮。
 
@@ -62,17 +62,17 @@ classic 协议的 `JoinGroup → SyncGroup` 两步里，**leader（第一个入�
 
 ## 5. 三代横向对比
 
-| 维度 | Eager | Cooperative (KIP-429) | KIP-848 (consumer 协议) |
-|---|---|---|---|
-| 协商 RPC | JoinGroup + SyncGroup + Heartbeat | 同左 | ConsumerGroupHeartbeat 一支 |
-| 谁算分配 | leader 成员，客户端 assignor | leader 成员，客户端 assignor | coordinator，服务端 assignor |
-| 是否要全员到齐 | 是 | 是 | 否（无全局屏障） |
-| 未参与迁移的分区 | 中断 | 不中断 | 不中断 |
-| 一轮迁移的往返 | 1 轮（但全量搬） | ≥2 轮 | 每成员各自收敛，与组大小无关 |
-| 会话/心跳参数 | 客户端三旋钮 | 客户端三旋钮 | 服务端下发 |
-| 自定义策略落点 | `ConsumerPartitionAssignor` | 同左 | `ConsumerGroupPartitionAssignor`（broker 侧） |
-| 客户端默认路径 | **是**（默认 `RangeAssignor` 只声明 EAGER） | 需显式选 `CooperativeStickyAssignor` | 需 `group.protocol=consumer`（计划 5.0 起默认） |
-| 主要瓶颈 | 组大小 × 停顿 | 屏障等待 + leader 单点 | 只剩单成员回调耗时 |
+| 维度             | Eager                                       | Cooperative (KIP-429)                | KIP-848 (consumer 协议)                         |
+|------------------|---------------------------------------------|--------------------------------------|-------------------------------------------------|
+| 协商 RPC         | JoinGroup + SyncGroup + Heartbeat           | 同左                                 | ConsumerGroupHeartbeat 一支                     |
+| 谁算分配         | leader 成员，客户端 assignor                | leader 成员，客户端 assignor         | coordinator，服务端 assignor                    |
+| 是否要全员到齐   | 是                                          | 是                                   | 否（无全局屏障）                                |
+| 未参与迁移的分区 | 中断                                        | 不中断                               | 不中断                                          |
+| 一轮迁移的往返   | 1 轮（但全量搬）                            | ≥2 轮                                | 每成员各自收敛，与组大小无关                    |
+| 会话/心跳参数    | 客户端三旋钮                                | 客户端三旋钮                         | 服务端下发                                      |
+| 自定义策略落点   | `ConsumerPartitionAssignor`                 | 同左                                 | `ConsumerGroupPartitionAssignor`（broker 侧）   |
+| 客户端默认路径   | **是**（默认 `RangeAssignor` 只声明 EAGER） | 需显式选 `CooperativeStickyAssignor` | 需 `group.protocol=consumer`（计划 5.0 起默认） |
+| 主要瓶颈         | 组大小 × 停顿                               | 屏障等待 + leader 单点               | 只剩单成员回调耗时                              |
 
 **调参清单**（按收益排序）：① 滚动升级期用 `CooperativeStickyAssignor` 并确认所有成员版本/配置一致（否则按交集退化 Eager）；② 让 `max.poll.records` 小到单批处理耗时远小于 `max.poll.interval.ms`，并保证处理线程内不再叠长耗时同步 RPC；③ 弹性伸缩一次别加太多实例——每加一个都要走一轮协议；④ 静态成员 `group.instance.id` 让 Pod 重启不改变成员身份，避免"重启即 rebalance"（classic 与新协议都支持，ConsumerMembershipManager L112 保留该字段）；⑤ 上 `group.protocol=consumer` 后别再手工调心跳/会话，交给服务端；⑥ 回滚预案里写死 `group.consumer.migration.policy`，避免混合视图。
 
@@ -80,16 +80,16 @@ classic 协议的 `JoinGroup → SyncGroup` 两步里，**leader（第一个入�
 
 两者都在解决"分区/队列到实例的独占映射如何随集群变化重算"，但**权威在哪**这一点上是两种哲学。
 
-| 维度 | Kafka classic | Kafka KIP-848 | RocketMQ（push + client rebalance） |
-|---|---|---|---|
-| 分配是谁算的 | 组内 leader 成员 | coordinator 服务端 | **本实例自己算**（无 leader、无协调者） |
-| 权威视图 | generation.id + 协议名 | target assignment epoch | 无——只保证"输入相同 + 函数相同" |
-| 成员名单从哪来 | coordinator 组内登记 | coordinator 登记 | 向 broker 发 `GET_CONSUMER_LIST_BY_GROUP` 现查（RebalanceImpl L297 → MQClientInstance L1355-1370） |
-| 触发方式 | 事件驱动（心跳应答里的 rebalance 标记） | 心跳应答带目标分配 | **独立线程周期轮询** 20s，未收敛退到 1s 快档（RebalanceService L25-30/L43-56）+ 心跳成功后 `rebalanceImmediately()` |
-| 撤销语义 | 强制 revoke 回调，必须提交位点 | 成员向服务端确认后才替换 | 直接把 `ProcessQueue` 置 dropped，不回调业务（`updateProcessQueueTableInRebalance` L440-446） |
-| 排他保证 | 服务端视图天然排他 | 同左 | 并发消费**不加锁**，靠收敛窗口容忍重叠；顺序消费才申请 broker 队列锁（RebalanceImpl L153-181，broker 租约 60s，RebalanceLockManager L33-34） |
-| 空窗风险 | 屏障期内全组停 | 无屏障，逐成员收敛 | 各实例输入快照非同一时刻 → 短暂**重复消费**与**队列无人认领** |
-| 大规模表现 | 屏障等待随组大小恶化 | 与组大小近似无关 | 每实例独立算，扩容不引入协商，但 RPC 查询成员名单的放大在 broker |
+| 维度           | Kafka classic                           | Kafka KIP-848            | RocketMQ（push + client rebalance）                                                                                                          |
+|----------------|-----------------------------------------|--------------------------|----------------------------------------------------------------------------------------------------------------------------------------------|
+| 分配是谁算的   | 组内 leader 成员                        | coordinator 服务端       | **本实例自己算**（无 leader、无协调者）                                                                                                      |
+| 权威视图       | generation.id + 协议名                  | target assignment epoch  | 无——只保证"输入相同 + 函数相同"                                                                                                              |
+| 成员名单从哪来 | coordinator 组内登记                    | coordinator 登记         | 向 broker 发 `GET_CONSUMER_LIST_BY_GROUP` 现查（RebalanceImpl L297 → MQClientInstance L1355-1370）                                           |
+| 触发方式       | 事件驱动（心跳应答里的 rebalance 标记） | 心跳应答带目标分配       | **独立线程周期轮询** 20s，未收敛退到 1s 快档（RebalanceService L25-30/L43-56）+ 心跳成功后 `rebalanceImmediately()`                          |
+| 撤销语义       | 强制 revoke 回调，必须提交位点          | 成员向服务端确认后才替换 | 直接把 `ProcessQueue` 置 dropped，不回调业务（`updateProcessQueueTableInRebalance` L440-446）                                                |
+| 排他保证       | 服务端视图天然排他                      | 同左                     | 并发消费**不加锁**，靠收敛窗口容忍重叠；顺序消费才申请 broker 队列锁（RebalanceImpl L153-181，broker 租约 60s，RebalanceLockManager L33-34） |
+| 空窗风险       | 屏障期内全组停                          | 无屏障，逐成员收敛       | 各实例输入快照非同一时刻 → 短暂**重复消费**与**队列无人认领**                                                                                |
+| 大规模表现     | 屏障等待随组大小恶化                    | 与组大小近似无关         | 每实例独立算，扩容不引入协商，但 RPC 查询成员名单的放大在 broker                                                                             |
 
 三条最值得记的差异：
 
