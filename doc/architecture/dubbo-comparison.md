@@ -174,7 +174,7 @@ Dubbo 3.3 将 REST 重新定位为 Triple 协议之上的访问层（Triple REST
 | 能力维度       | Jaws                                                                                                                                                                      | Dubbo                                | 差距评估 |
 |----------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------|--------------------------------------|----------|
 | **Token 鉴权** | TokenAuthFilter                                                                                                                                                           | 同                                   | **持平** |
-| **TLS / mTLS** | 服务端 TLS + mTLS：cert+key→TLS、trustCert→ClientAuth.REQUIRE，覆盖 HTTP/2 / wire / adaptive（ALPN→h2 或 http/1.1）；**jaws 二进制协议（`dubbo://` 的对应物）无原生 TLS** | 原生 SSL/TLS，覆盖主 `dubbo://` 协议 | 中等差距 |
+| **TLS / mTLS** | 服务端 TLS + mTLS：cert+key→TLS、trustCert→ClientAuth.REQUIRE，覆盖 HTTP/2 / wire / adaptive（ALPN→h2 或 http/1.1）；**jaws 二进制协议（`dubbo://` 的对应物）刻意不做原生 TLS——加密场景由 wire/HTTP/2 传输承载，二进制协议专注可信内网的高频明文链路** | 原生 SSL/TLS，覆盖主 `dubbo://` 协议 | **有意取舍** |
 | **RBAC/权限**  | 不支持                                                                                                                                                                    | 支持                                 | 中等差距 |
 
 ## 九、差距最大的 Top 5 领域
