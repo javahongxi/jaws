@@ -1,5 +1,7 @@
 # JVM 实战笔记：Linux 判断进程 CPU 高低 —— top · pidstat · /proc · 线程定位
 
+> 本文为 `doc/jvm` 系列之一，系列总览与阅读地图见 [`jvm-0.md`](jvm-0.md)。
+>
 > 定性：个人学习笔记，非框架文档。主题偏 Linux 侧进程 CPU 占用判断，作为 JVM 实战排查
 > （定位高 CPU 线程 → jstack/JFR 找代码）的前置动线（截至 2026-11）。
 
