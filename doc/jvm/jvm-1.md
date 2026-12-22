@@ -191,7 +191,7 @@ JDK 9+  -Xlog:gc*:file=gc.log:time,uptime:filecount=10,filesize=10m   # JEP 158 
 低开销剖析这件事从此不需要第三方 agent。
 
 > 基于这套日志实战定位 Full GC（触发原因字段对照、回收效果判读、dump/MAT/Arthas 排查动线）
-> 见展开笔记 [`jvm-2.md`](jvm-2.md)。
+> 见展开笔记 [`jvm-4.md`](jvm-4.md)。
 
 ---
 
