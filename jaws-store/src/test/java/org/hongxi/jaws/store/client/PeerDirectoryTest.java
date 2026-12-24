@@ -7,6 +7,7 @@ import org.hongxi.jaws.rpc.URL;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -118,5 +119,36 @@ class PeerDirectoryTest {
         directory.close();
         assertEquals(List.of("self-only"), directory.members());
         directory.close();
+    }
+
+    @Test
+    void aPeerChangePushesToTheSubscriberWithoutWaitingForATick() {
+        // The in-process registry notifies synchronously on register/unregister, so this is
+        // a direct call rather than a wait: subscribing must deliver the current roster once
+        // up front, then push on a peer publishing, then stop once this member unsubscribes.
+        AtomicInteger pushes = new AtomicInteger();
+        PeerDirectory first = new PeerDirectory(localRegistry(), "peer-group-h", "first");
+        first.start(pushes::incrementAndGet);
+        int afterSubscribe = pushes.get();
+        assertTrue(afterSubscribe >= 1, "subscribing delivers the current roster without a poll");
+
+        PeerDirectory second = new PeerDirectory(localRegistry(), "peer-group-h", "second");
+        second.start();
+        try {
+            assertEquals(afterSubscribe + 1, pushes.get(),
+                    "a peer publishing must push to the subscriber, not wait out the 5s tick");
+        } finally {
+            first.close();
+            // Retiring the subscription means a later change no longer reaches this member.
+            int afterClose = pushes.get();
+            PeerDirectory third = new PeerDirectory(localRegistry(), "peer-group-h", "third");
+            third.start();
+            try {
+                assertEquals(afterClose, pushes.get(), "no push reaches a closed member");
+            } finally {
+                third.close();
+            }
+            second.close();
+        }
     }
 }

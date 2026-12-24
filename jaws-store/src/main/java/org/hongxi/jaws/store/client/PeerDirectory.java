@@ -8,6 +8,7 @@ import org.hongxi.jaws.common.util.NetUtils;
 import org.hongxi.jaws.common.util.UrlUtils;
 import org.hongxi.jaws.config.RegistryConfig;
 import org.hongxi.jaws.exception.JawsFrameworkException;
+import org.hongxi.jaws.registry.NotifyListener;
 import org.hongxi.jaws.registry.Registry;
 import org.hongxi.jaws.registry.RegistryFactory;
 import org.hongxi.jaws.registry.RegistryService;
@@ -85,6 +86,14 @@ final class PeerDirectory implements Closeable {
     /** The registry this instance published to; absent when none was configured or publishing threw. */
     private Registry memberRegistry;
 
+    /**
+     * Listener handed to the center so a member join/leave arrives as a push rather than
+     * only on the next discovery poll; {@code null} when push was not wired (no callback
+     * given, or no registry). Kept so {@link #close()} can unsubscribe it. Its callback
+     * runs on the center's push thread, never this class's — the caller owns marshalling.
+     */
+    private NotifyListener memberListener;
+
     /** Held open so the advertised ip:port stays unique to this member. */
     private ServerSocket identitySocket;
     private URL memberUrl;
@@ -104,6 +113,23 @@ final class PeerDirectory implements Closeable {
      * only member, which is the pre-rebalance behaviour, not a failure.
      */
     void start() {
+        start(null);
+    }
+
+    /**
+     * Bind the identity port and publish this member to the registry center.
+     * Never throws: an instance that cannot publish still consumes as the group's
+     * only member, which is the pre-rebalance behaviour, not a failure.
+     *
+     * <p>When {@code onMembersChanged} is non-null this instance also subscribes to the
+     * center, so a peer joining or leaving is delivered as an event instead of surfacing
+     * only on the next discovery tick — the push leg that closes the {@code ≤1 tick}
+     * member-change window (store.md §11 "成员变化推送"). The callback runs on the center's
+     * push thread; the caller is responsible for handing it to its own serial point.
+     * Subscribing is best-effort: a center that refuses it still yields the roster on the
+     * poll, so push is an optimization layered over the unchanged polling fallback.
+     */
+    void start(Runnable onMembersChanged) {
         int port;
         try {
             identitySocket = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
@@ -120,6 +146,20 @@ final class PeerDirectory implements Closeable {
                     Registry registry = getRegistry(registryUrl);
                     registry.register(memberUrl);
                     memberRegistry = registry;
+                    // Subscribe after publishing so this instance is already in its own
+                    // listing: centers that support it (Harbor's bidirectional stream,
+                    // Nacos/ZK watchers, and the in-process LocalRegistry) then notify once
+                    // with the current roster immediately, so the first list arrives without
+                    // a poll, and every later change arrives as a push.
+                    if (onMembersChanged != null) {
+                        try {
+                            memberListener = (centerUrl, urls) -> onMembersChanged.run();
+                            registry.subscribe(memberUrl, memberListener);
+                        } catch (Throwable e) {
+                            log.warn("Failed to subscribe member changes of group {} on {},"
+                                    + " falling back to the discovery poll", group, registryUrl, e);
+                        }
+                    }
                 } catch (Throwable e) {
                     log.warn("Failed to publish member of group {} to {}, peers will not see this instance",
                             group, registryUrl, e);
@@ -171,6 +211,17 @@ final class PeerDirectory implements Closeable {
     @Override
     public void close() {
         if (memberRegistry != null && memberUrl != null) {
+            // Unsubscribe before unpublishing so the withdrawal itself is not delivered to
+            // a listener this instance is about to retire; a center that is already gone
+            // throws, which is harmless here — its session drops the ephemeral entry anyway.
+            if (memberListener != null) {
+                try {
+                    memberRegistry.unsubscribe(memberUrl, memberListener);
+                } catch (Throwable e) {
+                    log.debug("Skipping member unsubscribe on {}: unreachable", memberRegistry.getUrl(), e);
+                }
+                memberListener = null;
+            }
             try {
                 memberRegistry.unregister(memberUrl);
             } catch (Throwable e) {

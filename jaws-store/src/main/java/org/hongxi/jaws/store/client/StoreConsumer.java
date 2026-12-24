@@ -31,6 +31,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
@@ -376,7 +377,13 @@ public class StoreConsumer {
             // tick as broker discovery; both feed the rebalance decision, which runs on
             // this single-threaded executor and therefore needs no locking against pumps.
             peerDirectory = new PeerDirectory(registryConfig, consumerGroup, consumerId);
-            peerDirectory.start();
+            // Push leg: a member join/leave from the center schedules a refresh immediately,
+            // so the roster moves without waiting out the 5s tick, collapsing the member-change
+            // segment of the crash-takeover window. The callback runs on the center's push
+            // thread, so it only hands off to the pump executor: refreshPeers keeps its
+            // "serialized with the pumps" invariant (store.md §7.4) and the tick stays as the
+            // fallback for any event the center drops.
+            peerDirectory.start(this::onPeersPushed);
             refreshPeers();
             pumpExecutor.scheduleAtFixedRate(this::refreshBrokers, 0,
                     DISCOVERY_REFRESH_INTERVAL_SECONDS, TimeUnit.SECONDS);
@@ -893,6 +900,25 @@ public class StoreConsumer {
             }
         } catch (Exception e) {
             log.warn("Broker discovery refresh failed, retry next interval", e);
+        }
+    }
+
+    /**
+     * Push entry point wired into {@link PeerDirectory}'s registry subscription. Runs on
+     * the center's notify thread, so it does nothing but hand off to the pump executor —
+     * every roster read stays serialized with the pumps, and the actual refresh is the same
+     * {@link #refreshPeers()} the 5s tick drives (re-poll, diff, trigger rebalance on change).
+     * A stopped consumer drops the event; the tick would have too, and shutdown has no further
+     * use for it. A rejected task means the executor is already draining, same outcome.
+     */
+    private void onPeersPushed() {
+        if (stopped) {
+            return;
+        }
+        try {
+            pumpExecutor.execute(this::refreshPeers);
+        } catch (RejectedExecutionException e) {
+            log.debug("Dropping a pushed peer refresh: the pump executor is shutting down");
         }
     }
 
