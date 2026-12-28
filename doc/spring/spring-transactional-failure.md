@@ -1,6 +1,6 @@
 # Spring @Transactional 失效场景解读
 
-> 主题边界：只讲 **声明式事务为什么会失效**——AOP 代理未介入、异常未触发回滚、以及容易被误判为失效的传播语义问题。InnoDB 引擎层的事务与回滚机制（undo log、MVCC）见 [mysql-logs.md](./mysql-logs.md)，索引与事务无关，不在本篇展开。以 Spring 的 `@Transactional`（`org.springframework.transaction.annotation`）为准。
+> 主题边界：只讲 **声明式事务为什么会失效**——AOP 代理未介入、异常未触发回滚、以及容易被误判为失效的传播语义问题。InnoDB 引擎层的事务与回滚机制（undo log、MVCC）见 [mysql-logs.md](../mysql/mysql-logs.md)，索引与事务无关，不在本篇展开。以 Spring 的 `@Transactional`（`org.springframework.transaction.annotation`）为准。
 
 ---
 
