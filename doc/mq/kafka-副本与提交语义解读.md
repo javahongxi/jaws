@@ -41,6 +41,18 @@ HW = min(leader LEO, ISR 内各 follower 的 LEO)
 
 `min.insync.replicas`（默认 1，`ServerLogConfigs.MIN_IN_SYNC_REPLICAS_DEFAULT`）只在 `acks=all` 时生效：`appendRecordsToLeader` 里若 `ISR size < minIsr` 且 `requiredAcks == -1`，直接抛 `NotEnoughReplicasException`（客户端看到 `NOT_ENOUGH_REPLICAS`）。它是**准入下限**，不是等待条件。
 
+别把它和**副本因子 `replication.factor`** 混为一谈——两者是两道不同的线：`replication.factor` 是建 topic 时定"一共做几份副本"的**静态总量**，`min.insync.replicas` 是运行时"ISR 至少要活几名（计数含 leader 自己）才放行 `acks=all` 写入"的**动态下限**。二者配合才落得成持久性下限：如 `replication.factor=3` + `min.insync.replicas=2`，语义是"做 3 份，但一旦 ISR 缩到不足 2 名就拒写"，从而 leader 挂掉换主时至少还有一个 follower 已持有该消息。完整的"不丢"配置（再叠 `acks=all` + `unclean.leader.election=false` + 副本跨机架）属选型口径，见选型篇 §5.5。
+
+把上面的"确认点"翻译成"丢失窗口"：三档 acks 的差异**只在 broker 确认到哪一步就回包**，没有一档会强制 `fsync`，所以持久性下限全靠"确认点前移了多少 + 有没有副本兜底"决定。
+
+| 档位       | ack 返回点                          | 仍然会丢的场景                                                                                                                                                                                                                                     |
+|------------|-------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `acks=0`   | 请求交给网络即返回，**不等 broker** | 发送链路任一环**静默**失败——网络没到、leader 正在切换、broker 拒绝（超 `message.max.bytes`、topic 不存在）都收不到错误码；因判定"已发送成功"，`retries` 形同虚设不会补发；producer 进程在批真正发出前崩溃即丢缓冲（`send` 返回的 Future 只代表"已进 `RecordAccumulator` 队列"，非"已送达"，见发送篇 §1/§2）；即便 leader 收到也未 fsync，掉电丢且无副本兜底 |
+| `acks=1`   | leader 本地 append **进 page cache** 即返回 | leader 所在机器**掉电**：page cache 里未刷盘的字节丢失，且此档不等复制、没有 ISR 兜底；仅进程崩溃（机器没挂）时 OS 会继续把脏页刷下去，不丢                                                                                          |
+| `acks=all` | HW 越过本条（**ISR 全员**进 page cache） | 热路径同样不 fsync，只有 ISR **全员同时掉电**（correlated failure）才丢已提交数据；靠 `min.insync.replicas` + 副本跨机架/跨机房把冗余锚到不同故障域来收窄（选型篇 §5.3）                                                                       |
+
+一句收束：**`acks=0` 是发后即忘（连 leader 是否收到都不确认，丢失面最宽且不会重试）；`acks=1` 是"leader 进 page cache 就算数"（既不等复制、更不等刷盘）；`acks=all` 是"ISR 全员进 page cache 才算数"（仍不 fsync，把持久性押在副本冗余上）。** 三档之间没有"是否落盘"的区别，只有"确认点前移了多少"的区别。
+
 对照 RocketMQ（刷盘篇 §3/§4）：
 
 | 维度       | Kafka                                    | RocketMQ                                               |
@@ -111,3 +123,5 @@ follower 重启或重新加入时：
 7. leader epoch 解决什么问题？follower 重启如何截断？（换主后的脏尾识别；`OffsetForLeaderEpoch` 问结束位点后截断）
 8. RocketMQ 的 `inSyncReplicas` 与 Kafka 的 ISR 有何本质区别？（静态票数配置 vs 动态副本集合）
 9. 两边从副本读与索引复制的差异是什么？（Kafka 默认不可读、索引各副本自建；RocketMQ slave 默认可读、CQ 各自重派发）
+10. 三档 acks 各自的 ack 返回点与丢失窗口是什么？为什么说没有一档会强制 fsync？（0：交给网络即回，发送链路静默失败 + `retries` 失效 + 缓冲区崩溃 + leader 掉电无副本；1：leader 进 page cache 即回，仅 leader 掉电且无副本兜底才丢；all：ISR 全员进 page cache，只有全员同时掉电才丢；三档差异来自确认点前移而非落盘）
+11. `min.insync.replicas` 与 `replication.factor` 有什么区别？为什么单配前者不保证冗余？（前者是运行时 ISR 至少几名的动态下限、后者是建 topic 定死做几份副本的静态总量；只调 min.insync 而不做多副本，ISR 一开始就凑不齐、形同拒写或单副本）
