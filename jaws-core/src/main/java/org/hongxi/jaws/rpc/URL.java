@@ -5,7 +5,6 @@ import org.hongxi.jaws.common.JawsConstants;
 import org.hongxi.jaws.common.UrlParam;
 import org.hongxi.jaws.exception.JawsServiceException;
 
-import java.io.File;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
@@ -303,7 +302,7 @@ public class URL {
 
     public String getUri() {
         return protocol + JawsConstants.PROTOCOL_SEPARATOR + host + ":" + port
-                + File.separator + path;
+                + JawsConstants.PATH_SEPARATOR + path;
     }
 
     /**
