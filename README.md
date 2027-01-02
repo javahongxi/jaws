@@ -140,11 +140,11 @@ public interface DemoService {
 
 **Maven 依赖：**
 
-Jaws 已发布到 Maven 中央仓库，groupId 为 `org.hongxi`，当前正式版 `1.0.0`，下文的 `${jaws.version}` 即指该版本。
+Jaws 已发布到 Maven 中央仓库，groupId 为 `org.hongxi`，当前正式版 `1.0.1`，下文的 `${jaws.version}` 即指该版本。
 
 ```xml
 <properties>
-    <jaws.version>1.0.0</jaws.version>
+    <jaws.version>1.0.1</jaws.version>
 </properties>
 
 <dependency>
